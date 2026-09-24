@@ -146,7 +146,7 @@
 | 编译 | `cargo check --workspace --all-targets` | **exit 0** |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | **exit 0**（零警告） |
 | 格式 | `cargo fmt --all -- --check` | **exit 0** |
-| 测试 | `cargo test --workspace` | **exit 0**，共 **267** 个测试全过（本轮由 239 → 267）：model 5 单元 + 31 集成 + 11 属性；jianying 24；media 24；**desktop 77（外壳 + 纵切骨架端到端 + 工程文件 + 崩溃恢复 + 自动保存策略 + 投影出口 + 取证包 13 + SHA-256 4 + zip 5 + 溯源 7）**；**sync 64（原 33 + 5 紧凑 JSON + 22 线格式 + 8 按字节传输）**；**server 7（持久化）+ 13（L3 时序回放驱动）**；simclient 11 |
+| 测试 | `cargo test --workspace` | **exit 0**，共 **276** 个测试全过（本轮由 267 → 276）：model 5 单元 + 31 集成 + 11 属性；jianying 24；media 24；**desktop 77（外壳 + 纵切骨架端到端 + 工程文件 + 崩溃恢复 + 自动保存策略 + 投影出口 + 取证包 13 + SHA-256 4 + zip 5 + 溯源 7）**；**sync 73（原 33 + 5 紧凑 JSON + 22 线格式 + 8 按字节传输 + 9 三人协同）**；**server 7（持久化）+ 13（L3 时序回放驱动）**；simclient 11 |
 | **UI 门禁实况** | `pnpm --filter @draftlink/ui run typecheck` / `run test` / `run build` | **三项全绿**：typecheck **0 错**；test **49 passed / 0 failed**；build 产出 `dist/index.html` + `assets/index-*.js`（171.4 kB，gzip 55.9 kB）。**首次运行即判出 9 条失败，其中 2 个是真实缺陷**（B-29 帧率单位写反、B-30 负分母被拒），另有 B-31（`den` 用 `number` 静默丢精度）由修 B-29 时反查发现 |
 | **Tauri 接线实况** | `cargo build -p draftlink-desktop --bin draftlink-desktop` | **exit 0**：tauri v2.11.6 + webview2-com，产出 **14,272,512 字节**可执行文件（18.9s）。20 条命令 + `manage(Mutex<ShellState>)` + 自动保存后台线程全部编译进 handler。**注意**：构建通过 ≠ 窗口可用，见 G-48 |
 | L3 回放实况 | `cargo test -p draftlink-server --test timeline_scenarios` | **exit 0**，13 个测试：**20 组用例 100% 可判定**，未支持路径 **0** 条 |
@@ -157,7 +157,7 @@
 | 纵切骨架实况 | `cargo test -p draftlink-desktop` | **exit 0**，30 个测试：手册 §1.4 的三条端到端判据（两客户端互见且三端收敛、重叠修复两端可见、离线编辑保持待确认且本地可见）+ 工程文件往返（关闭再打开逐字节相同）+ 坏文件不污染当前状态 + 取证包文本确定性 |
 | 生成物一致性 | `node scripts/check-codegen-consistency.mjs` | **exit 0**（PASS 5 · WARN 0 · FAIL 0） |
 | **线格式实况** | `cargo test -p draftlink-sync` | **exit 0**，**22 + 8 = 30 个新判据**：七种 op 变体逐一**字节级**往返、非整数帧率（`100100/3` 微秒）精确保住、`derived`/三个决胜时钟**不被凭空造出**、空串⇄`None`（K-02）四方向、未知 `TrackKind`/`DeletePolicy` 一律**报错而不取默认值**、缺失必填嵌套消息报错、垃圾字节拒绝解析、`RepairNotice` 按 proto 命名（K-07）；`WireLink` 把**同一批协同判据换个传输重跑**（重复幂等、断线暂存后补投、乱序收敛、`have` 集合不折叠成 max(seq)），并用 `bytes_sent > 0` 证明字节真的产生了、`codec_failures == 0` 证明失败信号没被静默吞掉 |
-
+| **三人协同实况（B1 前置）** | `cargo test -p draftlink-sync` | **exit 0**，**9 个新判据**（`wire_link::cluster`）跑的是"**共享一个 `TransportHub` 后端 + 每条链路独立故障注入 + 所有消息过 `prost` 编解码**"。三条主断言逐词对应 B1 判据：**收敛**（三端指纹相同）、**零丢失**（三端已确认 op 数相同且都看得到对方片段）、**零阻塞**（pending/rejected 全为 0）；另覆盖**三种到达顺序得到同一终态**（VS-02）、**带洞 `have` 必须补回 seq=2**（B-23 的三端形态）、**三类编辑（移动/裁剪/删除）并发**、**断线重连零丢失**、**重复投递只生效一次**。**夹具自检先于全部主判据**：断言"跨端可见性"（alice 推的 bob 能拉到）——因为"看起来共享"与"真的共享"只差一次 `clone()`，而那正是 B-35 | — |
 ### 本轮由"真跑"抓出并修掉的真实缺陷（不是风格问题）
 
 | # | 缺陷 | 后果 | 抓到它的手段 |
@@ -196,7 +196,10 @@
 | B-32 | **`SHA256SUMS` 漏掉了 `manifest.json`** | 组装时只把 payload 传给校验清单生成函数，于是**接收方第一个要看的文件**不在清单里 —— 而 `manifest.json` 里恰好写着四版本号与文件清单本身。更值得记的是**测试差点也漏过它**：第一版断言用 `entries.len() - 1` 当期望值，等于"顺着实现推期望"；改成从**规范要求的文件名集合**推出期望（10 个文件）后才判出实际只有 9 个。**修法**：调整组装顺序（先算 payload 哈希 → 造 manifest → 清单里 manifest 居首）。`SHA256SUMS` 无法覆盖自己，这是格式固有限制 | `evidence_bundle::tests::sha256sums_verifies_every_payload_file`（扮演接收方解 zip 逐条校验） |
 | B-33 | **测试夹具用了"契约不允许的输入形态"，于是四条测试红了而实现是对的** | 新增的线格式往返测试最初拿一个**内部时钟已填充**的 `Clip`（`order_clock`/`place_clock`/`cut_clock`/`start` 都有值）去做整体相等比较。但 wire 契约里**没有**这四个字段（它们是模型内部状态，只在 `apply_*` 时写入、可由 op 流重建），因此"往返保真"这条性质**只在内部字段为空时才对 `Clip` 整体成立**。红的是夹具，不是实现。**处置**：夹具改为只带用户意图字段，另建 `clip_with_internal_state()` 专门钉住"这些字段不被 wire 传输"这件事。**教训**：测试失败时的第一反应不该是"改实现"，而该先问**"我喂进去的输入是契约允许的吗"** —— 夹具比实现更容易写错，而写错的夹具会把人引去改对的东西 | `wire::tests` 的 4 条往返/快照测试 |
 | B-34 | **`ClientRoom` 对空工程推"插入片段"会被暂缓，而测试会误读成"线格式丢数据"** | 房间的 `Project` 是空的（没有轨道），直接推 `insert_clip` 时内核判 `op_deferred_missing_target`（"目标此刻不存在，已暂缓"）⇒ `accepted` 为空。表面症状与"编码把 op 弄丢了"一模一样，很容易误判成线格式缺陷。**处置**：夹具改为先用**骨架的引导 op 流**（`SetTrack`）建轨 —— 这同时也是纪律要求的路径（"op 是唯一修改入口"，建轨也不能手改状态）。另有一条附带结论：服务端对**重复**投递会**照样回"已接受"**（`OpStatus::Duplicate` 分支刻意如此，为了客户端能清掉 pending），所以"幂等"的判据必须是**状态只变一次**，而不是"accepted 只有一条" | 定位用的一次性探针（打印 `PushOutcome.statuses`）；修正后的 `duplicate_delivery_is_still_idempotent_over_bytes` |
-> 这 **34** 条里有 **17 条（B-03～B-10、B-14～B-17、B-21～B-27）是协同语义/定序级缺陷**，也就是手册 §5.2 说的
+| B-35 | **三端夹具给每条链路 `clone()` 了一份房间 ⇒ 三个独立服务端** | 新增的三人协同测试原本给三个客户端各建 `InMemoryTransport::connected_to(room.clone())`。看起来是"三条链路接同一个房间"，实际是**三个各自独立的服务端副本**：三端各自把编辑推给自己的副本，谁也不会看到别人。**每一端的单机行为都完全正确**，症状只有"三端永不收敛"——而那个症状可以有一百种解释，极易被误判成收敛缺陷去改内核。**修法**：夹具改为 `TransportHub`（后端**只有一份**，每条链路只是故障注入器），并**配一条夹具自检**：断言"跨端可见性"（alice 推的东西 bob 能拉到）——那才是"真的共享"的判据；"后端审计条数增加了"**不是**（三个独立副本时各自审计**也会**增加，第一版正是如此） | `wire_link::cluster::an_op_pushed_by_one_client_is_visible_to_another`（夹具自检，先于所有主判据） |
+| B-36 | **`TransportHub::advance` 把补投请求的 `room_id` 写成了空串 ⇒ 补投的 op 永久丢失（P0）** | 重连补投的路径是"链路 `advance()` 取出暂存 op → 交给后端"。而 `TransportHub::advance` 构造 `PushOpsRequest` 时 `room_id: String::new()`，后端一看 `"" != "room-b1"` 就返回 `RoomMismatch`；**而那批 op 已经被从链路队列里取走了** —— 于是两侧都不存在：链路说"已放出"，服务端说"房间不匹配"，**改动就此永久消失**。更隐蔽的是 `advance` 返回 `SyncResult<usize>`，调用点只取数量（`unwrap_or(0)`）时那个错误完全不可见，只表现为"补投了 0 条"。**修法**：① `Backend` 增加 `room_id()`（默认 `None`；`ClientRoom` 自报），**由后端自报而不是让调用点传** —— 调用点填错正是本缺陷的成因，而把房间 id 复制进 hub 又是第二处真相；未声明时**报错而不猜**。② `advance` 补投失败时把 op **放回暂存队列**（新增 `InMemoryTransport::hold_back`），否则"取出后失败"就是静默丢失。③ 夹具的 `release_held` 不再用 `unwrap_or(0)` 吞错误 | 三人协同的断线重连判据 `offline_client_rejoins_three_way_session_without_loss`（断言 `released >= 1` 时判出 0，再用一次性探针定位到 `RoomMismatch`） |
+
+> 这 **36** 条里有 **17 条（B-03～B-10、B-14～B-17、B-21～B-27）是协同语义/定序级缺陷**，也就是手册 §5.2 说的
 > "可能丢用户剪辑 / 静默覆盖"那一档的温床。它们全都被**测试**抓出来，
 > 而不是靠读代码 —— 这正是 L1/L2/L3 值得先建的理由。
 >
