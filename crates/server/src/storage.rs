@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 
 use draftlink_model::{Op, Project};
 use draftlink_sync::op_json;
-use draftlink_sync::{ClientRoom, PushOpsRequest};
+use draftlink_sync::{
+    Backend, ClientRoom, JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse,
+    PushOpsRequest, PushOpsResponse, SyncError, SyncResult,
+};
 
 use crate::error::{ServerError, ServerResult};
 
@@ -392,6 +395,53 @@ impl<S: Storage> PersistentRoom<S> {
     /// 已持久化的 op 数（"内存与磁盘是否一致"的判据）。
     pub fn persisted_count(&self) -> ServerResult<usize> {
         self.storage.op_count()
+    }
+}
+
+/// **让持久化房间成为网络端点可以直接使用的后端**。
+///
+/// # 这一步为什么是必需的（它补上了一条断掉的链路）
+///
+/// 早先两个零件都齐了：`PersistentRoom`（推送即落盘）与
+/// `draftlink_sync::net::serve`（真实 TCP）。但它们之间**没有接上** ——
+/// `PersistentRoom` 没实现 `Backend`，因此网络层只能服务一个 `ClientRoom`，
+/// 而 `ClientRoom::push` **不落盘**。
+///
+/// 后果很具体：**走网络进来的 op 一条都不会被持久化**。服务端重启之后
+/// 权威审计里缺的就是这些 op —— 而那正是 §5.3 取证链路要依赖的东西。
+/// 这个缺陷不会让任何测试变红（两个零件各自的测试都是绿的），
+/// 只有"从网络推一条、重启、再看"这条判据才能发现它。
+///
+/// # 为什么 `join` / `pull` 不需要额外落盘
+///
+/// 它们**不改权威状态**：`join` 只登记成员，`pull` 只读审计流。
+/// 权威状态的唯一变更入口是 op（手册 §3），而 op 只从 `push` 进来。
+impl<S: Storage> Backend for PersistentRoom<S> {
+    fn handle_join(&mut self, request: JoinRoomRequest) -> SyncResult<JoinRoomResponse> {
+        self.room.join(&request).map_err(|e| SyncError::Backend {
+            message: e.to_string(),
+        })
+    }
+
+    fn handle_push(&mut self, request: PushOpsRequest) -> SyncResult<PushOpsResponse> {
+        // 走 `PersistentRoom::push`（**先应用、后落盘**），而不是 `room.push`。
+        // 这一行就是"网络进来的 op 会被持久化"的全部实现 ——
+        // 写成 `self.room.push` 会让它静默退回不落盘的行为。
+        self.push(&request)
+            .map(|outcome| outcome.response)
+            .map_err(|e| SyncError::Backend {
+                message: e.to_string(),
+            })
+    }
+
+    fn handle_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
+        self.room.pull(&request).map_err(|e| SyncError::Backend {
+            message: e.to_string(),
+        })
+    }
+
+    fn room_id(&self) -> Option<String> {
+        Some(self.room.room_id.clone())
     }
 }
 
