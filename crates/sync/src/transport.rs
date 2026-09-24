@@ -203,6 +203,27 @@ impl InMemoryTransport {
         self.latency_steps = steps;
     }
 
+    /// 把一批 op 放回暂存队列（补投失败时用）。
+    ///
+    /// # 为什么必须有这个方法（这是一个真实数据丢失缺陷的修法）
+    ///
+    /// [`TransportHub::advance`] 会先把 op 从链路队列里 `advance()` **取走**，
+    /// 再投给后端。若那次投递失败（例如房间不匹配），op 已经不在队列里了 ——
+    /// 不还回去就是**永久丢失**，而调用点往往只看到"补投了 0 条"。
+    ///
+    /// 还回 `held` 而不是 `in_flight`：`in_flight` 是"延迟 N 步后投递"的语义，
+    /// 还回去会被下一次 `advance` 立刻再投一次；`held` 是"因为链路不可用而暂存"，
+    /// 与"投递失败，等下次重试"的语义一致（重连时 `set_connected(true)` 会把
+    /// `held` 放回 `in_flight`）。
+    pub fn hold_back(&mut self, ops: &[Op]) {
+        for op in ops {
+            self.held.push(op.clone());
+        }
+        self.held_count = self
+            .held_count
+            .saturating_add(u64::try_from(ops.len()).unwrap_or(u64::MAX));
+    }
+
     /// 设置到达顺序置换（见字段说明）。
     pub fn set_arrival_order(&mut self, order: Option<Vec<usize>>) {
         self.arrival_order = order;
@@ -281,6 +302,26 @@ pub trait Backend {
 
     /// 处理拉取。
     fn handle_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse>;
+
+    /// 后端所属的房间 id。
+    ///
+    /// # 它为什么必须存在（这是一个真实数据丢失缺陷的修法）
+    ///
+    /// [`TransportHub::advance`] 要把链路里暂存/延迟的 op 补投给后端，因此它得
+    /// **构造**一个 `PushOpsRequest`。早先那里把 `room_id` 写成了 `String::new()` ——
+    /// 于是后端一看 `"" != "room-1"` 就返回 `RoomMismatch`，而那批 op **已经被
+    /// 从链路队列里取走了**，于是补投的 op 在两侧都不存在：链路说"已放出"，
+    /// 服务端说"房间不匹配"，**改动就此永久消失**（P0）。
+    ///
+    /// 症状还很隐蔽：`advance` 返回的是 `SyncResult<usize>`，调用点若只取数量
+    /// （`unwrap_or(0)`）就完全看不到那个错误。
+    ///
+    /// 让后端**自报**房间 id 是唯一不会漂移的做法：调用点无法"填错"，
+    /// 也不需要把房间 id 复制一份到 hub 里（那是第二处真相）。
+    /// 默认返回 `None` = "本后端没有房间概念"，此时 `advance` 会**报错而不是猜**。
+    fn room_id(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: Backend> Transport for T {
@@ -586,6 +627,16 @@ impl<B: Backend> TransportHub<B> {
     ///
     /// 返回本步后端接受/幂等的 op 数（诊断用）。
     pub fn advance(&mut self, actor: &str) -> SyncResult<usize> {
+        // 房间 id 必须**由后端自报**：写死空串会让后端判 `RoomMismatch`，
+        // 而那批 op 已经从链路队列里取走 ⇒ 两侧都不存在 ⇒ 永久丢失（P0）。
+        // 详见 [`Backend::room_id`]。
+        let room_id = self.backend.room_id().ok_or_else(|| SyncError::Backend {
+            message: format!(
+                "TransportHub::advance 无法补投：后端未声明房间 id（actor = {actor}）。\
+                 不猜房间 id —— 填错会让补投的 op 被判 RoomMismatch 而永久丢失"
+            ),
+        })?;
+
         let mut owned = self.links.remove(actor);
         let mut link = owned.take().unwrap_or_default();
         let ready = if link.in_flight_count() > 0 || link.held_count() > 0 {
@@ -596,15 +647,22 @@ impl<B: Backend> TransportHub<B> {
         let result = if ready.is_empty() {
             Ok(0)
         } else {
-            link.push_with(
+            // 补投失败时把 op **放回队列**：它们已经离开了链路的队列，
+            // 丢掉就等于静默丢失用户剪辑（P0）。放回之后调用方可以重试。
+            match link.push_with(
                 &mut self.backend,
                 PushOpsRequest {
-                    room_id: String::new(),
+                    room_id,
                     actor: actor.to_string(),
-                    ops: ready,
+                    ops: ready.clone(),
                 },
-            )
-            .map(|response| response.accepted.len())
+            ) {
+                Ok(response) => Ok(response.accepted.len()),
+                Err(e) => {
+                    link.hold_back(&ready);
+                    Err(e)
+                }
+            }
         };
         self.links.insert(actor.to_string(), link);
         result

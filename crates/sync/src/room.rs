@@ -348,6 +348,14 @@ impl Backend for ClientRoom {
     fn handle_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
         self.pull(&request)
     }
+
+    /// 房间 id（后端自报，供 `TransportHub::advance` 构造补投请求）。
+    ///
+    /// 自报而不是让调用点传：填错会让补投的 op 被判 `RoomMismatch`
+    /// 而**永久丢失**（见 `Backend::room_id` 的说明）。
+    fn room_id(&self) -> Option<String> {
+        Some(self.room_id.clone())
+    }
 }
 
 /// 服务端自己的 actor 标识。**不是**真实参与者：它只用于持有权威副本的本地时钟，

@@ -1,4 +1,4 @@
-//! **按字节走的传输**：在 [`Transport`] 外面套一层真实的 proto 编解码。
+//! **按字节走的传输**：在真实传输外面套一层 proto 编解码。
 //!
 //! # 它存在的理由（这是本项目最需要补的一条验证）
 //!
@@ -21,7 +21,17 @@
 //!   并且把前者留给 [`Transport`] 的实现者（见 `known-gaps.md` 的 G-39）。
 //! - **不做重试 / 超时**：那是会话层与链路层的事。
 //! - **不改语义**：它只是"编码 → 交给内层 → 解码"，内层（含故障注入）完全不变。
-//!   于是"字节边界没有引入语义差异"这件事可以被单独验证。
+//!
+//! # 两个入口，一份实现
+//!
+//! 编解码必须在**唯一一处**，否则又会造出一条会漂移的线格式实现（G-51 的教训）。
+//! 但"把请求交给谁"有两种所有权形态：
+//!
+//! - `Transport for WireLink<T>`：内层传输**内嵌**在 `WireLink` 里（单客户端测试）；
+//! - [`WireLink::with_endpoint`]：端点由**调用点**提供（三端共享一个房间时，
+//!   后端必须由调用点临时借入，见 `transport::FaultyLink` 的说明）。
+//!
+//! 两者共用 [`Codec`] 上的同一份实现。
 
 use draftlink_proto::prost::Message as _;
 
@@ -33,59 +43,27 @@ use crate::message::{
 use crate::transport::Transport;
 use crate::wire;
 
-/// 在任意 [`Transport`] 之上加一层 proto 编解码。
+/// 编解码的**状态与实现**（唯一一份）。
 ///
-/// # 为什么用泛型而不是 `Box<dyn Transport>`
-///
-/// 泛型让 `WireLink<InMemoryTransport>` 的内层故障注入配置（延迟步数、到达序置换、
-/// 重复投递次数、连接状态）**依然可以访问** —— 测试需要在包了线格式之后
-/// 继续注入那些故障。用 `dyn` 会把它们藏在 trait 对象后面，测试就得再包一层。
-pub struct WireLink<T> {
-    inner: T,
-    /// 本链路累计编解码的字节数（诊断用：它顺带证明字节真的产生了）。
+/// 从 `WireLink` 里拆出来是为了让两种入口都能借用它：
+/// `join_with(&mut self.codec, &mut self.inner, ..)` 依赖借用检查器的**字段级**拆分，
+/// 而方法调用（`self.join_with(..)`）会可变借走整个 `self`，无法与 `&mut self.inner` 共存。
+#[derive(Debug, Default)]
+pub struct Codec {
     bytes_sent: u64,
     bytes_received: u64,
-    /// 编码/解码失败次数。**必须可见**：静默吞掉一次解码失败
-    /// 就等于静默丢了一条 op。
     codec_failures: u64,
 }
 
-impl<T: core::fmt::Debug> core::fmt::Debug for WireLink<T> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("WireLink")
-            .field("inner", &self.inner)
-            .field("bytes_sent", &self.bytes_sent)
-            .field("bytes_received", &self.bytes_received)
-            .field("codec_failures", &self.codec_failures)
-            .finish()
-    }
-}
-
-impl<T: Default> Default for WireLink<T> {
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
-impl<T> WireLink<T> {
-    /// 包一条链路。
-    pub const fn new(inner: T) -> Self {
+impl Codec {
+    /// 新建（计数归零）。
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
-            inner,
             bytes_sent: 0,
             bytes_received: 0,
             codec_failures: 0,
         }
-    }
-
-    /// 取回内层链路（测试要在包了线格式之后继续注入故障）。
-    pub const fn inner_mut(&mut self) -> &mut T {
-        &mut self.inner
-    }
-
-    /// 只读内层。
-    pub const fn inner(&self) -> &T {
-        &self.inner
     }
 
     /// 累计发送字节数。
@@ -106,48 +84,125 @@ impl<T> WireLink<T> {
         self.codec_failures
     }
 
-    /// 发送计数。
     fn sent(&mut self, bytes: &[u8]) {
         self.bytes_sent = self
             .bytes_sent
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     }
 
-    /// 接收计数。
     fn received(&mut self, bytes: usize) {
         self.bytes_received = self
             .bytes_received
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
-}
 
-/// 把"解码失败"记成一个可见的传输错误，并计入 `codec_failures`。
-///
-/// 单独抽出来是为了让**每一个** decode 走同一条错误路径：
-/// 如果某处漏了计数，"字节有问题"就可能在诊断里看不见。
-fn codec_error(message: String) -> SyncError {
-    SyncError::Transport {
-        message: format!("线格式解码失败：{message}"),
+    fn fail(&mut self) {
+        self.codec_failures = self.codec_failures.saturating_add(1);
+    }
+
+    /// 解码，失败时计入 `codec_failures` 并转成可见的传输错误。
+    fn decode<M: draftlink_proto::prost::Message + Default>(
+        &mut self,
+        bytes: &[u8],
+    ) -> SyncResult<M> {
+        match wire::decode::<M>(bytes) {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                self.fail();
+                Err(SyncError::Transport {
+                    message: format!("线格式解码失败：{e}"),
+                })
+            }
+        }
+    }
+
+    /// 用一个外部端点执行一次 join。
+    pub fn join_with<E: Endpoint + ?Sized>(
+        &mut self,
+        endpoint: &mut E,
+        request: JoinRoomRequest,
+    ) -> SyncResult<JoinRoomResponse> {
+        let bytes = wire::join_request_to_wire(&request).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::JoinRoomRequest>(&bytes)?;
+        let request = wire::join_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
+
+        let response = endpoint.send_join(request)?;
+
+        // ⚠️ **阶段限制（诚实记录）**：本阶段的 `JoinRoomResponse.snapshot` 只带
+        // `Project` 元数据（`crate::message::JoinRoomResponse` 的字段就是 `Project`），
+        // 因此这里编出的快照里轨道与片段为空。这不是本类型丢的 —— 是**还没有**
+        // 把时间线导出接进响应（登记在 `knowledge` 的 G-39 残留项）。
+        //
+        // 全量状态由 `recent_ops` 承载（新客户端按 op 流重建），因此功能上不缺口；
+        // 但"snapshot 里没有时间线"这件事必须写下来，免得有人以为它是全量快照。
+        let snapshot = wire::snapshot_to_wire(&response.snapshot, &[], &[]);
+        let bytes = wire::join_response_to_wire(&response, snapshot).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::JoinRoomResponse>(&bytes)?;
+        self.received(bytes.len());
+        let (response, _tracks, _clips) =
+            wire::join_response_from_wire(&decoded).inspect_err(|_| self.fail())?;
+        Ok(response)
+    }
+
+    /// 用一个外部端点执行一次 push。
+    pub fn push_with<E: Endpoint + ?Sized>(
+        &mut self,
+        endpoint: &mut E,
+        request: PushOpsRequest,
+    ) -> SyncResult<PushOpsResponse> {
+        let bytes = wire::push_request_to_wire(&request).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::PushOpsRequest>(&bytes)?;
+        let request = wire::push_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
+
+        let response = endpoint.send_push(request)?;
+
+        let bytes = wire::push_response_to_wire(&response).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::PushOpsResponse>(&bytes)?;
+        self.received(bytes.len());
+        wire::push_response_from_wire(&decoded).inspect_err(|_| self.fail())
+    }
+
+    /// 用一个外部端点执行一次 pull。
+    pub fn pull_with<E: Endpoint + ?Sized>(
+        &mut self,
+        endpoint: &mut E,
+        request: PullOpsRequest,
+    ) -> SyncResult<PullOpsResponse> {
+        let bytes = wire::pull_request_to_wire(&request).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::PullOpsRequest>(&bytes)?;
+        let request = wire::pull_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
+
+        let response = endpoint.send_pull(request)?;
+
+        let bytes = wire::pull_response_to_wire(&response).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::PullOpsResponse>(&bytes)?;
+        self.received(bytes.len());
+        wire::pull_response_from_wire(&decoded).inspect_err(|_| self.fail())
     }
 }
 
-/// 传输的方向：拿到请求后"交给谁"。
+/// 一个"能把请求送出去"的端点。
 ///
-/// # 为什么需要这个间接层
+/// # 为什么需要这层间接
 ///
-/// 三端共享一个房间时，链路的故障注入器与后端**必须在调用点临时结合**
-/// （房间只有一份，不能被克隆成三份 —— 见 [`FaultyLink::with_backend`] 的说明）。
-/// 而 `WireLink` 只关心"编解码 + 交给谁"，不该关心后端的所有权。
-/// 把"交给谁"抽成一个泛型参数，两种所有权形态就能复用**同一份编解码实现**：
+/// 三端共享一个房间时，链路的故障注入器与后端必须在调用点临时结合
+/// （房间只有一份，不能被克隆成三份 —— 见 `transport::FaultyLink`）。
+/// 而 [`Codec`] 只关心"编解码 + 交给谁"，不该关心后端的所有权。
 ///
-/// - [`InMemoryTransport`]：后端内嵌在链路里（单客户端测试）；
-/// - [`FaultyLink<ClientRoom>`]：后端由调用点临时借入（三端共享一个房间）。
-///
-/// 复制一份编解码去适配第二种形态会立刻违反"线格式只有一处实现" ——
-/// 那正是 G-51 关掉的那个漂移通道。
-trait Endpoint {
+/// 把"交给谁"抽成 trait，两种所有权形态就能复用**同一份编解码实现**：
+/// 复制一份去适配第二种形态会立刻违反"线格式只有一处实现"。
+pub trait Endpoint {
+    /// 送出加入房间请求。
     fn send_join(&mut self, request: JoinRoomRequest) -> SyncResult<JoinRoomResponse>;
+    /// 送出推送请求。
     fn send_push(&mut self, request: PushOpsRequest) -> SyncResult<PushOpsResponse>;
+    /// 送出拉取请求。
     fn send_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse>;
 }
 
@@ -165,121 +220,161 @@ impl<T: Transport> Endpoint for T {
     }
 }
 
-impl<T: Endpoint> Transport for WireLink<T> {
+/// 在任意传输之上加一层 proto 编解码。
+///
+/// # 为什么用泛型而不是 `Box<dyn Transport>`
+///
+/// 泛型让 `WireLink<InMemoryTransport>` 的内层故障注入配置（延迟步数、到达序置换、
+/// 重复投递次数、连接状态）**依然可以访问** —— 测试需要在包了线格式之后
+/// 继续注入那些故障。用 `dyn` 会把它们藏在 trait 对象后面，测试就得再包一层。
+#[derive(Debug, Default)]
+pub struct WireLink<T> {
+    /// 内层传输。**公开**是为了让"共享一个后端"的形态能由调用点临时结合
+    /// （见 [`Codec::push_with`] 的 `Endpoint` 说明）。
+    pub inner: T,
+    /// 编解码状态与实现（唯一一份）。
+    pub codec: Codec,
+}
+
+impl<T: core::fmt::Debug> WireLink<T> {
+    /// 包一条链路。
+    pub const fn new(inner: T) -> Self {
+        Self {
+            inner,
+            codec: Codec::new(),
+        }
+    }
+}
+
+impl<T> WireLink<T> {
+    /// 取回内层链路（测试要在包了线格式之后继续注入故障）。
+    pub const fn inner_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+
+    /// 只读内层。
+    pub const fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    /// 累计发送字节数。
+    #[must_use]
+    pub const fn bytes_sent(&self) -> u64 {
+        self.codec.bytes_sent()
+    }
+
+    /// 累计接收字节数。
+    #[must_use]
+    pub const fn bytes_received(&self) -> u64 {
+        self.codec.bytes_received()
+    }
+
+    /// 编解码失败次数（> 0 表示线格式层面出了问题，必须调查）。
+    #[must_use]
+    pub const fn codec_failures(&self) -> u64 {
+        self.codec.codec_failures()
+    }
+}
+
+impl<T: Transport> Transport for WireLink<T> {
     fn join(&mut self, request: JoinRoomRequest) -> SyncResult<JoinRoomResponse> {
-        // 委托给**唯一**的那份实现（`join_with`，见下方 `impl<T> WireLink<T>`）。
-        // 不在这里再写一遍编解码：两份实现会各自漂移，而线格式漂移的后果是
-        // 「两端对同一个 op 理解不同」（D0 级），不是崩溃。
-        //
-        // 直接写 `&mut self.inner` 而不是 `self.inner_mut()` 是刻意的：借用检查器会做
-        // **字段级**拆分（`&mut self.link/bytes/..` 与 `&mut self.inner` 是不同字段），
-        // 而 `inner_mut()` 这类访问器会可变借走整个 `self`，于是无法同时借。
-        self.join_with(&mut self.inner, request)
+        // 依赖借用检查器的**字段级**拆分：`&mut self.codec` 与 `&mut self.inner`
+        // 是不同字段，可以同时可变借用。写成 `self.join_with(..)` 会借走整个 `self`，
+        // 因此这里刻意展开成两个字段。
+        self.codec.join_with(&mut self.inner, request)
     }
 
     fn push_ops(&mut self, request: PushOpsRequest) -> SyncResult<PushOpsResponse> {
-        self.push_with(&mut self.inner, request)
+        self.codec.push_with(&mut self.inner, request)
     }
 
     fn pull_ops(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
-        self.pull_with(&mut self.inner, request)
+        self.codec.pull_with(&mut self.inner, request)
     }
 }
 
-/// 按字节走一次请求：编码 → 交给「端点」→ 解码。
-///
-/// 这是 [`WireLink`] 之外的第二种入口：**端点由调用点提供**，
-/// 因此后端的所有权留在调用点（三端共享同一个房间时这是必需的）。
-///
-/// 与 `Transport for WireLink<T>` 的区别只有"谁提供端点"；
-/// 编解码逻辑**共用同一个函数**（[`WireLink`] 的实现只是把 `&mut self.inner` 递进来），
-/// 所以不会出现两份会各自漂移的线格式实现。
-impl<T> WireLink<T> {
-    /// 用一个外部端点执行一次 join（编解码走同一条路径）。
-    pub fn join_with<E: Endpoint>(
-        &mut self,
-        endpoint: &mut E,
-        request: JoinRoomRequest,
-    ) -> SyncResult<JoinRoomResponse> {
-        let bytes = wire::join_request_to_wire(&request).encode_to_vec();
-        self.sent(&bytes);
-        let decoded = self.decode_or_count::<draftlink_proto::v1::JoinRoomRequest>(&bytes)?;
-        let request = wire::join_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
-
-        let response = endpoint.send_join(request)?;
-
-        let snapshot = wire::snapshot_to_wire(&response.snapshot, &[], &[]);
-        let bytes = wire::join_response_to_wire(&response, snapshot).encode_to_vec();
-        self.sent(&bytes);
-        let decoded = self.decode_or_count::<draftlink_proto::v1::JoinRoomResponse>(&bytes)?;
-        self.received(bytes.len());
-        let (response, _tracks, _clips) =
-            wire::join_response_from_wire(&decoded).inspect_err(|_| self.fail())?;
-        Ok(response)
-    }
-
-    /// 用一个外部端点执行一次 push。
-    pub fn push_with<E: Endpoint>(
-        &mut self,
-        endpoint: &mut E,
-        request: PushOpsRequest,
-    ) -> SyncResult<PushOpsResponse> {
-        let bytes = wire::push_request_to_wire(&request).encode_to_vec();
-        self.sent(&bytes);
-        let decoded = self.decode_or_count::<draftlink_proto::v1::PushOpsRequest>(&bytes)?;
-        let request = wire::push_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
-
-        let response = endpoint.send_push(request)?;
-
-        let bytes = wire::push_response_to_wire(&response).encode_to_vec();
-        self.sent(&bytes);
-        let decoded = self.decode_or_count::<draftlink_proto::v1::PushOpsResponse>(&bytes)?;
-        self.received(bytes.len());
-        wire::push_response_from_wire(&decoded).inspect_err(|_| self.fail())
-    }
-
-    /// 用一个外部端点执行一次 pull。
-    pub fn pull_with<E: Endpoint>(
-        &mut self,
-        endpoint: &mut E,
-        request: PullOpsRequest,
-    ) -> SyncResult<PullOpsResponse> {
-        let bytes = wire::pull_request_to_wire(&request).encode_to_vec();
-        self.sent(&bytes);
-        let decoded = self.decode_or_count::<draftlink_proto::v1::PullOpsRequest>(&bytes)?;
-        let request = wire::pull_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
-
-        let response = endpoint.send_pull(request)?;
-
-        let bytes = wire::pull_response_to_wire(&response).encode_to_vec();
-        self.sent(&bytes);
-        let decoded = self.decode_or_count::<draftlink_proto::v1::PullOpsResponse>(&bytes)?;
-        self.received(bytes.len());
-        wire::pull_response_from_wire(&decoded).inspect_err(|_| self.fail())
-    }
-
-    /// 解码，失败时计入 `codec_failures` 并转成可见的传输错误。
-    fn decode_or_count<M: draftlink_proto::prost::Message + Default>(
-        &mut self,
-        bytes: &[u8],
-    ) -> SyncResult<M> {
-        match wire::decode::<M>(bytes) {
-            Ok(value) => Ok(value),
-            Err(e) => {
-                self.fail();
-                Err(codec_error(e.to_string()))
-            }
-        }
-    }
-
-    /// 记一次编解码失败。
-    fn fail(&mut self) {
-        self.codec_failures = self.codec_failures.saturating_add(1);
-    }
-}
+#[cfg(test)]
+mod cluster;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-mod three_clients;
+/// [`TransportHub`] 本身**不是** [`Transport`]（它一次服务多个 actor，
+/// 而 `Transport` 的签名里没有"我是谁"）。本实现补上这一层：
+/// 用 [`HubEndpoint::sender`] 指定"这一端是谁"，三个方法就都能路由到
+/// **同一个共享后端**（这才是"三端接同一个服务端"的正确形态 ——
+/// 见 [`crate::transport::TransportHub`] 的设计说明）。
+///
+/// # ⚠️ 为什么必须走 `*_with` 而不是 `InMemoryTransport` 的 `Transport` 实现
+///
+/// `Transport for InMemoryTransport`（自带后端的形态）会**把请求直接交给自己的
+/// 后端**，因此它**不检查连接状态** —— 那是那条形态的语义（后端就在链路里）。
+///
+/// 在 hub 这条形态下，链路只是故障注入器，**连接状态归它管**。若这里图省事调用
+/// `self.inner.push_ops(..)`，就会绕过 `push_with` 的连接检查：
+/// 断线的客户端照样把 op 直接投给后端，"断线期间的编辑被暂存"这件事
+/// 在链路上根本不发生 —— 症状是"离线改动没被 hold"，而更糟的是
+/// `set_connected(true)` 之后 `advance()` 无 op 可放，看起来像丢了。
+/// 实测就是这样（见 `known-gaps.md` 的 B-36）。
+///
+/// 因此三个方法一律走 `*_with`：**连接检查、暂存、延迟、乱序、重复投递
+/// 全部由 `InMemoryTransport` 那一份实现负责**，本类型只做路由。
+impl<B: crate::transport::Backend> Endpoint for HubEndpoint<'_, B> {
+    fn send_join(&mut self, request: JoinRoomRequest) -> SyncResult<JoinRoomResponse> {
+        let actor = self.sender.clone();
+        let mut owned = self.hub.links.remove(&actor);
+        let mut link = owned.take().unwrap_or_default();
+        let result = link.join_with(&mut self.hub.backend, request);
+        self.hub.links.insert(actor, link);
+        result
+    }
+
+    fn send_push(&mut self, request: PushOpsRequest) -> SyncResult<PushOpsResponse> {
+        let actor = self.sender.clone();
+        let mut owned = self.hub.links.remove(&actor);
+        let mut link = owned.take().unwrap_or_default();
+        let result = link.push_with(&mut self.hub.backend, request);
+        self.hub.links.insert(actor, link);
+        result
+    }
+
+    fn send_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
+        let actor = self.sender.clone();
+        let mut owned = self.hub.links.remove(&actor);
+        let mut link = owned.take().unwrap_or_default();
+        let result = link.pull_with(&mut self.hub.backend, request);
+        self.hub.links.insert(actor, link);
+        result
+    }
+}
+
+/// 把 [`crate::transport::TransportHub`] 当作"某 actor 的端点"来用。
+///
+/// 借入而不是拥有：`hub` 是所有 actor 共享的（含唯一的那份后端），
+/// 因此它必须留在调用点，而不是被塞进某一条链路里。
+pub struct HubEndpoint<'a, B: crate::transport::Backend> {
+    /// 共享的 hub（唯一后端 + 每 actor 链路）。
+    pub hub: &'a mut crate::transport::TransportHub<B>,
+    /// 本端点代表哪个 actor（决定用哪条链路、以及谁被视为发送者）。
+    pub sender: String,
+}
+
+impl<'a, B: crate::transport::Backend> HubEndpoint<'a, B> {
+    /// 新建一个代表 `sender` 的端点。
+    pub fn new(hub: &'a mut crate::transport::TransportHub<B>, sender: impl Into<String>) -> Self {
+        Self {
+            hub,
+            sender: sender.into(),
+        }
+    }
+}
+
+impl<B: crate::transport::Backend> core::fmt::Debug for HubEndpoint<'_, B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // 只打印"我代表谁"：hub 里的后端与链路是共享状态，
+        // 打印它们会让一条 debug 输出变成一整棵状态树（而且没有诊断价值）。
+        f.debug_struct("HubEndpoint")
+            .field("sender", &self.sender)
+            .finish_non_exhaustive()
+    }
+}
