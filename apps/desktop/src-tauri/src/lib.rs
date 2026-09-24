@@ -477,7 +477,11 @@ impl ShellState {
                     "rejected",
                 )
             });
-            self.session.rejected.push((op.clone(), notice));
+            // 走会话的**唯一**记账路径：它会同时递增累计计数并裁剪明细。
+            // 早先这里直接 `session.rejected.push(..)`，绕过了计数 ——
+            // 结果是 `sync_status().rejected` 恒为 0（而明细里有记录），
+            // 外壳单测当场判红。见 `ClientSession::remember_rejection`。
+            self.session.remember_rejection(op.clone(), notice);
             return Err(ShellError::Rejected { reason });
         }
 

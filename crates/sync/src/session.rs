@@ -21,7 +21,7 @@
 //! 把第三种当成第一种，用户会以为"已经保存了"；当成第二种，用户会看到一堆
 //! 假报错。两种都错，所以三态必须分开记。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use draftlink_model::{
     envelope, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp, Intent, IntentState,
@@ -123,18 +123,64 @@ pub struct ClientSession {
     pub confirmed: TimelineStore,
     /// 待确认意图（按创建顺序）。
     pub pending: Vec<PendingIntent>,
-    /// 已确认意图的 opId（按确认顺序）。
-    pub acked: Vec<draftlink_model::OpId>,
-    /// 被拒绝的意图（含原因）。
+    /// 已确认意图的**累计条数**。
+    ///
+    /// # 为什么是计数而不是 `Vec<OpId>`（这里踩过一个真实的增长问题）
+    ///
+    /// 早先这里存 `Vec<OpId>`，而**唯一的用途是 `.len()`** —— 没有任何调用点
+    /// 读过里面的 id（`stats().acked` 是唯一的对外口径）。后果是它随编辑次数
+    /// **无界增长**：浸泡测试实测 20 轮 → 200 轮时它恰好从 20 涨到 200（10 倍，
+    /// 见 B-39）。一个 1 小时会话里几千次编辑就是几千条 `OpId`（每条含一个
+    /// actor 字符串），而**一个计数器就够**。
+    ///
+    /// 教训：**"我只是想要个数"的地方不要顺便存下明细** —— 明细会被当成
+    /// "以后可能要用"的借口留下，然后变成内存事故。真要查历史，正确的去处是
+    /// 服务端审计流（它就是为这件事存在的、且已持久化）。
+    pub acked_count: u64,
+    /// 被拒绝的意图（含原因），**只保留最近若干条**（见 [`REJECTED_HISTORY_CAP`]）。
+    ///
+    /// UI 要显示"最近被拒绝的原因"，因此这里必须留明细而不只是计数；
+    /// 但留多少必须有界 —— 拒绝通常是错误路径，不该成为增长的来源。
     pub rejected: Vec<(Op, RepairNotice)>,
+    /// 被拒绝的**累计条数**（明细被裁剪后，计数仍然准确）。
+    rejected_count: u64,
     /// 连接状态。
     connected: bool,
-    /// 断网期间创建的 op（键 → op），用于 `offline_ops_merged` 的统计。
-    offline_created: BTreeMap<OpKey, Op>,
+    /// 断网期间创建的 op 的**键**（只要键，不要 op 本体）。
+    ///
+    /// # 为什么只留键（这里也踩过）
+    ///
+    /// 早先是 `BTreeMap<OpKey, Op>` —— 每条离线 op 克隆**整个 op**
+    /// （含 `Clip`、属性表、锚点，实测约 400 字节）。而它的**唯一用途**
+    /// 是 `contains_key`（判断"这条是不是断网期创建的"）。
+    /// 键就够，值纯属浪费，而且同样是**无界**的。见 B-39。
+    offline_created: BTreeSet<OpKey>,
+    /// 断网期间创建的 op 的**累计条数**。
+    offline_created_count: u64,
     /// 已被确认的断网期 op 的键。
+    ///
+    /// 这个集合**必须**保留键而不能只留计数：`apply_remote` 可能对同一条 op
+    /// 被调用多次（重复投递、重连补拉），只计数会把同一条算成好几条，
+    /// 于是 `offline_ops_merged` 会报出一个大于实际的值。
     offline_acked: BTreeSet<OpKey>,
     /// 本地"最近一次创建意图"的 wall clock（**仅展示**）。
     wall_clock_ms: u64,
+}
+
+/// 被拒绝意图的明细保留上限。
+///
+/// 取 64：用户要查的是"最近为什么没生效"，64 条足够覆盖一次误操作的排查；
+/// 而拒绝是**错误路径**（正常情况下一条都没有），因此这个上界不会被正常用户碰到。
+/// 累计条数另有 `rejected_count`，不受裁剪影响。
+pub const REJECTED_HISTORY_CAP: usize = 64;
+
+/// `u64` → `usize`（计数换算）。
+///
+/// 用 `try_from` + 饱和而不是 `as`：32 位平台上 `as` 会**静默截断**
+/// （一个 70 亿的计数变成一个奇怪的数）。饱和至少是"明显不对的大数"，
+/// 而不是"看起来正常的错数"。
+fn usize_from(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 impl ClientSession {
@@ -152,10 +198,12 @@ impl ClientSession {
             confirmed,
             actor,
             pending: Vec::new(),
-            acked: Vec::new(),
+            acked_count: 0,
             rejected: Vec::new(),
+            rejected_count: 0,
             connected: true,
-            offline_created: BTreeMap::new(),
+            offline_created: BTreeSet::new(),
+            offline_created_count: 0,
             offline_acked: BTreeSet::new(),
             wall_clock_ms: 0,
         }
@@ -244,13 +292,17 @@ impl ClientSession {
     }
 
     /// 统计口径。
+    ///
+    /// 全部来自**计数器**（而不是容器长度），因此不受明细裁剪的影响：
+    /// "已经确认过 1234 条"是一个累计事实，不该因为"只保留最近 64 条拒绝明细"
+    /// 而变小。见 [`ClientSession::acked_count`] 与 [`REJECTED_HISTORY_CAP`]。
     #[must_use]
     pub fn stats(&self) -> SessionStats {
         SessionStats {
             pending: self.pending.len(),
-            acked: self.acked.len(),
-            rejected: self.rejected.len(),
-            offline_ops_created: self.offline_created.len(),
+            acked: usize_from(self.acked_count),
+            rejected: usize_from(self.rejected_count),
+            offline_ops_created: usize_from(self.offline_created_count),
             offline_ops_merged: self.offline_acked.len(),
         }
     }
@@ -348,7 +400,12 @@ impl ClientSession {
             Origin::Offline
         };
         if origin == Origin::Offline {
-            self.offline_created.insert(op.key(), op.clone());
+            // 只记键（不克隆 op 本体）：唯一用途是 `contains_key`，见字段文档。
+            // 计数只在**首次**插入时递增：同一条 op 重复入队不该算两次
+            // （`offline_ops_created` 的口径是"创建了多少条离线 op"）。
+            if self.offline_created.insert(op.key()) {
+                self.offline_created_count = self.offline_created_count.saturating_add(1);
+            }
         }
         self.pending.push(PendingIntent {
             intent: Intent {
@@ -443,9 +500,9 @@ impl ClientSession {
         let confirmed = status != OpStatus::Rejected;
         if confirmed {
             if is_mine {
-                self.acked.push(op.id.clone());
+                self.acked_count = self.acked_count.saturating_add(1);
             }
-            if self.offline_created.contains_key(&key) {
+            if self.offline_created.contains(&key) {
                 self.offline_acked.insert(key.clone());
             }
         }
@@ -469,7 +526,7 @@ impl ClientSession {
                             "rejected",
                         )
                     });
-                    self.rejected.push((op.clone(), notice));
+                    self.remember_rejection(op.clone(), notice);
                 }
             }
         }
@@ -478,6 +535,41 @@ impl ClientSession {
             status,
             confirmed,
             repairs: outcome.repairs,
+        }
+    }
+
+    /// 记下一条被拒绝的意图：**累计计数 + 有界的明细**。
+    ///
+    /// # 为什么要分开记（这里踩过真实的增长问题）
+    ///
+    /// 早先只 push 进 `rejected: Vec`，而 `stats().rejected` 就是它的 `.len()` ——
+    /// 于是这个明细列表**同时承担两个职责**：给 UI 展示最近的原因，以及回答
+    /// "一共被拒了多少条"。前者需要明细但必须**有界**，后者只需要一个数。
+    /// 混在一起的结果是：要么明细无界（内存问题），要么裁剪明细就把计数也改了（口径错）。
+    ///
+    /// 现在：`rejected_count` 是累计事实（不受裁剪影响），`rejected` 只保留最近
+    /// [`REJECTED_HISTORY_CAP`] 条供 UI 展示。
+    ///
+    /// # 为什么是 `pub`（而不是让调用点自己 push）
+    ///
+    /// 外壳（`apps/desktop`）也会遇到"本地校验直接拒绝"的情形，它需要把那条记进
+    /// 同一个明细里。若让它自己 `session.rejected.push(..)`，就绕过了这里的计数与
+    /// 裁剪 —— 而**绕过计数正是本缺陷的成因**（实测：改完之后外壳的
+    /// `sync_status().rejected` 变成 0，而 `rejected` 里有 1 条，测试当场判红）。
+    ///
+    /// 因此记账路径只能有一条：**谁要记拒绝，都必须走这个方法**。
+    ///
+    /// # 裁剪为什么保住第 0 条
+    ///
+    /// UI 要的是"最近一次为什么没生效"，因此丢最旧的；但 `rejected.first()`
+    /// 被调用点用来回答"这个会话有没有被拒过、第一次是什么原因"，而**第一次**
+    /// 往往最接近根因（后面的拒绝通常是同一条错误路径的重复）。
+    /// 因此裁剪时保住第 0 条，从下标 1 开始丢。
+    pub fn remember_rejection(&mut self, op: Op, notice: RepairNotice) {
+        self.rejected_count = self.rejected_count.saturating_add(1);
+        self.rejected.push((op, notice));
+        if self.rejected.len() > REJECTED_HISTORY_CAP {
+            self.rejected.remove(1);
         }
     }
 
@@ -493,8 +585,8 @@ impl ClientSession {
         for item in drained {
             let key = item.intent.op.key();
             if keys.contains(&key) {
-                self.acked.push(item.intent.op.id.clone());
-                if self.offline_created.contains_key(&key) {
+                self.acked_count = self.acked_count.saturating_add(1);
+                if self.offline_created.contains(&key) {
                     self.offline_acked.insert(key);
                 }
             } else {

@@ -40,6 +40,8 @@ pub mod net;
 pub mod op_json;
 pub mod room;
 pub mod session;
+#[cfg(test)]
+mod soak;
 pub mod transport;
 pub mod wire;
 pub mod wire_link;
