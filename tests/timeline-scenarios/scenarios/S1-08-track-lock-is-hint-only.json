@@ -1,0 +1,68 @@
+{
+  "id": "S1-08",
+  "title": "轨道 locked 只是所有权提醒：必须留痕，但绝不阻止编辑",
+  "source": "WS2-04 / §1.2",
+  "schema_version": 1,
+  "notes": "建一条 locked:true 的轨道（owner_hint 标注了负责人）。WS2-04 定死：locked 是『段落所有权提醒』，**不是互斥锁**；把别人的轨道当成锁会让协作在第一步就卡住（那正是手册 §9 要培训纠正的心智模型）。因此期望是：轨道上仍然能插入片段（顺序为 [c1]），同时**必须**留下 track_lock_is_hint_only 这条可见说明 —— 否则用户不知道『这段归谁』。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_track",
+        "track": {
+          "track_id": "locked-v",
+          "kind": "sequence",
+          "index": 3,
+          "locked": true,
+          "owner_hint": "alice"
+        }
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "c1",
+          "track_id": "locked-v",
+          "asset_id": "asset-a",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 600, "den": 1 },
+          "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "locked-v": ["c1"] },
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "track.locked-v.locked", "eq": true },
+      { "path": "track.locked-v.owner_hint", "eq": "alice" },
+      { "path": "clip.c1.track_id", "eq": "locked-v" },
+      { "path": "order.locked-v", "eq": ["c1"] },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "repair.track_lock_is_hint_only", "gte": 1 },
+      { "path": "repair.track_created", "gte": 1 }
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DraftLink",
+  "version": "0.1.0",
+  "identifier": "internal.draftlink.desktop",
+  "build": {
+    "frontendDist": "../../../packages/ui/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "pnpm --filter @draftlink/ui run dev",
+    "beforeBuildCommand": "pnpm --filter @draftlink/ui run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "DraftLink",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 640,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "dmg"],
+    "icon": ["icons/icon.ico", "icons/icon.icns"],
+    "copyright": "DraftLink",
+    "category": "Video",
+    "shortDescription": "协同剪辑时间线",
+    "longDescription": "DraftLink：自研协同时间线，结构层实时协同，投影到剪映完成精修。"
+  }
+}

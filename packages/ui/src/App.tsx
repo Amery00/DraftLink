@@ -1,0 +1,296 @@
+/**
+ * DraftLink · 纵切骨架的演示外壳（阶段 0）
+ *
+ * 这一层刻意很薄：它只做三件事 ——
+ * 1. 持有一份**只读**的已确认状态（演示数据，真实运行时来自内核快照）；
+ * 2. 持有**未确认本地意图**账本（幽灵态来源，§2 WS2-02）与修复提示（§1.2 可见化）；
+ * 3. 把 UI 事件（拖动）交给 `intent.ts` 变成意图，再把意图喂回 `layout`。
+ *
+ * 它**不做**：不改片段字段、不生成 opId、不发网络请求 —— 这些属于内核与传输层（B1 阶段）。
+ *
+ * 追踪条目：WS5、WS2-02、WS2-03、§1.2。
+ */
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { JSX } from 'react';
+import './App.css';
+import { createDemoProject, DEMO_SOFT_LOCK_CLIP_ID } from './model/demoProject';
+import type { RepairNotice } from './model/types';
+import { TRACK_KIND_SEQUENCE } from './model/types';
+import { fromMicros } from './model/rational';
+import { Timeline } from './timeline/Timeline';
+import type { MoveIntentRequest } from './timeline/Timeline';
+import type { PresenceCursor, PresenceRange, SoftLock } from './timeline/PresenceLayer';
+import { RepairBanner } from './timeline/RepairBanner';
+import {
+  EMPTY_INTENT_SET,
+  buildMoveIntent,
+  collectIntentRepairs,
+  describePlacement,
+  samePlacement,
+  toPendingIntents,
+  upsertIntent,
+} from './timeline/intent';
+import type { UiIntentSet } from './timeline/intent';
+import { layoutIssueToNotice, microsToPx } from './timeline/layout';
+import type { LayoutIssue } from './timeline/layout';
+
+/** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
+const RULER_HEIGHT_PX = 28;
+
+/** 缩放范围（px/秒）：下限能看全 1 分钟，上限能对齐到单帧。 */
+const MIN_PX_PER_SECOND = 8;
+const MAX_PX_PER_SECOND = 800;
+
+export function App(): JSX.Element {
+  // 已确认状态：演示期内只读（真实运行时来自内核快照，UI 绝不改写它）。
+  const project = useMemo(() => createDemoProject(), []);
+  const [pxPerSecond, setPxPerSecond] = useState(80);
+  const [scrollLeftPx, setScrollLeftPx] = useState(0);
+  const [intentSet, setIntentSet] = useState<UiIntentSet>(EMPTY_INTENT_SET);
+  const [ackNotices, setAckNotices] = useState<readonly RepairNotice[]>([]);
+  const [localNotices, setLocalNotices] = useState<readonly RepairNotice[]>([]);
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [playheadMicros, setPlayheadMicros] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  /** 布局诊断（由 Timeline 算出后回传）：缺失派生这类硬错误必须进提示条，绝不静默。 */
+  const [layoutIssues, setLayoutIssues] = useState<readonly LayoutIssue[]>([]);
+
+  // 演示用的本地播放头推进（30fps 的整数微秒近似：每 33ms 推 33ms）。
+  // 注意：**不是**时间基准实现 —— 真实播放走内核/解码器时钟（B2 阶段），这里只为让画面有动静。
+  useEffect(() => {
+    if (!playing) {
+      return undefined;
+    }
+    const handle = window.setInterval(() => {
+      setPlayheadMicros((previous) => previous + 33_000);
+    }, 33);
+    return () => {
+      window.clearInterval(handle);
+    };
+  }, [playing]);
+
+  const rulerMarks = useMemo(() => buildRulerMarks(30, pxPerSecond, scrollLeftPx), [pxPerSecond, scrollLeftPx]);
+
+  /** 拖动 → 意图：这是本文件唯一会「记住」用户编辑的地方，且记住的只是意图，不是模型。 */
+  const handleMoveIntent = useCallback(
+    (request: MoveIntentRequest) => {
+      const result = buildMoveIntent({
+        project,
+        clipId: request.clipId,
+        toTrackId: request.toTrackId,
+        pointerContentX: request.pointerContentX,
+        deltaPx: request.deltaPx,
+        pxPerSecond,
+        actor: 'me',
+        createdAtMs: Date.now(),
+        seq: intentSet.nextSeq,
+      });
+      if ('error' in result) {
+        // 意图没产生也要可见化（绝不静默）。
+        setLocalNotices((previous) => [
+          ...previous,
+          {
+            opId: { clock: { lamport: 0, actor: 'ui:me', seq: intentSet.nextSeq } },
+            rule: 'ui_intent_rejected',
+            message: result.error,
+          },
+        ]);
+        return;
+      }
+      // 落点与已有的未确认意图等价 → 不产生新意图（避免拖动噪音刷屏）。
+      const previous = intentSet.intents.find((item) => item.clipId === request.clipId);
+      if (previous !== undefined && samePlacement(previous.placement, result.intent.placement)) {
+        return;
+      }
+      setIntentSet((current) => upsertIntent(current, result.intent, result.nextSeq));
+      if (result.repairs.length > 0) {
+        setLocalNotices((previousNotices) => [...previousNotices, ...result.repairs]);
+      }
+    },
+    [intentSet, project, pxPerSecond],
+  );
+
+  /** 模拟「内核 ack 到达」：清空未确认意图与本地提示（真实实现由同步层回调驱动）。 */
+  const simulateAck = useCallback(() => {
+    setIntentSet(EMPTY_INTENT_SET);
+    setLocalNotices([]);
+  }, []);
+
+  /** 模拟「内核修复器回传」：展示一条服务端 RepairNotice（§1.2 修复可见化）。 */
+  const simulateRemoteRepair = useCallback(() => {
+    const notice: RepairNotice = {
+      opId: { clock: { lamport: 42, actor: 'peer:演员A', seq: 7 } },
+      rule: 'overlap_push_back',
+      message: '与相邻片段重叠：已把本片段推后 1 帧（29.97fps），请确认。',
+      beforeJson: JSON.stringify({ start: '3200000/1' }),
+      afterJson: JSON.stringify({ start: '3233367/1' }),
+    };
+    setAckNotices((previous) => [...previous, notice]);
+  }, []);
+
+  /**
+   * 「我知道了」：清空已读提示。
+   * 只在**本地已读状态**上生效 —— 不掩盖任何真值：布局诊断只要仍成立，下一帧布局重算后会再回来
+   * （这正是「修复绝不静默」的取舍：可见化优先于干净）。
+   */
+  const dismissAllNotices = useCallback(() => {
+    setAckNotices([]);
+    setLocalNotices([]);
+  }, []);
+
+  const pendingCount = intentSet.intents.filter((item) => item.state === 'PENDING').length;
+  const pendingIntentSummary = intentSet.intents
+    .filter((item) => item.state === 'PENDING')
+    .map((item) => ({ clipId: item.clipId, text: describePlacement(item.placement) }));
+  const localCursor: PresenceCursor = {
+    actor: '我',
+    trackId: 'track-video-1',
+    trackKind: TRACK_KIND_SEQUENCE,
+    playhead: fromMicros(playheadMicros),
+  };
+  const peerCursor: PresenceCursor = {
+    actor: '演员A',
+    trackId: 'track-video-1',
+    trackKind: TRACK_KIND_SEQUENCE,
+    playhead: fromMicros(4_200_000),
+  };
+  const peerRange: PresenceRange = {
+    key: 'peer-range-1',
+    actor: '演员A',
+    trackId: 'track-video-1',
+    start: fromMicros(2_000_000),
+    duration: fromMicros(2_000_000),
+    label: '正在看这一段',
+  };
+  const softLocks: readonly SoftLock[] = [
+    { clipId: DEMO_SOFT_LOCK_CLIP_ID, actor: '演员A', start: fromMicros(2_000_000), duration: fromMicros(2_000_000) },
+  ];
+
+  const notices: readonly RepairNotice[] = [
+    ...ackNotices,
+    // layout 的硬错误（例如 derived 缺失）也进提示条：跳过渲染绝不允许静默（§1.2 + 本包 layout 纪律）。
+    ...localNotices,
+    ...layoutIssues.map((issue, index) => ({
+      ...layoutIssueToNotice(issue, index),
+      // 覆盖 actor：这里的诊断来自「App 侧布局汇总」，与 Timeline 内部的布局是同一份结果，
+      // 因此沿用同一条诊断文案，只把来源标清便于排查。
+      opId: { clock: { lamport: 0, actor: 'ui:layout', seq: index } },
+    })),
+    ...collectIntentRepairs(intentSet),
+  ];
+
+  return (
+    <div className="dl-app">
+      <header className="dl-app__bar">
+        <div className="dl-app__title">
+          {project.name}
+          <span className="dl-app__badge">阶段 0 · 纵切骨架</span>
+        </div>
+        <div className="dl-app__meta">
+          <span>model {project.modelVersion}</span>
+          <span>
+            帧率 {project.frameRate.num.toString()}/{project.frameRate.den.toString()} 帧/秒
+          </span>
+          <span>
+            分辨率 {project.resolutionWidth}×{project.resolutionHeight} · {project.colorSpace}
+          </span>
+          <span>未确认意图 {pendingCount}</span>
+        </div>
+        <div className="dl-app__actions">
+          <button type="button" onClick={() => setPlaying((value) => !value)}>
+            {playing ? '暂停' : '播放'}
+          </button>
+          <button type="button" onClick={() => setPxPerSecond((value) => clamp(value / 1.5, MIN_PX_PER_SECOND, MAX_PX_PER_SECOND))}>
+            缩小
+          </button>
+          <button type="button" onClick={() => setPxPerSecond((value) => clamp(value * 1.5, MIN_PX_PER_SECOND, MAX_PX_PER_SECOND))}>
+            放大
+          </button>
+          {/* 这两个按钮模拟内核/同步层的回传，证明「ack 后本地意图消失、修复提示接管」这条链路。 */}
+          <button type="button" onClick={simulateAck} disabled={pendingCount === 0}>
+            模拟内核 ack
+          </button>
+          <button type="button" onClick={simulateRemoteRepair}>
+            模拟收到修复通知
+          </button>
+        </div>
+      </header>
+
+      <RepairBanner notices={notices} onDismiss={dismissAllNotices} />
+
+      <div className="dl-app__stage">
+        <div className="dl-ruler" style={{ height: `${RULER_HEIGHT_PX}px` }}>
+          {rulerMarks.map((mark) => (
+            <span key={mark.key} className="dl-ruler__mark" style={{ left: `${mark.x}px` }}>
+              {mark.label}
+            </span>
+          ))}
+          <span
+            className="dl-ruler__playhead"
+            style={{ left: `${playheadX(playheadMicros, pxPerSecond, scrollLeftPx)}px` }}
+            title={`播放头 ${playheadMicros}us`}
+          />
+        </div>
+        <Timeline
+          project={project}
+          pendingIntents={toPendingIntents(intentSet)}
+          pxPerSecond={pxPerSecond}
+          scrollLeftPx={scrollLeftPx}
+          onScrollChange={setScrollLeftPx}
+          onMoveIntent={handleMoveIntent}
+          onSelectClip={setSelectedClipId}
+          softLocks={softLocks}
+          cursors={[localCursor, peerCursor]}
+          ranges={[peerRange]}
+          notices={[]}
+          onDismissNotices={dismissAllNotices}
+          onLayoutIssues={setLayoutIssues}
+          showIssueList={false}
+        />
+      </div>
+
+      <footer className="dl-app__status">
+        <span>选中：{selectedClipId ?? '无'}</span>
+        <span>缩放：{pxPerSecond.toFixed(0)} px/秒</span>
+        <span>滚动：{scrollLeftPx.toFixed(0)} px</span>
+        <span>播放头：{playheadMicros}us</span>
+        {/* 幽灵态是 aria-hidden 的视觉预览，因此把「未确认意图是什么」用文字说一遍（可达性 + 可见化）。 */}
+        <span>
+          未确认意图：
+          {pendingIntentSummary.length === 0
+            ? '无'
+            : pendingIntentSummary.map((item) => `${item.clipId} ${item.text}`).join('；')}
+        </span>
+        <span className="dl-app__hint">
+          拖动片段：松手前是幽灵态（虚线 + 半透明）；序列型按顺序落位，时间型改位置；软占用只是提示，不阻止你编辑。
+        </span>
+      </footer>
+    </div>
+  );
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+function playheadX(playheadMicros: number, pxPerSecond: number, scrollLeftPx: number): number {
+  return microsToPx(playheadMicros, pxPerSecond) - scrollLeftPx;
+}
+
+/** 刻度尺刻度：每 stepSeconds 秒一个记号（纯展示，不参与时间量运算）。 */
+function buildRulerMarks(
+  stepSeconds: number,
+  pxPerSecond: number,
+  scrollLeftPx: number,
+): readonly { readonly key: string; readonly x: number; readonly label: string }[] {
+  const marks: { key: string; x: number; label: string }[] = [];
+  for (let second = 0; second < 120; second += stepSeconds) {
+    const x = second * pxPerSecond - scrollLeftPx;
+    if (x < -80 || x > 4000) {
+      continue;
+    }
+    marks.push({ key: `t${second}`, x, label: `${second}s` });
+  }
+  return marks;
+}

@@ -1,0 +1,84 @@
+{
+  "id": "S0-01",
+  "title": "两人并发移动同一片段：逻辑时钟全序决胜，两端结果一致",
+  "source": "§1.2 / WS2-01",
+  "schema_version": 1,
+  "notes": "alice 与 bob 的 lamport 相同，LWW 取最大 OpId：(1,\"bob\",1) > (1,\"alice\",1)，所以 bob 的锚点生效，c3 落在 c2 之前。delivery 故意让两端到达顺序相反，结果仍须逐字段一致。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c3",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c2", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "c3",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "c3",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "c2", "before": true, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "c3", "c2"] },
+    "assertions": [
+      { "actor": "alice", "path": "clip.c3.anchor.clip_id", "eq": "c2" },
+      { "actor": "alice", "path": "clip.c3.anchor.before", "eq": true },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "order.v1", "eq": ["c1", "c3", "c2"] },
+      { "path": "applied_ops", "eq": 2 }
+    ]
+  }
+}

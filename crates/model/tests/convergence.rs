@@ -1,0 +1,1347 @@
+//! 时间线内核集成测试（**L1 单元 + L2 属性的最小集**）。
+//!
+//! 这些测试存在的意义不是"证明代码能跑"，而是把四条协同判据钉死：
+//! 1. 幂等：同一 op 重复投递只生效一次（WS2-02）
+//! 2. 收敛与到达顺序无关（VS-01 / L2）
+//! 3. 并发插入锚点保持：锚点被删也不丢插入（WS1-03）
+//! 4. 修复必须可见：夹取/推后都产出 RepairNotice（§1.2）
+//!
+//! 测试函数名用 ASCII 而非中文：CI 以 `-D warnings` 跑 clippy，
+//! 而非 ASCII 标识符会触发 `uncommon_codepoints` 一类 lint，让"门禁噪音"淹没真问题。
+//!
+//! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
+
+use draftlink_model::{
+    apply_with_history, envelope, repair_overlaps, resolve_track_anchors, skeleton_timeline,
+    Anchor, Clip, DeleteClipOp, DeletePolicy, History, InsertClipOp, Intent, IntentState,
+    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Project, Rational, ResolutionVia,
+    SetPropertyOp, Timeline, TrackKind, TrimClipOp, UndoOp, SKELETON_ROOM,
+};
+
+fn rat(num: i64, den: i64) -> Rational {
+    Rational::new(num, den).unwrap_or(Rational::ZERO)
+}
+
+fn us(v: i64) -> Rational {
+    Rational::micros(v)
+}
+
+fn clip(id: &str, track: &str, in_us: i64, out_us: i64, anchor: Anchor) -> Clip {
+    Clip {
+        clip_id: id.to_string(),
+        track_id: track.to_string(),
+        asset_id: format!("sha256:{id}"),
+        source_in: us(in_us),
+        source_out: us(out_us),
+        anchor,
+        start: Rational::ZERO,
+        order_clock: None,
+        cut_clock: None,
+        place_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    }
+}
+
+fn op(id: OpId, kind: Operation) -> Op {
+    envelope(id, SKELETON_ROOM, "0.1.0", kind)
+}
+
+fn cid(lamport: u64, actor: &str, seq: u64) -> OpId {
+    OpId::new(LogicalClock::new(lamport, actor, seq))
+}
+
+fn insert(clip: Clip, anchor: Anchor, policy: DeletePolicy) -> Operation {
+    Operation::InsertClip(Box::new(InsertClipOp {
+        clip,
+        anchor,
+        on_anchor_deleted: policy,
+    }))
+}
+
+#[test]
+fn skeleton_exposes_both_track_kinds() {
+    let store = skeleton_timeline("alice");
+    let kinds: Vec<TrackKind> = store.timeline.tracks.values().map(|t| t.kind).collect();
+    assert!(kinds.contains(&TrackKind::Sequence), "必须有序列型轨道");
+    assert!(kinds.contains(&TrackKind::Timed), "必须有时间型轨道");
+}
+
+#[test]
+fn sequence_positions_are_derived_from_order() {
+    let mut store = skeleton_timeline("alice");
+    let ops = [
+        op(
+            store.next_op_id(),
+            insert(
+                clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ),
+        ),
+        op(
+            store.next_op_id(),
+            insert(
+                clip("c2", "track-video-1", 0, 2_000_000, Anchor::tail()),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ),
+        ),
+        op(
+            store.next_op_id(),
+            insert(
+                clip("c3", "track-video-1", 0, 500_000, Anchor::tail()),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ),
+        ),
+    ];
+    for o in &ops {
+        assert_eq!(store.apply(o).status, OpStatus::Applied);
+    }
+
+    let derived = store.timeline.derive_track("track-video-1");
+    let starts: Vec<Rational> = derived.iter().map(|(_, d)| d.start).collect();
+    assert_eq!(starts, vec![us(0), us(1_000_000), us(3_000_000)]);
+    let order: Vec<&str> = derived.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(order, vec!["c1", "c2", "c3"], "顺序是真相，位置是结果");
+}
+
+#[test]
+fn timed_positions_are_the_truth_and_sort_deterministically() {
+    let mut store = skeleton_timeline("alice");
+    let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    a.start = us(2_000_000);
+    let mut b = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    b.start = us(500_000);
+    for c in [a, b] {
+        let o = op(
+            store.next_op_id(),
+            insert(c, Anchor::tail(), DeletePolicy::Eager),
+        );
+        assert_eq!(store.apply(&o).status, OpStatus::Applied);
+    }
+    let derived = store.timeline.derive_track("track-audio-1");
+    let order: Vec<&str> = derived.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(order, vec!["b", "a"], "时间型按 start 排序");
+    assert_eq!(derived.first().map(|(_, d)| d.start), Some(us(500_000)));
+}
+
+#[test]
+fn duplicate_delivery_applies_once() {
+    let mut store = skeleton_timeline("alice");
+    let o = op(
+        store.next_op_id(),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    assert_eq!(store.apply(&o).status, OpStatus::Applied);
+    let after_first = store.state_fingerprint();
+
+    for _ in 0..5 {
+        assert_eq!(store.apply(&o).status, OpStatus::Duplicate);
+    }
+    assert_eq!(
+        store.state_fingerprint(),
+        after_first,
+        "重复投递必须无副作用"
+    );
+}
+
+#[test]
+fn convergence_is_independent_of_arrival_order() {
+    // 每个 actor 自己的 seq 必须唯一（幂等键就是 (actor, seq)）。
+    // 注意不要两个都写 `alice.next_op_id()`：那样 seq 递增，但下面 o3 用的是
+    // `bob.next_op_id()` = (bob,1)，而 `o1` 与 `o2` 若都用 lamport 1 也会撞键。
+    // 这里显式给出时钟，避免测试自己制造"看起来两条 op、其实一条被去重"的假象。
+    let o1 = op(
+        cid(1, "alice", 1),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let o2 = op(
+        cid(2, "alice", 2),
+        insert(
+            clip(
+                "c2",
+                "track-video-1",
+                0,
+                2_000_000,
+                Anchor::before_clip("c1"),
+            ),
+            Anchor::before_clip("c1"),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let o3 = op(
+        cid(3, "bob", 1),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!(0.5),
+        }),
+    );
+
+    // 模拟真实驱动的重放循环：一次投递后，把**被暂缓**的 op 再投一次
+    // （被拒绝 ≠ 被丢弃；见 TimelineStore::apply 的说明与 op_deferred_missing_target）。
+    fn apply_all_with_replay(store: &mut draftlink_model::TimelineStore, ops: &[&Op]) -> usize {
+        let mut deferred: Vec<Op> = Vec::new();
+        for op in ops {
+            if store.apply(op).status == OpStatus::Rejected {
+                deferred.push((*op).clone());
+            }
+        }
+        let mut rounds = 0;
+        while !deferred.is_empty() && rounds < 8 {
+            let mut next = Vec::new();
+            for op in &deferred {
+                if store.apply(op).status == OpStatus::Rejected {
+                    next.push(op.clone());
+                }
+            }
+            if next.len() == deferred.len() {
+                break; // 没有进展，避免死循环
+            }
+            deferred = next;
+            rounds += 1;
+        }
+        rounds
+    }
+
+    let mut forward = skeleton_timeline("alice");
+    apply_all_with_replay(&mut forward, &[&o1, &o2, &o3]);
+    let mut backward = skeleton_timeline("alice");
+    let rounds = apply_all_with_replay(&mut backward, &[&o3, &o2, &o1]);
+    assert!(rounds > 0, "o3（属性写入）先到时应被暂缓并在此后重放成功");
+    assert_eq!(
+        forward.state_fingerprint(),
+        backward.state_fingerprint(),
+        "同一 op 集合（含乱序到达后重放）必须收敛到同一状态"
+    );
+}
+
+#[test]
+fn property_write_arriving_before_its_clip_is_deferred_not_lost() {
+    // 乱序到达的经典形态：属性写入比它作用的片段先到。
+    // 正确行为是"暂缓 + 依赖补上后重放"，而不是永久丢弃 ——
+    // 后者会产生"一个客户端的调色生效了、另一个没生效"这种最难查的数据分歧。
+    let prop = op(
+        cid(1, "bob", 1),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!(0.42),
+        }),
+    );
+    let ins = op(
+        cid(2, "alice", 1),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+
+    let mut store = skeleton_timeline("alice");
+    // 1) 属性先到：必须被暂缓（而 `seen` 要撤回，允许重试）
+    let first = store.apply(&prop);
+    assert_eq!(first.status, OpStatus::Rejected);
+    assert!(
+        first
+            .repairs
+            .iter()
+            .any(|r| r.rule == "op_deferred_missing_target"),
+        "暂缓必须可见"
+    );
+    assert!(
+        !store.seen.contains(&prop.key()),
+        "被暂缓的 op 不得留在去重表里，否则永远无法重试"
+    );
+
+    // 2) 片段到达：此时暂缓队列会被自动排空，属性写入**当场重放并生效**
+    //    （这是模型内建的行为，驱动不必手写重试循环）
+    assert_eq!(store.apply(&ins).status, OpStatus::Applied);
+    assert_eq!(store.deferred_count(), 0, "插入到达后暂缓队列应被自动排空");
+
+    // 3) 再显式投一次：已被处理过，因此是幂等的 Duplicate（不是丢，也不是重复生效）
+    assert_eq!(store.apply(&prop).status, OpStatus::Duplicate);
+    let v = store
+        .timeline
+        .clips
+        .get("c1")
+        .and_then(|c| c.properties.iter().find(|p| p.key == "opacity"))
+        .map(|p| p.value.clone());
+    assert_eq!(v, Some(serde_json::json!(0.42)), "暂缓后的重放必须真正生效");
+
+    // 4) 幂等仍然成立：再投一次不产生变化
+    let fp = store.state_fingerprint();
+    assert_eq!(store.apply(&prop).status, OpStatus::Duplicate);
+    assert_eq!(store.state_fingerprint(), fp);
+}
+
+#[test]
+fn concurrent_insert_at_same_anchor_does_not_diverge() {
+    // 这是阶段 0 自检抓到的一个**真实收敛缺陷**的回归测试。
+    //
+    // 第一版实现把片段"插到顺序表的某个下标"，于是顺序表是**到达顺序**的函数：
+    //   alice 先收 cA 得 [cA, cB, c1]；bob 先收 cB 得 [cB, cA, c1] → 两端永久发散。
+    //
+    // 修法：顺序 = 锚点的纯函数（确定性拓扑排序，就绪集合内按 clip_id 决胜）。
+    // 因此这条测试必须**两端顺序完全相同**，包括并发插入的相对次序。
+    let ins_c1 = op(
+        cid(1, "alice", 1),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let ins_ca = op(
+        cid(2, "alice", 2),
+        insert(
+            clip("cA", "track-video-1", 0, 500_000, Anchor::before_clip("c1")),
+            Anchor::before_clip("c1"),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let ins_cb = op(
+        cid(2, "bob", 1),
+        insert(
+            clip("cB", "track-video-1", 0, 500_000, Anchor::before_clip("c1")),
+            Anchor::before_clip("c1"),
+            DeletePolicy::Recycle,
+        ),
+    );
+
+    let mut forward = skeleton_timeline("alice");
+    for o in [&ins_c1, &ins_ca, &ins_cb] {
+        let _ = forward.apply(o);
+    }
+    let mut backward = skeleton_timeline("alice");
+    for o in [&ins_c1, &ins_cb, &ins_ca] {
+        let _ = backward.apply(o);
+    }
+
+    let order_f = forward.timeline.sequences.get("track-video-1").cloned();
+    let order_b = backward.timeline.sequences.get("track-video-1").cloned();
+    assert_eq!(
+        order_f, order_b,
+        "并发插入同一锚点必须得到同一个顺序（规则：就绪集合内按 clip_id 字典序）"
+    );
+    assert_eq!(
+        forward.state_fingerprint(),
+        backward.state_fingerprint(),
+        "两端状态指纹必须相同"
+    );
+    assert_eq!(
+        order_f,
+        Some(vec!["cA".to_string(), "cB".to_string(), "c1".to_string()]),
+        "cA / cB 都锚在 c1 之前，二者之间按 clip_id 决胜"
+    );
+}
+
+#[test]
+fn same_anchor_insert_order_is_stable_across_three_replicas() {
+    // 三端、三种到达顺序，结果必须一致（对应 VS-02 的"三端收敛"判据）。
+    let ops = [
+        op(
+            cid(1, "alice", 1),
+            insert(
+                clip("base", "track-video-1", 0, 1_000_000, Anchor::tail()),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ),
+        ),
+        op(
+            cid(2, "alice", 2),
+            insert(
+                clip(
+                    "x",
+                    "track-video-1",
+                    0,
+                    100_000,
+                    Anchor::before_clip("base"),
+                ),
+                Anchor::before_clip("base"),
+                DeletePolicy::Recycle,
+            ),
+        ),
+        op(
+            cid(2, "bob", 1),
+            insert(
+                clip(
+                    "y",
+                    "track-video-1",
+                    0,
+                    100_000,
+                    Anchor::before_clip("base"),
+                ),
+                Anchor::before_clip("base"),
+                DeletePolicy::Recycle,
+            ),
+        ),
+        op(
+            cid(2, "carol", 1),
+            insert(
+                clip(
+                    "z",
+                    "track-video-1",
+                    0,
+                    100_000,
+                    Anchor::before_clip("base"),
+                ),
+                Anchor::before_clip("base"),
+                DeletePolicy::Recycle,
+            ),
+        ),
+    ];
+    let orders = [[0usize, 1, 2, 3], [0, 3, 2, 1], [0, 2, 1, 3]];
+    let mut fingerprints = Vec::new();
+    for pattern in orders {
+        let mut store = skeleton_timeline("alice");
+        for i in pattern {
+            if let Some(o) = ops.get(i) {
+                let _ = store.apply(o);
+            }
+        }
+        fingerprints.push(store.state_fingerprint());
+        assert_eq!(
+            store.timeline.sequences.get("track-video-1").cloned(),
+            Some(vec![
+                "x".to_string(),
+                "y".to_string(),
+                "z".to_string(),
+                "base".to_string()
+            ]),
+            "三种到达顺序必须给出同一顺序"
+        );
+    }
+    assert!(
+        fingerprints.windows(2).all(|w| w.first() == w.get(1)),
+        "三端指纹必须相同"
+    );
+}
+
+#[test]
+fn eager_delete_exits_ordering_recycle_keeps_slot() {
+    // `Tombstone.policy` 存在的理由：两种删除策略必须在**行为**上不同。
+    //
+    // 构造刻意用"c1 锚到轨道**头部**、c2 锚在 c1 之后"：
+    // - `Recycle`：c2 仍是定序成员（保留槽位），顺序里看得出来是 `[c1, c2]`；
+    // - `Eager`：c2 退出定序，顺序里只剩 `[c1]`。
+    //
+    // （早先这里用 `Anchor::tail()` 当 c1 的锚点。那会让 c2 被分组的**闭包**吸进
+    //  `at_head` 组，于是两种策略排出来一样 —— 那是测试构造的缺陷，不是策略没了区别：
+    //  两个片段都锚在尾部时，"谁在前"本来就没有确定答案。）
+    let build = |policy: DeletePolicy| {
+        let mut store = skeleton_timeline("alice");
+        for (id, anchor) in [("c1", Anchor::head()), ("c2", Anchor::after_clip("c1"))] {
+            // 用 store 自己的时钟分配 opId：同一条 op 被重复 apply 会被幂等层拦掉，
+            // 那样两个片段根本插不进去（这正是 W2-02 幂等性的副作用之一）。
+            let op_id = store.next_op_id();
+            let o = op(
+                op_id,
+                insert(
+                    clip(id, "track-video-1", 0, 1_000_000, anchor.clone()),
+                    anchor,
+                    policy,
+                ),
+            );
+            let _ = store.apply(&o);
+        }
+        let del = op(
+            store.next_op_id(),
+            Operation::DeleteClip(DeleteClipOp {
+                clip_id: "c2".to_string(),
+                policy,
+                recycle_window_ms: if policy == DeletePolicy::Recycle {
+                    60_000
+                } else {
+                    0
+                },
+            }),
+        );
+        let _ = store.apply(&del);
+        store
+    };
+
+    let recycled = build(DeletePolicy::Recycle);
+    let eager = build(DeletePolicy::Eager);
+    assert_eq!(
+        recycled.timeline.sequences.get("track-video-1").cloned(),
+        Some(vec!["c1".to_string(), "c2".to_string()]),
+        "Recycle 必须保留顺序槽位（回收区的定义）"
+    );
+    assert_eq!(
+        eager.timeline.sequences.get("track-video-1").cloned(),
+        Some(vec!["c1".to_string()]),
+        "Eager 必须让片段退出定序"
+    );
+    assert_ne!(
+        recycled.state_fingerprint(),
+        eager.state_fingerprint(),
+        "两种策略的状态必须可区分，否则 policy 字段毫无作用"
+    );
+}
+
+#[test]
+fn anchor_cycle_is_broken_deterministically_and_visibly() {
+    // 锚点互指（成环）不能死循环，也不能静默：按 clip_id 顺序打破并产出可见修复。
+    let mut store = skeleton_timeline("alice");
+    let a = op(
+        cid(1, "alice", 1),
+        insert(
+            clip("a", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&a);
+    let b = op(
+        cid(2, "alice", 2),
+        insert(
+            clip("b", "track-video-1", 0, 1_000_000, Anchor::after_clip("a")),
+            Anchor::after_clip("a"),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&b);
+    // 把 a 移到 b 之后 ⇒ a→b 与 b→a 同时存在，成环
+    let mv = op(
+        cid(3, "alice", 3),
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "a".to_string(),
+            to_track_id: "track-video-1".to_string(),
+            to_anchor: Anchor::after_clip("b"),
+            to_start: Rational::ZERO,
+            keep_linkage: false,
+        })),
+    );
+    let outcome = store.apply(&mv);
+    assert_eq!(outcome.status, OpStatus::Applied, "成环也要给出确定结果");
+    assert!(
+        outcome
+            .repairs
+            .iter()
+            .any(|r| r.rule == "anchor_cycle_broken_by_clip_id"),
+        "打破成环必须可见（绝不静默），实际修复项：{:?}",
+        outcome
+            .repairs
+            .iter()
+            .map(|r| r.rule.as_str())
+            .collect::<Vec<_>>()
+    );
+    let order = store
+        .timeline
+        .sequences
+        .get("track-video-1")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        order.len(),
+        2,
+        "两个片段都必须留在顺序里（不得因成环丢片段）"
+    );
+}
+
+#[test]
+fn insert_survives_anchor_deletion() {
+    let mut store = skeleton_timeline("alice");
+    let ins_c1 = op(
+        store.next_op_id(),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&ins_c1);
+
+    // 并发：alice 用 **Recycle** 删除 c1；bob 把 c2 插在 c1 之前。
+    // 回收区语义：窗口内 c1 仍是可锚定目标 ⇒ 插入**按原锚点就地保留**意图，不降级。
+    let del = op(
+        store.next_op_id(),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "c1".to_string(),
+            policy: DeletePolicy::Recycle,
+            recycle_window_ms: 30_000,
+        }),
+    );
+    let anchor = Anchor::before_clip("c1");
+    let ins_c2 = op(
+        cid(99, "bob", 1),
+        insert(
+            clip("c2", "track-video-1", 0, 500_000, anchor.clone()),
+            anchor,
+            DeletePolicy::Recycle,
+        ),
+    );
+
+    let _ = store.apply(&del);
+    let outcome = store.apply(&ins_c2);
+    assert_eq!(outcome.status, OpStatus::Applied, "插入不能被丢弃");
+    assert!(
+        store.timeline.clips.contains_key("c2"),
+        "锚点被删后插入的片段必须存在（不得静默丢失）"
+    );
+    // 回收窗口内：锚点仍可解析，插入落在 c1 之前（顺序变化必须可见）
+    assert!(
+        outcome
+            .repairs
+            .iter()
+            .any(|r| r.rule == "sequence_order_changed"),
+        "回收区内的插入必须可见地改变顺序"
+    );
+    let order = store.timeline.sequences.get("track-video-1").cloned();
+    assert_eq!(
+        order,
+        Some(vec!["c2".to_string(), "c1".to_string()]),
+        "回收窗口内锚点仍有效：c2 应落在 c1 之前（用户意图被保住）"
+    );
+}
+
+#[test]
+fn eager_delete_makes_anchor_unresolvable_and_falls_back() {
+    // 与上一条对照：Eager 删除 ⇒ 片段**退出定序**，锚定它的插入必须走 fallback，
+    // 且降级过程必须可见。这条测试是 `Tombstone.policy` 存在的意义所在：
+    // 如果 Eager 与 Recycle 行为相同，那个字段就是装饰。
+    let mut store = skeleton_timeline("alice");
+    for (id, anchor) in [
+        ("c1", Anchor::tail()),
+        ("c2", Anchor::after_clip("c1")),
+        ("c3", Anchor::after_clip("c2")),
+    ] {
+        let o = op(
+            store.next_op_id(),
+            insert(
+                clip(id, "track-video-1", 0, 1_000_000, anchor.clone()),
+                anchor,
+                DeletePolicy::Eager,
+            ),
+        );
+        let _ = store.apply(&o);
+    }
+
+    let del = op(
+        store.next_op_id(),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "c2".to_string(),
+            policy: DeletePolicy::Eager,
+            recycle_window_ms: 0,
+        }),
+    );
+    let _ = store.apply(&del);
+
+    // c2 退出定序后，锚定它的插入必须回退到 fallback（这里指向 c3）
+    let mut anchor = Anchor::before_clip("c2");
+    anchor.fallback_anchor = Some("c3".to_string());
+    let ins = op(
+        cid(120, "bob", 1),
+        insert(
+            clip("cNew", "track-video-1", 0, 250_000, anchor.clone()),
+            anchor,
+            DeletePolicy::Eager,
+        ),
+    );
+    let outcome = store.apply(&ins);
+    assert_eq!(outcome.status, OpStatus::Applied, "回退后插入仍必须成功");
+    assert!(
+        store.timeline.clips.contains_key("cNew"),
+        "回退路径也绝不能丢插入"
+    );
+    let order = store
+        .timeline
+        .sequences
+        .get("track-video-1")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !order.contains(&"c2".to_string()),
+        "Eager 删除的片段必须退出定序，实际顺序：{order:?}"
+    );
+    let pos_new = order.iter().position(|id| id == "cNew");
+    let pos_c3 = order.iter().position(|id| id == "c3");
+    assert!(
+        pos_new.is_some() && pos_c3.is_some() && pos_new < pos_c3,
+        "cNew 应落在 fallback 目标 c3 之前，实际顺序：{order:?}"
+    );
+}
+
+#[test]
+fn zero_duration_trim_is_clamped_to_one_frame_and_visible() {
+    let mut store = skeleton_timeline("alice");
+    let frame = store.timeline.project.frame_duration();
+    let o = op(
+        store.next_op_id(),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&o);
+
+    let trim = op(
+        store.next_op_id(),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "c1".to_string(),
+            new_source_in: us(200_000),
+            new_source_out: us(200_000),
+            ripple: false,
+        }),
+    );
+    let outcome = store.apply(&trim);
+    assert_eq!(outcome.status, OpStatus::Applied);
+    let c = store.timeline.clips.get("c1");
+    assert!(c.is_some(), "c1 必须还在");
+    if let Some(c) = c {
+        assert_eq!(c.duration(), Some(frame), "零时长必须被夹取为恰好一帧");
+    }
+    assert!(
+        outcome
+            .repairs
+            .iter()
+            .any(|r| r.rule == "zero_duration_to_one_frame"),
+        "夹取必须产出可见修复项"
+    );
+}
+
+#[test]
+fn timed_overlap_is_pushed_back_deterministically() {
+    // 时间型轨道上插入重叠片段：apply 当时就必须完成修复（不能等下一次体检），
+    // 否则"插入后状态合法"这条不变量在每个 apply 上都不成立。
+    let mut store = skeleton_timeline("alice");
+    let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    a.start = us(0);
+    let mut b = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    b.start = us(500_000);
+
+    let mut repairs = Vec::new();
+    for c in [a, b] {
+        let o = op(
+            store.next_op_id(),
+            insert(c, Anchor::tail(), DeletePolicy::Eager),
+        );
+        repairs.extend(store.apply(&o).repairs);
+    }
+    assert!(
+        repairs.iter().any(|r| r.rule == "overlap_push_back"),
+        "插入造成的重叠必须当场修复并可见"
+    );
+    assert!(
+        repairs
+            .iter()
+            .filter(|r| r.rule == "overlap_push_back")
+            .all(|r| !r.after.is_empty()),
+        "修复项必须带修复后位置（用于 UI 文案与审计）"
+    );
+
+    let derived = store.timeline.derive_track("track-audio-1");
+    let mut cursor = Rational::ZERO;
+    for (c, span) in &derived {
+        assert!(
+            span.start >= cursor,
+            "片段 {c} 起点 {:?} 早于前一段结束 {:?}",
+            span.start,
+            cursor
+        );
+        cursor = span.start.checked_add(span.duration).unwrap_or(cursor);
+    }
+
+    // 再跑一次全量体检：已经合法的时间线不应再产生修复项（幂等）。
+    let second = repair_overlaps(&mut store.timeline, &cid(500, "system", 1));
+    assert!(second.is_empty(), "已合法的时间线再次体检不应产生修复噪音");
+}
+
+#[test]
+fn timed_insert_overlap_converges_regardless_of_order() {
+    // 先插 a 再插 b、与先插 b 再插 a，必须收敛到同一布局。
+    // 这是"插入时立即修复"能否接受的关键前提。
+    let mk = |x: i64, id: &str| {
+        let mut c = clip(id, "track-audio-1", 0, 1_000_000, Anchor::tail());
+        c.start = us(x);
+        c
+    };
+    let ins_a = |l: u64| {
+        op(
+            cid(l, "alice", l),
+            insert(mk(0, "a"), Anchor::tail(), DeletePolicy::Eager),
+        )
+    };
+    let ins_b = |l: u64| {
+        op(
+            cid(l, "alice", l),
+            insert(mk(500_000, "b"), Anchor::tail(), DeletePolicy::Eager),
+        )
+    };
+
+    let mut a_first = skeleton_timeline("alice");
+    let _ = a_first.apply(&ins_a(1));
+    let _ = a_first.apply(&ins_b(2));
+
+    let mut b_first = skeleton_timeline("alice");
+    let _ = b_first.apply(&ins_b(1));
+    let _ = b_first.apply(&ins_a(2));
+
+    assert_eq!(
+        a_first.timeline.derive_track("track-audio-1"),
+        b_first.timeline.derive_track("track-audio-1"),
+        "插入顺序不同也必须收敛到同一布局"
+    );
+    assert_eq!(
+        a_first.timeline.derive_track("track-audio-1"),
+        b_first.timeline.derive_track("track-audio-1"),
+        "派生结果必须只依赖顺序表排序，而不依赖插入先后"
+    );
+}
+
+/// 时间线状态指纹在"时间型重叠"场景下也必须与到达顺序无关。
+#[test]
+fn timed_overlap_state_fingerprint_is_order_independent() {
+    let o1 = op(
+        cid(1, "alice", 1),
+        insert(
+            {
+                let mut c = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+                c.start = us(0);
+                c
+            },
+            Anchor::tail(),
+            DeletePolicy::Eager,
+        ),
+    );
+    let o2 = op(
+        cid(2, "bob", 1),
+        insert(
+            {
+                let mut c = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+                c.start = us(700_000);
+                c
+            },
+            Anchor::tail(),
+            DeletePolicy::Eager,
+        ),
+    );
+    let mut forward = skeleton_timeline("alice");
+    let _ = forward.apply(&o1);
+    let _ = forward.apply(&o2);
+    let mut backward = skeleton_timeline("alice");
+    let _ = backward.apply(&o2);
+    let _ = backward.apply(&o1);
+    assert_eq!(
+        forward.state_fingerprint(),
+        backward.state_fingerprint(),
+        "重叠修复必须收敛，否则用户会看到两端的音频位置不同"
+    );
+}
+
+#[test]
+fn properties_are_lww_and_late_writes_are_dropped() {
+    let mut store = skeleton_timeline("alice");
+    let ins = op(
+        store.next_op_id(),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&ins);
+
+    // 幂等键是 (actor, seq)：`ins` 已经用掉 alice 的 seq=1，
+    // 所以"更新"的写入必须用 seq=2，否则会被去重层拦掉（那不是 LWW 的判定）。
+    let newer = op(
+        cid(10, "alice", 2),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!(0.9),
+        }),
+    );
+    let older = op(
+        cid(3, "bob", 1),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!(0.1),
+        }),
+    );
+    assert_eq!(store.apply(&newer).status, OpStatus::Applied);
+    assert_eq!(store.apply(&older).status, OpStatus::Duplicate);
+    let v = store
+        .timeline
+        .clips
+        .get("c1")
+        .and_then(|c| c.properties.iter().find(|p| p.key == "opacity"))
+        .map(|p| p.value.clone());
+    assert_eq!(v, Some(serde_json::json!(0.9)), "LWW 必须保留更新的写入");
+}
+
+#[test]
+fn undo_cannot_touch_other_actors_work() {
+    let mut timeline = Timeline::empty(Project::empty("p", "t"));
+    let mut history = History::new();
+    let mut repairs = Vec::new();
+
+    let ins = op(
+        cid(1, "alice", 1),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    // bob 想撤销 alice 的操作：必须被拒绝（WS1-05 他人成果零损失）
+    let evil = op(
+        cid(2, "bob", 1),
+        Operation::Undo(UndoOp {
+            actor: "alice".to_string(),
+            undone_op_ids: vec![ins.id.clone()],
+            redo: false,
+        }),
+    );
+    let s = apply_with_history(&mut timeline, &mut history, &evil, &mut repairs);
+    assert_eq!(s, OpStatus::Rejected, "不能替别人撤销");
+    assert!(
+        repairs.iter().any(|r| r.rule == "undo_actor_mismatch"),
+        "拒绝理由必须可见"
+    );
+}
+
+#[test]
+fn local_intent_is_separate_from_confirmed_state() {
+    let mut store = skeleton_timeline("alice");
+    let ins = op(
+        store.next_op_id(),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&ins);
+    let mv = op(
+        store.next_op_id(),
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "c1".to_string(),
+            to_track_id: "track-video-1".to_string(),
+            to_anchor: Anchor::tail(),
+            to_start: Rational::ZERO,
+            keep_linkage: true,
+        })),
+    );
+    let intent = Intent {
+        op: mv,
+        created_at_unix_ms: 1_700_000_000_000,
+        state: IntentState::Pending,
+    };
+    assert_eq!(intent.state, IntentState::Pending);
+    // created_at 只做展示排序，绝不参与顺序判定 —— 顺序由逻辑时钟决定。
+    assert!(intent.op.id.clock.lamport > 0);
+}
+
+#[test]
+fn fingerprint_ignores_derived_results() {
+    let mut a = skeleton_timeline("alice");
+    let mut b = skeleton_timeline("alice");
+    let o = op(
+        a.next_op_id(),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = a.apply(&o);
+    let _ = b.apply(&o);
+    let f1 = a.state_fingerprint();
+    let _ = b.timeline.derive_all();
+    assert_eq!(f1, b.state_fingerprint(), "派生不能改变状态指纹");
+}
+
+#[test]
+fn illegal_op_is_rejected_without_side_effects() {
+    let mut store = skeleton_timeline("alice");
+    let before = store.state_fingerprint();
+    let bad = op(
+        cid(9, "alice", 9),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "missing-clip".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(1000),
+            ripple: false,
+        }),
+    );
+    assert_eq!(store.apply(&bad).status, OpStatus::Rejected);
+    assert_eq!(
+        store.state_fingerprint(),
+        before,
+        "被拒绝的 op 不得留下痕迹"
+    );
+}
+
+#[test]
+fn non_integer_frame_rate_keeps_exact_time() {
+    // 29.97fps：一帧 = 1e6 ÷ (30000/1001) = 100100/3 ≈ 33366.67 微秒（除不尽），
+    // 10 帧 = 1001000/3 ≈ 333666.67 微秒。全程精确有理数，不允许出现浮点误差。
+    let store = skeleton_timeline("alice");
+    let frame = store.timeline.project.frame_duration();
+    assert_eq!(frame, rat(100_100, 3), "一帧必须是精确有理数微秒");
+    let ten = frame.checked_mul(Rational::micros(10));
+    assert_eq!(
+        ten,
+        Some(rat(1_001_000, 3)),
+        "10 帧的时长必须是精确值（1001000/3 微秒）"
+    );
+    // 交叉验证量纲：一帧 × 帧率 必须精确等于 1 秒
+    assert_eq!(
+        frame.checked_mul(store.timeline.project.frame_rate),
+        Some(Rational::secs(1)),
+        "一帧 × 帧率 必须回到 1 秒"
+    );
+}
+
+#[test]
+fn idempotency_key_is_actor_and_seq() {
+    let o = op(
+        cid(5, "alice", 3),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    assert_eq!(o.key().actor, "alice");
+    assert_eq!(o.key().seq, 3);
+    assert_eq!(o.actor(), "alice");
+}
+
+#[test]
+fn project_frame_duration_is_exact_for_2997() {
+    let p = Project::empty("p", "t");
+    assert_eq!(
+        p.frame_rate,
+        Rational::new(30_000, 1001).unwrap_or(rat(1, 1))
+    );
+    assert_eq!(p.frame_duration(), rat(1_000_000 * 1001, 30_000));
+}
+
+// ---------------------------------------------------------------------------
+// 定序身份（Clip::order_clock）：并发插入同一锚点时"谁先写下谁在前"
+// ---------------------------------------------------------------------------
+
+/// 在 `track-video-1` 上插一个片段，锚点 / 时钟显式给出。
+fn insert_at(id: &str, in_us: i64, out_us: i64, anchor: Anchor, clock: OpId) -> Op {
+    op(
+        clock,
+        insert(
+            clip(id, "track-video-1", in_us, out_us, anchor.clone()),
+            anchor,
+            DeletePolicy::Recycle,
+        ),
+    )
+}
+
+fn order_of(store: &draftlink_model::TimelineStore, track: &str) -> Vec<String> {
+    store
+        .timeline
+        .sequences
+        .get(track)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn concurrent_insert_order_follows_opid_not_clip_id() {
+    // 两个片段在同一锚点（轨道尾部）并发插入。
+    // 用例规范（tests/timeline-scenarios/README.md §2.3）定死：同时就绪者取 OpId 最小先出。
+    // 故意让"OpId 小的 id 字典序更大"（a2 < z1 按 OpId，但 "z1" < "a2" 按字典序），
+    // 这样若实现仍按 clip_id 决胜，本条断言必然失败 —— 它守的是规范，不是巧合。
+    let ops = [
+        insert_at("z1", 0, 1_000_000, Anchor::tail(), cid(1, "alice", 1)),
+        insert_at("a2", 0, 1_000_000, Anchor::tail(), cid(2, "bob", 1)),
+    ];
+
+    for order in [[0_usize, 1].as_slice(), [1, 0].as_slice()] {
+        let mut store = skeleton_timeline("observer");
+        for i in order {
+            let o = ops.get(*i).unwrap_or(&ops[0]);
+            assert_eq!(store.apply(o).status, OpStatus::Applied);
+        }
+        assert_eq!(
+            order_of(&store, "track-video-1"),
+            vec!["z1".to_string(), "a2".to_string()],
+            "并发插入的先后必须由 OpId 决定（(1,alice,1) < (2,bob,1)），与到达顺序无关"
+        );
+    }
+}
+
+#[test]
+fn concurrent_insert_order_is_replica_independent_for_three_orders() {
+    // 三个片段锚在同一点，三种到达顺序 → 同一个顺序（VS-01 的最小形态）。
+    let ops = [
+        insert_at("c3", 0, 1_000_000, Anchor::tail(), cid(3, "carol", 1)),
+        insert_at("c1", 0, 1_000_000, Anchor::tail(), cid(1, "alice", 1)),
+        insert_at("c2", 0, 1_000_000, Anchor::tail(), cid(2, "bob", 1)),
+    ];
+    let mut fingerprints = Vec::new();
+    for order in [
+        [0_usize, 1, 2].as_slice(),
+        [2, 1, 0].as_slice(),
+        [1, 0, 2].as_slice(),
+    ] {
+        let mut store = skeleton_timeline("observer");
+        for i in order {
+            let o = ops.get(*i).unwrap_or(&ops[0]);
+            assert_eq!(store.apply(o).status, OpStatus::Applied);
+        }
+        assert_eq!(
+            order_of(&store, "track-video-1"),
+            vec!["c1".to_string(), "c2".to_string(), "c3".to_string()]
+        );
+        fingerprints.push(store.state_fingerprint());
+    }
+    assert_eq!(
+        fingerprints.first(),
+        fingerprints.get(1),
+        "同一组 op 的三种到达顺序必须收敛到同一状态指纹"
+    );
+    assert_eq!(fingerprints.get(1), fingerprints.get(2));
+}
+
+// ---------------------------------------------------------------------------
+// 回收窗口：按逻辑 tick 关闭（不是 wall clock）
+// ---------------------------------------------------------------------------
+
+/// 造一条"原锚点已进回收区"的时间线：
+/// - `c1`（锚点 = 轨道尾）先插入；
+/// - `c1` 被 `Recycle` 删除，删除 op 的 lamport = `delete_lamport`，窗口 `window_ms`；
+/// - `cC` 锚定 `c1` 之前，`fallback_anchor = None`，OpId 显式给出。
+///
+/// 返回 store 与"把 observed_lamport 推高到某个值"所需的填充 op。
+fn recycle_setup(
+    delete_lamport: u64,
+    window_ms: u64,
+    insert_lamport: u64,
+) -> draftlink_model::TimelineStore {
+    let mut store = skeleton_timeline("observer");
+    let c1 = insert_at("c1", 0, 1_000_000, Anchor::tail(), cid(1, "alice", 1));
+    assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+
+    let del = op(
+        cid(delete_lamport, "alice", 2),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "c1".to_string(),
+            policy: DeletePolicy::Recycle,
+            recycle_window_ms: window_ms,
+        }),
+    );
+    assert_eq!(store.apply(&del).status, OpStatus::Applied);
+
+    let cc = insert_at(
+        "cC",
+        0,
+        1_000_000,
+        Anchor::before_clip("c1"),
+        cid(insert_lamport, "bob", 1),
+    );
+    assert_eq!(store.apply(&cc).status, OpStatus::Applied);
+    store
+}
+
+#[test]
+fn recycle_window_still_open_keeps_anchor_resolvable() {
+    // 删除 lamport = 2，窗口 1000ms = 1000 tick → 上界 1002。
+    // 当前观测到的最大 lamport 只有 3 → 窗口仍开 → via = recycle。
+    let store = recycle_setup(2, 1000, 3);
+    let info = resolved_of(&store, "cC");
+    assert_eq!(
+        info.target.as_deref(),
+        Some("c1"),
+        "窗口内必须仍能锚定到回收区的墓碑"
+    );
+    assert_eq!(info.via, ResolutionVia::Recycle);
+    assert_eq!(info.target_name(), "c1");
+}
+
+#[test]
+fn recycle_window_closed_falls_back_and_is_visible() {
+    // 删除 lamport = 2，窗口 1ms = 1 tick → 上界 3。
+    // 插入 op 自身 lamport = 10 > 3 → 插入发生的那一刻窗口就是关的。
+    //
+    // 这里刻意让"窗口在插入时已关"，因为**插入时**是唯一有 op 可以承载可见化记录的
+    // 时刻：`cC` 因此立刻走 fallback → 落到轨道端点，via = fallback_boundary，
+    // 并产出 `anchor_fallback_applied`。窗口"从开到关"那一刻没有 op，所以它本身
+    // 不产出修复项 —— 这个缺口登记在 known-gaps 的 G-29 补充项里，不在这里假装有。
+    let store = recycle_setup(2, 1, 10);
+
+    let info = resolved_of(&store, "cC");
+    assert_eq!(info.target, None, "窗口关闭后原锚点不可用");
+    assert!(info.is_head(), "before = true 时应落到轨道头部");
+    assert_eq!(
+        info.via,
+        ResolutionVia::FallbackBoundary,
+        "窗口关闭属于降级，必须与「从未有过锚点」区分开（可见化依据）"
+    );
+
+    // 降级必须产出可见修复项（§1.2 修复可见化，绝不静默）。
+    let saw_fallback = store
+        .repairs
+        .iter()
+        .any(|r| r.rule == "anchor_fallback_applied");
+    assert!(
+        saw_fallback,
+        "锚点降级必须留下可见修复项，实际修复项：{:?}",
+        store
+            .repairs
+            .iter()
+            .map(|r| r.rule.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn window_closure_after_the_fact_is_queryable_even_without_a_repair_notice() {
+    // 与上一条互补：插入**在**窗口内（via = recycle），随后观测时钟被推高，
+    // 窗口关闭 → 同一个锚点解析从 `recycle` 变为 `fallback_boundary`。
+    //
+    // 这条测试钉死两件事：
+    // 1. 窗口判据读的是**当前的** observed_lamport，不是"插入时的快照"；
+    // 2. 状态（`Clip.anchor`）**没有被偷偷改写** —— 变的只是解析结果。
+    //    如果哪天有人为了"让 UI 看起来对"而在窗口关闭时去改锚点，这条会失败。
+    let mut store = recycle_setup(2, 3, 3);
+    let c3 = Anchor::before_clip("c1");
+    assert_eq!(
+        store.timeline.clips.get("cC").map(|c| c.anchor.clone()),
+        Some(c3.clone()),
+        "锚点必须原样保留（解析是只读的）"
+    );
+
+    let via_before = resolved_of(&store, "cC").via;
+    assert_eq!(via_before, ResolutionVia::Recycle);
+
+    // 把观测时钟推高到窗口上界之外（上界 = 2 + 3 = 5）。
+    let probe = op(
+        cid(9, "carol", 1),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "does-not-exist".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(1),
+            ripple: false,
+        }),
+    );
+    assert_eq!(store.apply(&probe).status, OpStatus::Rejected);
+    assert_eq!(store.timeline.observed_lamport, 9);
+
+    let via_after = resolved_of(&store, "cC").via;
+    assert_eq!(
+        via_after,
+        ResolutionVia::FallbackBoundary,
+        "窗口关闭后解析路径必须改变（这是可查询的可见化）"
+    );
+    assert_eq!(
+        store.timeline.clips.get("cC").map(|c| c.anchor.clone()),
+        Some(c3),
+        "解析路径变了，但锚点状态不许被改写"
+    );
+}
+
+#[test]
+fn recycle_window_boundary_is_inclusive() {
+    // 边界值：observed_lamport == 上界时窗口**仍开**（`<=`，与 README §2.1 第 3 条一致）。
+    // 删除 lamport = 2，窗口 3ms = 3 tick → 上界 5；把观测推到 5。
+    let mut store = recycle_setup(2, 3, 3);
+    let probe = op(
+        cid(5, "carol", 1),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "does-not-exist".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(1),
+            ripple: false,
+        }),
+    );
+    let _ = store.apply(&probe);
+    assert_eq!(store.timeline.observed_lamport, 5);
+
+    assert_eq!(
+        resolved_of(&store, "cC").via,
+        ResolutionVia::Recycle,
+        "observed_lamport 恰等于上界时窗口仍开（闭区间上界）"
+    );
+}
+
+/// 取某个片段的锚点解析结果；解析不到就直接失败（测试里断言失败比 `expect` 更明确地
+/// 说明"哪一步的假设不成立"）。
+fn resolved_of(
+    store: &draftlink_model::TimelineStore,
+    clip_id: &str,
+) -> draftlink_model::AnnotatedAnchor {
+    let all = resolve_track_anchors(&store.timeline, "track-video-1");
+    match all.into_iter().find(|(id, _)| id == clip_id) {
+        Some((_, info)) => info,
+        None => unreachable!("片段 {clip_id} 必须参与定序与锚点解析"),
+    }
+}
+
+#[test]
+fn deferred_op_that_never_resolves_leaves_a_visible_trace() {
+    // 最坏情况：某条 op 依赖的插入**永远不会到达**（发送方崩溃、op 被丢弃）。
+    //
+    // 旧实现会让它**无声无息地消失** —— 既不在 `seen` 里、也没有任何记录，
+    // 只是永远躺在 `deferred` 里。用户看到的现像是"我改了但一直没生效，
+    // 也没有任何提示"，属于 §5.2 意义上最贵的形态（无从解释的静默）。
+    //
+    // 修法：`drain_deferred` 一轮推不动时，为**仍在等待**的 op 产出
+    // `op_pending_missing_target`。本测试钉住这条痕迹。
+    let mut store = skeleton_timeline("alice");
+    let orphan = op(
+        cid(7, "bob", 4),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "从未存在的片段".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(1000),
+            ripple: false,
+        }),
+    );
+    let outcome = store.apply(&orphan);
+    assert_eq!(
+        outcome.status,
+        OpStatus::Rejected,
+        "目标不存在 ⇒ 暂缓（不是终态拒绝，也不是丢弃）"
+    );
+    assert_eq!(
+        store.deferred_count(),
+        1,
+        "被暂缓的 op 必须留在暂缓队列里等依赖"
+    );
+    assert_eq!(
+        store
+            .repairs
+            .iter()
+            .filter(|r| r.rule == "op_deferred_missing_target")
+            .count(),
+        1,
+        "暂缓那一刻必须留下可观测记录"
+    );
+
+    // 让驱动"以为一批投递已经落定"：排空一轮。因为没有任何 op 能推进，
+    // 这会进入停滞分支，并为仍在等待的 op 留下痕迹。
+    let drained = store.drain_deferred();
+    assert_eq!(drained, 0, "没有依赖到达 ⇒ 一条也推不动");
+    assert_eq!(store.deferred_count(), 1, "推不动≠丢掉：它必须还在队列里");
+    assert_eq!(
+        store
+            .repairs
+            .iter()
+            .filter(|r| r.rule == "op_pending_missing_target")
+            .count(),
+        1,
+        "停滞必须留下『仍在等待』的可见痕迹，否则这条改动等于无声消失"
+    );
+}

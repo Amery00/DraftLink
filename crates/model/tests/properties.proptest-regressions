@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e623a23506e8b737a30ff322083b8621d58a362b4155b2236abed8300434da88 # shrinks to steps = [Insert { seq: 0, anchor: 0 }, Trim { target: 0, tenths: 1 }]
+cc 231c74bf72409db32b9f4a68d62c1248b0cb09813c3590a4dfe169deb40fa500 # shrinks to steps = [Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 1 }]
+cc 18ea0ab84cd179f65e1f42bc278a1431162598b7b6be54ec0d781674e516d993 # shrinks to steps = [Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 1 }]
+cc 6e317eab2e5b8b05bb6c514aa3f620345d56cab85a33e542c6d64f014cb4434a # shrinks to steps = [Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 1 }, Move { target: 0, anchor: 0 }, Insert { seq: 0, anchor: 0 }, Insert { seq: 0, anchor: 0 }]
+cc c13bdab02f8d9eabb75dd914706e1695a49614af4cf788bab38d7abce53f0846 # shrinks to steps = [Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 0 }, Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 1 }]

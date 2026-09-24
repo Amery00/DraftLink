@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"阶段 0 默认能力集：只开放窗口基础能力。注意**不**开放任意文件系统与 shell —— 取证包导出（B1）与媒体文件访问必须走显式命令并限定路径，不能给前端一个通用 fs 通道。","local":true,"windows":["main"],"permissions":["core:default"]}}

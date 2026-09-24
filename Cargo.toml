@@ -1,0 +1,96 @@
+# DraftLink · Rust 单仓多包（手册 §1.1 仓库结构）
+# 纪律：任何一端需要"再写一遍工程模型"的设计，一律否决 —— 所以内核只有 crates/model 一份，
+# 客户端、服务端、SimClient 全部复用它。
+[workspace]
+resolver = "2"
+members = [
+  "crates/proto",
+  "crates/model",
+  "crates/crdt",
+  "crates/media",
+  "crates/jianying",
+  "crates/sync",
+  "crates/server",
+  "apps/desktop/src-tauri",
+  "tools/simclient",
+]
+default-members = [
+  "crates/proto",
+  "crates/model",
+  "crates/crdt",
+  "crates/sync",
+  "crates/server",
+  "crates/jianying",
+  "crates/media",
+  "tools/simclient",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "LicenseRef-DraftLink-Proprietary"
+authors = ["DraftLink Team"]
+repository = "internal://draftlink/draftlink"
+# 未编译验证：本机无 Rust 工具链（见 docs/process/known-gaps.md）
+
+[workspace.dependencies]
+# 内部 crate：统一在此声明，禁止各包写死路径版本
+draftlink-proto = { path = "crates/proto" }
+draftlink-model = { path = "crates/model" }
+draftlink-crdt = { path = "crates/crdt" }
+draftlink-media = { path = "crates/media" }
+draftlink-jianying = { path = "crates/jianying" }
+draftlink-sync = { path = "crates/sync" }
+draftlink-server = { path = "crates/server" }
+
+# 外部依赖：版本在此单点固定（配合 versions.lock.toml）
+prost = "0.13"
+prost-types = "0.13"
+tonic = "0.12"
+tonic-build = "0.12"
+prost-build = "0.13"
+
+thiserror = "1.0"
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+
+sha2 = "0.10"
+hex = "0.4"
+
+# 测试基建
+proptest = "1.5"
+pretty_assertions = "1.4"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# 注意：`all` 与具体 lint 混用时必须显式给 lint 组定优先级，
+# 否则 clippy 报 "lint group `all` has the same priority (0) as a lint"。
+# priority = -1 表示"组内的具体项可以覆盖组设置"（这是 clippy 推荐写法）。
+all = { level = "warn", priority = -1 }
+# 数据安全优先：协同内核里 panic = 潜在数据事故（§5.2 D0）
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# 时间量一律有理数，浮点进入模型即视为契约违规（投影时间码必须零漂移）
+float_arithmetic = "deny"
+indexing_slicing = "warn"
+# 被 deny 的几项在 build script 里被显式放行（见 crates/proto/build.rs 的说明）：
+# 构建脚本失败必须让构建失败，而"失败"在那里只能是 panic —— 它不在产品运行路径上。
+# 该放行写在文件级 `#![allow(...)]`，不放宽全局策略。
+
+# 注：lint 表不会自动生效，每个成员的 Cargo.toml 必须写
+#   [lints]
+#   workspace = true
+# 未实现的功能不要用 unimplemented!()（上面已 deny），而是返回显式的
+# NotImplemented 类错误 —— 未实现必须能被调用方看见，不能静默（§1.2 修复可见化的同一原则）。

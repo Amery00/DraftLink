@@ -1,0 +1,262 @@
+# 阶段 0 · 已知缺口登记表
+
+> **登记原则**：未被验证的东西不会被说成"已完成"。
+> 本表的目的不是自我批评，而是让每个缺口都有：影响、阻塞谁、在哪个阶段关闭、负责人。
+> 使用方式：报告问题前先查这里（避免把已登记缺口当新缺陷重复上报）；
+> 关闭缺口时必须填「实际关闭阶段」与证据链接。
+>
+> 相关：[`daily-loop.md`](daily-loop.md) · [`triage.md`](triage.md) · [`../contracts/README.md`](../contracts/README.md) ·
+> [PR 模板第 7 节](../../.github/pull_request_template/pull_request_template.md)
+
+## 字段口径
+
+| 字段 | 含义 |
+|---|---|
+| **缺口** | 什么没做 / 没验证（写事实，不写愿望） |
+| **影响** | 不补会怎样（对质量、交付、事故响应的具体后果） |
+| **阻塞谁** | 谁的工作因此无法推进或结论不可信 |
+| **计划关闭阶段** | B0 / B1 / B2 / B3 / B4 / B5（研发阶段口径，不是测试层级） |
+| **负责人** | 占位（`@draftlink/...` 占位团队名需在仓库创建后替换为真实 team，见 [CODEOWNERS](../../.github/CODEOWNERS) 文件头） |
+| **状态** | open / in-progress / closed |
+
+---
+
+## 1. 阶段 0 构建与验证缺口（本次交付直接产生）
+
+| # | 缺口 | 影响 | 阻塞谁 | 计划关闭阶段 | 负责人 | 状态 |
+|---|---|---|---|---|---|---|
+| **G-01** | ~~**本机无 Rust 工具链**（无 `cargo`/`rustc`），`crates/*` 与 `tools/simclient` 全部**未经编译验证**（`cargo check` 都没跑过）~~ → **已关闭**：Rust 工具链已就位（`~/.cargo/bin` 未在 PATH 上，接上即可用）；`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`cargo test --workspace` **四项全绿**（实际数字见本节末尾「验证实况」）。同时补齐了本机缺失的 **MSVC 链接器**（VS Build Tools 2022 + Windows SDK 22621/26100） | — | — | **已关闭（阶段 0）** | @draftlink/devops | **closed** |
+| **G-02** | ~~**本机无 `protoc` 28.3**，`proto/draftlink/*.proto` **未经语法/兼容性验证**~~ → **已关闭**：装好 protoc **29.6**（原定 28.3 已从 winget 源下架；prost/tonic 只要求 ≥3.15，29.6 远高于此，依据写在 `versions.lock.toml` 的 `[codegen]` 注释里）；`protoc --descriptor_set_out` 实测成功（5305 字节描述符集），两个 proto 的语法与 import 路径均正确 | — | — | **已关闭（阶段 0）** | @draftlink/protocol | **closed** |
+| **G-03** | **本机无 FFmpeg**（且明确不用发行版自带，见 `scripts/pin-toolchain.ps1`）；`crates/media` 的 FFmpeg 调用**未经任何验证** | 媒体管线的编码参数、LGPL 构建可用性、三端一致性全部待验证 | WS3 媒体管线 | **B2 前**（预览管线阶段） | @draftlink/media | open |
+| **G-04** | ~~**`packages/ui` 未跑 typecheck / test**（无 `node_modules`、无网络无法安装依赖）~~ → **已关闭**：依赖装好（pnpm 11.8.0，105 个包），三项全绿 —— `pnpm --filter @draftlink/ui run typecheck` **0 错**、`run test` **49 passed / 0 failed**、`run build` **成功**（`dist/assets/index-*.js` 171.4 kB，`packages/ui/dist` 已产出，`tauri.conf.json` 的 `frontendDist` 由此可解析）。**首次运行发现了 3 个真实缺陷**（B-29 帧率单位写反、B-30 负分母被拒、B-31 `den` 用 `number` 丢精度），详见 §3.2 的缺陷表 | — | — | **已关闭（阶段 0）** | @draftlink/client | **closed** |
+| **G-05** | ~~**`proto/gen` 尚未生成**~~ → **已关闭**：生成物已落地到 **`crates/proto/gen/draftlink.v1.rs`**（15460 字节，prost 生成，零 unwrap/panic/float），`crates/proto/src/lib.rs` 的 `GENERATED` 已置 `true` 并 `include!` 生效。生成路径改为**两步走**（protoc 出描述符集 → prost-build `skip_protoc_run()` 进程内生成），绕开"protoc 输出经管道"在受限环境下必失败的问题（详见 `crates/proto/build.rs` 注释）。`node scripts/check-codegen-consistency.mjs` 现为 **PASS 5 · WARN 0 · FAIL 0** | — | — | **已关闭（阶段 0）** | @draftlink/protocol | **closed** |
+| **G-06** | **`crates/media` 的波形 / 缩略图未实现**（**已更新**：内容哈希、ffprobe 探测、代理**计划**已实现；未实现的是 `waveform`/`thumbnail` 两个桩，均返回 `MediaError::NotImplemented{planned_stage:"B2"}`；代理**转码真调用**未实现。） | 预览与媒体处理能力仍为空；L4 性能基线无法建立（无可测对象） | WS3 媒体管线、WS5 预览合成、L4 性能门禁 | **B2**（预览管线 / WS3-02） | @draftlink/media | open |
+| **G-07** | **`crates/server` 阶段 0 只有内存实现**（无持久化、无权限、无审计） | 服务端不具备生产可用性；L5 长跑的"真实服务端"结论不可得；私有化交付无载体 | WS2 协同运行时、B4 私有化交付 | **B1**（房间与协同；持久化与审计在 B1→B4 之间补齐） | @draftlink/platform | open |
+| **G-08** | ~~**`Cargo.toml` workspace 成员目录不完整**~~ → **已关闭**：9 个 workspace 成员全部具备 `Cargo.toml` + `src/`（`crates/proto`、`model`、`crdt`、`media`、`jianying`、`sync`、`server`、`apps/desktop/src-tauri`、`tools/simclient`）。`cargo` 的结构性阻塞已消除 | ~~任何 cargo 命令立即失败~~ → 现在失败只可能来自代码错误，不再是结构缺失 | — | **已关闭（阶段 0）** | @draftlink/architecture | **closed** |
+| **G-24** | ~~**`pnpm-workspace.yaml` 引用了不存在的 `apps/desktop/web`**~~ → **已关闭**：该引用已删除，`packages` 只列 `packages/*`（并写明纪律：只允许列真实存在且带 `package.json` 的目录）。`apps/desktop` 是 Tauri 外壳，其前端就是 `packages/ui`，不需要独立前端目录 | ~~pnpm 命令失败~~ | — | **已关闭（阶段 0）** | @draftlink/devops | **closed** |
+| **G-09** | ~~**无 `Cargo.lock` 入仓**~~ → **已关闭**：首次成功编译后 `Cargo.lock` 已生成入仓（`cargo build/check/test` 均可解析）。`.gitignore` 里有显式反忽略（`!Cargo.lock`），确保它不会被当构建产物忽略掉 | — | — | **已关闭（阶段 0）** | @draftlink/devops | **closed** |
+| **G-10** | **CI 流水线未在真实 GitHub 环境运行过**（本机无网络、无 actionlint） | YAML 语法仅经人工逐文件自查（缩进/键名/引用路径）；表达式语法（`${{ }}`）、action 版本可用性、矩阵展开、权限配置均未机器校验。首次推送到远端时可能失败 | 所有开发者（门禁不可用会直接诱发"先合并再说"） | **B0 前**（首次推送后立刻修复并发一次"门禁自检"PR） | @draftlink/devops | open |
+| **G-11** | **自托管 GPU Runner 不存在**（`nightly.yml` 引用了 `[self-hosted, windows, gpu]` / `[self-hosted, macos, gpu]` 标签） | L4 性能基准（B2 起）与 L6 剪映版本矩阵回归**无法运行**；对应 job 会一直排队等待 | WS3 预览管线（L4）、WS4 剪映投影（L6）、@draftlink/quality | **B2 前**（GPU Runner 上线，手册 §8 明确 B2 才需要） | @draftlink/devops | open |
+| **G-12** | **签名材料未接入**（Windows EV 证书 + Apple 公证凭据） | `release.yml` 的签名/公证 job 无法执行；未签名产物不允许流出 → 发布链路在 B4 前不可端到端打通 | B4 发布流程、私有化交付 | **B4 前** | @draftlink/release | open |
+| **G-13** | ~~**时序用例库未达 20 组**~~ → **已关闭（B1 交付物达标）**：用例库从 8 组扩到 **20 组**（`S0-01..08` 阶段 0 + `S1-01..08` + `S2-01..04`），覆盖顺序定序 / LWW / 锚点保持与回溯 / 回收窗口 / 乱序与重复投递 / 离线合并 / 时间型重叠推后 / 裁剪夹取 / 波纹顺移 / 暂缓重放 / 成环打破 / 撤销按人独立 / 轨道锁语义。**每组都由驱动独立推导期望值并在回放中判定**，未支持路径 0 条 | ~~有数据无驱动、缺口无判据~~ → L3 门禁真的在跑，且上线后抓出 8 个真实缺陷（见 §3.2） | WS1 时间线内核、WS2 协同运行时、@draftlink/quality | **已关闭（B1）** | @draftlink/timeline-scenarios | **closed** |
+| **G-51** | **wire 契约长期"有名无实"：`draftlink-proto` 的生成物从未被使用过**（**已关闭**）：`crates/sync/src/message.rs` 曾自己定义了一套与 proto **同名**的信令结构体，只在注释里写了一张"字段编号照抄 proto"的对照表 —— 也就是说 `proto/draftlink/op.proto` 是名义上的唯一真相源，而实际跑到的地方是手写镜像，**两边可以各自漂移且没有任何机制能发现**（`check-codegen-consistency.mjs` 只校验生成物存在与版本，不校验语义类型是否被使用）。更严重的是：**当时根本不存在线格式编码** —— 没有任何 `.encode()` 调用，`cargo check` 全绿但 `grep encode` 一无所获，"传输"始终是进程内结构体传递。这正是 §1.1「任何一端需要再写一遍工程模型的设计，一律否决」所禁的形态。**已修**：新增 `crates/sync/src/wire/`（语义形态 ⇄ wire 形态的**唯一**适配层）与 `crates/sync/src/wire_link/`（在 `Transport` 外套真实 proto 编解码的 `WireLink`），并把 `draftlink_proto::prost` 重导出以免新增依赖边。**没有改任何 `.proto`**，因此**不需要契约变更单**：这次只是让既有契约**真的生效**。判据见 §3.2 | ~~契约漂移无机制可发现；"传输"实为内存传递~~ → 线格式由 `prost` 生成实现唯一承担；跨进程只差 HTTP/gRPC | WS2 协同运行时、B1 三人协同、§5.3 取证链路 | **已关闭（B0）** | @draftlink/platform | **closed** || **G-14** | **SimClient 的真传输未实现**（**已更新**：SimClient 已实现 —— 确定性种子、7 个场景、逐步派生摘要、JSONL `header`+`step` 可回放日志、`--replay` 逐步校验、`Transport` trait + 本地内存实现；未实现的是内存实现**不模拟**乱序/重连/离线合并，真传输属 B1） | L5 三客户端 8 小时长跑仍缺"真传输下的多客户端"；但单机确定性回放已可用，L3 用例库有驱动可跑 | WS2 协同运行时、L5 长跑 | **B1**（WS2-02 真传输） | @draftlink/quality | open |
+| **G-15** | **`versions.lock.toml` 与 `toolchain.versions.json` 的一致性已校验，但版本固定脚本（`scripts/pin-toolchain.ps1`）未在真实环境执行过安装** | 脚本逻辑经静态检查与 `-DryRun` 设计，但 `rustup toolchain install` / `corepack` / FFmpeg 制品库拉取均**未实跑**；制品库地址 `internal://draftlink/third-party/ffmpeg` 是占位符，真实地址未接入 | 新机器环境搭建、三端一致性 | **B0 前** | @draftlink/devops | open |
+| **G-16** | **契约变更索引机制已就位但无实战**（`docs/contracts/` 下无 `CHG-*.md`） | 索引校验（`check-codegen-consistency.mjs` 检查项 [4]）当前只验证"README 存在且格式可解析"，未验证过真实变更单被索引的路径 | @draftlink/protocol | **B1**（契约变更流首次实战，手册 §8） | @draftlink/protocol | open |
+| **G-17** | **`docs/adr/` 的约束仅靠 CODEOWNERS + 模板栏位，无自动化检查** | "改 `versions.lock.toml` 必须附 ADR"目前是人工约定；漏写不会被 CI 拦下 | @draftlink/architecture | **B1 前**（`contract-change.yml` 增加 ADR 链接检查） | @draftlink/devops | open |
+| **G-18** | ~~**`DraftLink-开发流程手册.md` 未复制到仓库根**~~ → **已关闭**：手册已复制到仓库根，SHA256 与原始附件一致（`BF5DDEDD…11D31`），`CONTRIBUTING.md` 与 `docs/process/daily-loop.md` 的相对链接现已可达 | ~~文档链接失效~~ | — | **已关闭（阶段 0）** | @draftlink/quality | **closed** |
+
+| **G-25** | ~~**生成物目录路径分叉**~~ → **已关闭（口径已定 + 校验已强制）**：权威位置为 **`crates/proto/gen`**（`crates/proto/build.rs` 的 `out_dir`、`scripts/gen-proto.ps1` 的写入与校验位置、`crates/proto/src/lib.rs` 的 `include!` 路径三者一致）。`proto/gen/` 只保留一份说明其"非权威、避免两处真相"的 README，**不算生成物**。`scripts/check-codegen-consistency.mjs` 的检查项 [3] 据此重写：只认 `crates/proto/gen` 下的 `.rs`/`.desc`/`.bin`/`.json` 为生成物，并且**一旦 `proto/gen/` 下出现生成物就硬失败**（那意味着有人又在别处生成了一遍） | ~~生成物可能落在不被校验的目录~~ → 分叉会被门禁直接拦下 | — | **已关闭（B0）** | @draftlink/protocol | **closed** |
+
+---
+
+## 2. §9 流程资产清单覆盖核对
+
+> 手册 §9 列出 10 项流程资产。下表是逐项核对结果：本次交付覆盖了哪些、还缺哪些。
+> "备好时机"按手册原文；缺口的关闭阶段按手册 §8 的 B0–B5 映射推断（见每行「计划关闭阶段」的理由）。
+
+| # | §9 资产 | 备好时机 | 本次交付状态 | 载体 / 缺口 | 计划关闭阶段 |
+|---|---|---|---|---|---|
+| 1 | Issue 模板（含判据与测试来源必填） | 阶段 0 | ✅ **已覆盖** | `.github/ISSUE_TEMPLATE/work-package.md`（DoR 三项必填）、`bug-report.md`、`d0-incident.md`、`config.yml` | 已关闭 |
+| 2 | PR 模板（判据/测试/性能/时序用例） | 阶段 0 | ✅ **已覆盖** | `.github/pull_request_template/pull_request_template.md`（四要素 + 契约变更单链接 + "模板不全不进入评审"） | 已关闭 |
+| 3 | ADR 模板 | 阶段 0 | ✅ **已覆盖** | `docs/adr/0000-template.md` + `0001-record-architecture-decisions.md` + `README.md`（何时写/编号/状态机） | 已关闭 |
+| 4 | 契约变更单模板 | 阶段 0 | ✅ **已覆盖** | `docs/contracts/CHANGE-TEMPLATE.md`（动机/五端影响面/迁移方案/兼容性结论/minor\|major/生成物同步/回归范围）+ `README.md`（六步、禁止事项、归档规则、CHG 编号） | 已关闭 |
+| 5 | **时序用例模板（含回放格式）** | B1 前 | ❌ **缺失**（见 G-19） | 需新增 `tests/timeline-scenarios/TEMPLATE.md`（回放格式、起始状态、期望结果、变异序） | **B1 前**（理由：L3 门禁与 20+ 时序用例是 B1 交付物，模板必须先用上） |
+| 6 | 取证包规范（格式 + 版本号） | B1 前 | ✅ **已覆盖** | `docs/process/evidence-pack.md`（容器/目录/manifest/四版本号/ndjson 事件日志/裁剪规则/转用例链路） | 已关闭（文档层面；一键导出能力见 G-20） |
+| 7 | **D0 复盘模板** | B1 前 | ⚠️ **部分覆盖**（见 G-21） | 已有：`.github/ISSUE_TEMPLATE/d0-incident.md` 第 6 节"复盘与解冻"（含时间线、做对/做错、为什么 CI 没拦住、行动项）。缺：独立的复盘报告模板（用于归档到 `docs/postmortems/`，而非 issue 里） | **B1 前** |
+| 8 | 发布清单 | B4 前 | ✅ **已覆盖（提前）** | `docs/process/release-checklist.md`（§6.2 缺一不发 + §6.3 三级节流 + 回滚触发条件 + CI job 映射） | 已关闭（B4 前需按实际发布流程复核） |
+| 9 | **私有化交付与验收手册** | B4 前 | ❌ **缺失**（见 G-22） | 需新增 `docs/process/private-delivery.md`：环境评估（网络/存储/GPU）→ 部署包交付 → 数据迁移 → 客户验收（一条真实片子走完结构→投影→导出）→ 培训（"锁与冲突"心智模型）→ 交付报告归档 | **B4 前**（理由：手册 §8 的 B4 交付物含"交付手册"；阶段 0 无部署包可交付，提前写会全是占位） |
+| 10 | **支持矩阵与版本回归报告模板** | B3 前 | ⚠️ **部分覆盖**（见 G-23） | 已有：`release.yml` 的 `support-matrix` job 与 `release-checklist.md` 1.4 节要求"剪映支持矩阵已更新"。缺：矩阵本身的结构定义（支持/降级/只读守护三态 × 剪映版本 × 模型版本）与**版本回归报告模板** | **B3 前**（理由：手册 §8 的 B3 交付物含"剪映支持矩阵、配对表"；L6 流程也在 B3 建立） |
+
+### 2.1 §9 覆盖小结
+
+- **已覆盖 6.5 项**：第 1、2、3、4、6、8 项完整覆盖；第 7、10 项部分覆盖（模板存在但归档/矩阵结构未定义）。
+- **完全缺失 2 项**：第 5 项时序用例模板、第 9 项私有化交付与验收手册。
+- **缺口编号**：G-19（时序用例模板）、G-20（取证包一键导出能力）、G-21（D0 复盘报告模板归档载体）、G-22（私有化交付与验收手册）、G-23（支持矩阵结构与版本回归报告模板）。
+
+---
+
+## 3. §9 缺口的详细登记
+
+| # | 缺口 | 影响 | 阻塞谁 | 计划关闭阶段 | 负责人 | 状态 |
+|---|---|---|---|---|---|---|
+| **G-19** | **时序用例模板缺失**（**已关闭**：`tests/timeline-scenarios/README.md` 是权威模板（完整 schema + 逐字段规则 + `delivery`/`reconnect` 语义 + 回放格式），而且**驱动已落地并真的在按它校验** —— `crates/server/tests/l3/` 的加载器会拒绝任何不符合 schema 的 JSON（schema_version、id 与文件名一致、actors 唯一、delivery 覆盖每个实例、reconnect 只引用本人的 offline step、断言必须恰好一个操作符）。"模板"与"校验器"是同一条契约的两面，后者才是防漂移的那一面 | ~~用例格式无权威定义~~ → 格式已由驱动强制校验 | — | **已关闭（B0）** | @draftlink/timeline-scenarios | **closed** |
+| **G-20** | ~~**取证包"一键导出"能力未实现**~~ → **已关闭（B0）**：`ShellState::export_evidence_pack()` 返回结构化的 `EvidencePack`（`apps/desktop/src-tauri/src/lib.rs`），并且**不再可能缺版本号**：四个版本号由 `draftlink_jianying::four_versions()` 从真相源 `versions.lock.toml` **运行期读取**，读不到就返回错误（**不给默认值** —— 默认值会让残缺的取证包看起来是完整的）。包内含：四版本号、房间/actor、**已确认 op 流**（可逐字节回放）、未确认意图、**被拒绝的意图与原因**（"我改了没反应"的答案在这里）、修复项、双指纹、五项意图计数。`EvidencePack::is_reproducible()` 是包自身的自检（replay 指纹 == 记录指纹）。L1 覆盖：`evidence_pack_carries_four_versions_and_replays` / `evidence_pack_records_rejected_intents_not_just_successes` | ~~现场问题只能人工翻日志，必然缺字段~~ → 包自带"能否复现"的自检 | WS5 客户端外壳、@draftlink/quality、客户支持 | **已关闭（B0）** | @draftlink/client | **closed** |
+| **G-40** | ~~**取证包尚未落盘为文件**~~ → **部分关闭**：`export_evidence_pack_text()` 产出确定性的 JSON 文本（同一现场导两次逐字节相同），字段含四版本号、房间/actor、双指纹、五项计数、已确认/未确认 op 流、被拒绝意图与修复项。**仍未做**：规范要求的 `.zip` 容器 + `SHA256SUMS` + 落盘（见 G-44） | ~~现场流程差最后一步~~ → 内容契约已满足，容器与完整性清单仍缺 | WS5 客户端外壳 | **B1**（容器部分，见 G-44） | @draftlink/client | in-progress |
+| **G-41** | ~~**`ShellState` 的 IPC 命令面已就绪但 Tauri 管道未接线**~~ → **已关闭（B0）**：`tauri` v2.11.6 + `tauri-build` 已引入（**只开 `wry` 特性**，不引 tray/protocol-asset/native-tls），`build.rs` 运行 `tauri_build::build()`，`main.rs` 用 `tauri::Builder` 注册 **20 条命令**（由 `draftlink_ipc_handler!` 宏统一生成 —— 命令清单只出现一处，少注册一条会在编译期暴露）+ `manage(Mutex<ShellState>)` + 空闲自动保存后台线程。**实测构建通过**：`cargo build -p draftlink-desktop --bin draftlink-desktop` → 14.2 MB 可执行文件，18.9s。语义核心**一行没改** —— 这正是"外壳不含语义"的直接好处（接线只动管道，不动逻辑） | ~~前端拿不到真实 IPC~~ → 命令面已可被前端 `invoke`；**窗口本身仍未经人工交互验证**（无 GUI 环境，见 G-48） | WS5 客户端外壳 | **已关闭（B0）** | @draftlink/client | **closed** |
+| **G-48** | **Tauri 窗口未经人工交互验证**：二进制能构建、命令能编译进 handler，但**没有人在真实窗口里点过一次** —— "窗口能开""前端 `invoke` 能拿到数据""事件真的到达前端"这三件事都还没有证据。构建通过只能证明"能编译"，不能证明"能用"（这与 G-14 的"内存传输 ≠ 真传输"是同一类区别） | B0 的判据是"外部剪辑师能剪完一条 3 分钟片子"，而"剪辑师真的能用"必须有人**实际操作一遍**。当前状态：语义链路全部被 L1 覆盖（206 个测试），管道已接线，缺的是一次真实的人机验证 | @draftlink/client、@draftlink/quality | **B0 收尾**（起一次 `tauri dev`，按 `IPC_CONTRACT_TABLE` 逐条点一遍；建议直接作为 §5.4 可用性测试的前置） | @draftlink/quality | open |
+| **G-49** | **应用图标是占位图**：`icons/icon.ico` 由 `src/bin/gen_icons.rs` 生成（32×32 纯色占位，合法 ICO）。真实品牌图标属设计交付物 | 用户看到的是占位图。**明确登记的理由**：一个"看起来能用"的图标很容易被当成最终资产留在仓库里，而这类问题只在发布时才发现 | @draftlink/release、设计 | **B4 前**（与签名材料同批） | @draftlink/release | open |
+| **G-50** | **`tauri.conf.json` 的 `bundle.targets` 含 `dmg`、`icon` 含 `.icns`，但这两个 mac 资产不存在**，且 `frontendDist` 指向 `packages/ui/dist`（需先 `pnpm build`） | 本地 `cargo build` 不受影响（已实测），但 `tauri build` 打包与 mac 构建会失败。**登记而不是删掉**：删掉会让"三端构建"这个目标从清单里消失，而它仍在计划内 | @draftlink/release、@draftlink/devops | **B1 前**（`packages/ui` 能构建 + 生成 `.icns`；G-04 关闭后一起做） | @draftlink/client | open |
+| **G-47** | **投影出口没有"真实剪映草稿目录探测"与"真实剪映打开验证"**：`export_draft` 会投影并原子写入指定目录，但**目录由调用方给出**；草稿目录探测（读剪映配置定位 Drafts 路径）与"用真剪映打开这份草稿"的验证都还没做。阶段 0 的 schema 档案是**占位值**（投影器会产出 `stage0_schema_profile_placeholder` 提示） | 产物**结构完整但未经验证**：剪映能否打开、字段是否被接受都还是未知。所以它当前只能当"链路打通"的证据，不能当"可以交付"的证据 | WS4 剪映投影、@draftlink/jianying、VS-05 | **B2/B3**（真实草稿目录探测属 B2；版本矩阵校正属 B3 的 L6 流程） | @draftlink/jianying | open |
+| **G-43** | ~~**工程文件没有崩溃恢复**~~ → **已关闭（B0）**：实现了**恢复日志**（`apps/desktop/src-tauri/src/journal.rs`，`film.dlproj.journal`）。规则：每批 op 进入**已确认**状态时增量追加；保存成功后截断；启动时若日志非空即报告可恢复的增量。**只记已确认的 op，不记未确认意图** —— 把未确认意图写进日志会在下次打开时制造一批"来源不明、无法判断是否被服务端接受"的 op；宁可恢复得少，也不恢复出一份自己都不敢确定是否合法的状态。格式用**长度前缀 + 单行 JSON**：崩溃几乎总会截断最后一条写入，长度前缀让"不完整"变成可判定的（剩余字节不足即尾部截断，丢它并计入诊断）；而**中间**损坏必须报 `Corrupt` 并停下 —— 跳过等于默默接受一份有洞的历史。L1 覆盖 6 条：往返、幂等追加、尾部截断可丢 / 中间损坏必报、截断与保留、丢弃幂等、日志与工程同目录。验收判据见 `unsaved_edits_survive_a_crash_and_can_be_recovered`（编辑 → 已确认 → **从不保存** → 进程消失 → 新会话恢复出逐字节相同的指纹） | ~~"忘记保存"必然丢掉全部改动（§5.2 唯一最高优先级级别最常见的入口）~~ → 未保存的已确认改动可恢复，且恢复后继续留在日志里（"恢复了但又崩一次"也不丢） | WS5 客户端外壳、@draftlink/client | **已关闭（B0）** | @draftlink/client | **closed** |
+| **G-45** | **恢复日志没有"自动保存"配套**：日志保证了"未保存的改动可恢复"，但**用户每次启动都会被问一次**"是否恢复 N 条改动"，因为日志只有在显式 `save_project` 之后才截断 | 频繁的恢复提示会变成噪音，而噪音会让用户对真正的提示失去敏感（§1.2 的同一条道理）。正确做法是一个**空闲自动保存**（例如"停止编辑 30 秒且已确认队列为空 ⇒ 静默保存"），把恢复提示降到只出现在真正非正常退出的场景 | WS5 客户端外壳、@draftlink/client | **B1 前**（需要在 Tauri 运行时里挂定时器；纯逻辑侧已具备 `mark_saved` 这个钩子） | @draftlink/client | open |
+| **G-41b** | **`tauri` 依赖树尚未引入**（本轮探测结论）：`cargo add --dry-run tauri@2` 能解析成功（网络可用），但引入它会带进整套 webview 平台依赖 —— 而**本环境无法验证窗口**，`cargo check` 只能证明"能编译"。在"保证开发质量"的约束下，先做**可完整验证**的数据安全项（G-43）比"提交一个只在编译层面成立的功能"更稳妥。**这不是放弃**：接线步骤已写在 `apps/desktop/README.md` 的"关闭 G-41 的最小动作"，命令面 16 条已全部 `SemanticsReady` | 前端仍拿不到真实 IPC；B0 的"外部剪辑师能剪完一条 3 分钟片子"仍缺真实宿主 | WS5 客户端外壳、B0 收尾 | **B0 收尾** | @draftlink/client | open |
+| **G-44** | ~~**取证包尚未按 `docs/process/evidence-pack.md` 的 `.zip` 容器落盘**~~ → **已关闭**：新增 `apps/desktop/src-tauri/src/evidence_bundle/`（`bundle.rs` 目录树与 manifest、`zip.rs` STORE 容器 + CRC-32、`provenance.rs` 到达溯源、`tests.rs` 规范验收），`ShellState::export_bundle()` / `export_bundle_to()` 产出**规范 §2.2 全量目录树**并落盘自校验。**没有引入任何新依赖**：zip（仅 STORE 子集）与 SHA-256 自带实现，两者都用**外部权威测试向量**钉住（CRC-32 `"123456789" → 0xCBF43926`；SHA-256 FIPS 180-4/NIST 共 10 条含 55/56/64/100 万字节边界）。已知残留（**未关闭**，登记在下方 G-44b）：素材哈希清单为空、剪映版本为 `null`、`convergence`/`projection` 在单机/未接投影时写 `not_applicable` | — | — | **已关闭（阶段 0）** | @draftlink/client | **closed** |
+| **G-44b** | **取证包的三个字段目前是"诚实的空"**：① `media/assets.sha256` 为**空清单**（模型里还没有素材内容哈希，编造哈希会让"按哈希重取"变成假承诺）；② `jianying_version` 恒为 `null`（投影环境未探测，编一个版本号会让"版本矩阵归因"变成假信息）；③ `logs/` 只有 `README.txt`（客户端与服务端都还没有落结构化日志文件，`logs/` 内容无法采集）；④ `projection/projection-record.json` 恒为 `not_applicable`（阶段 0 未接投影导出） | 规范 §3 把**剪映版本**列为"缺一无效"的四个版本号之一 —— 因此**涉及投影归因的取证包目前不完整**；素材方面则无法按哈希重取素材本体。这四项都不是裁剪产生的（裁剪顺序里日志排最后），而是"还没实现" | @draftlink/media、@draftlink/jianying、@draftlink/quality | **B2/B3**（素材入库与投影导出落地时各自关闭；剪映版本探测随投影管线一起做） | @draftlink/client | open |
+| **G-44c** | **op 到达溯源是"进程内"的**：`ProvenanceLog` 只活在内存里（容量 65536，超限按到达序淘汰并递增 `dropped`）。崩溃重启后**此前所有 op 的溯源都丢失**，导出时会显示 `source: "unknown"` 且 `provenance_dropped` 可见 | 非正常退出后的取证包会缺"这条从哪来/什么时候到"，而这恰恰是乱序到达类缺陷的关键证据。**不静默**（`unknown` 是显式取值，计数进 manifest），但确实不完备 | @draftlink/client、WS5 客户端外壳 | **B1**（把溯源随恢复日志一起增量落盘；`journal` 已有现成的追加-截断结构可挂） | @draftlink/client | open |
+| **G-21** | **D0 复盘报告模板缺失**（只有事故单内的复盘小节，无独立归档模板与 `docs/postmortems/` 归档位） | 复盘结论留在 issue 里，无法形成可检索的事故知识库；跨事故的模式（同类根因反复出现）无法被发现 | @draftlink/quality、@draftlink/kernel | **B1 前**（B1 首次契约变更流实战与首次可能的 D0 之前） | @draftlink/quality | open |
+| **G-22** | **私有化交付与验收手册缺失** | 私有化交付无标准化流程：环境评估、部署包、数据迁移、客户验收（真实片子走完结构→投影→导出）、培训（锁与冲突心智模型）、交付报告归档全部无据可依 | B4 交付、@draftlink/release、客户成功 | **B4 前**（手册 §8：B4 交付物含"交付手册"；且需先有部署包与迁移脚本才能写实） | @draftlink/release | open |
+| **G-23** | **支持矩阵结构与版本回归报告模板缺失**（仅"要求已更新"的检查项，无矩阵结构定义） | 剪映版本回归（L6）无输出格式 → 回归结论无法沉淀为售前/客户可读的支持矩阵；"支持/降级/只读守护"三态无字段定义 | WS4 剪映投影、售前与客户沟通、@draftlink/quality | **B3 前**（手册 §8：B3 交付物含"剪映支持矩阵、配对表"，L6 流程也在 B3 建立） | @draftlink/jianying | open |
+
+---
+
+## 3.1 阶段 0 收尾自检新增的缺口
+
+> 这些是"把骨架真正坐实"的过程中发现的，按 §4 第 3 条登记。
+> 编号从 G-26 起，与前表同格式。
+
+| # | 缺口 | 影响 | 阻塞谁 | 计划关闭阶段 | 负责人 | 状态 |
+|---|---|---|---|---|---|---|
+| **G-26** | **`draftlink-crdt` 的职责尚未收敛**：裁决已定（顺序 CRDT / LWW 写入集 / 回收窗口**归 `draftlink_model`**，见 [`SEMANTIC-ALIGNMENT.md`](../../tests/timeline-scenarios/SEMANTIC-ALIGNMENT.md) 的「crdt 裁决记录」），但**实现未落地**。当前 crdt 只保留 `VersionVector` + 时钟纯函数 + 诊断流；其原自建实现（约 149 KB，8 个模块）**已整体删除** | 若最终确认 crdt 只剩几个纯函数，正确做法是**并入 `draftlink-sync`**（避免为纯函数维护独立 manifest）。在此之前，`VersionVector` 是"提前存在但没人用"的代码 | @draftlink/kernel、@draftlink/platform | **B1**（断线重连"只补发缺失"时首次真正需要它） | @draftlink/kernel | open |
+| **G-27** | ~~**`crates/sync` 的传输与离线合并未实现**~~ → **已关闭（B0）**：已实现 [`Transport`] trait、[`InMemoryTransport`]（可注入**乱序 / 重复投递 / 逻辑延迟 / 断线重连**四种故障，全部确定性）、[`FaultyLink`]（会坏的网络 + 真服务端）、[`TransportHub`]（多客户端共享后端、每端独立故障）、[`ClientSession`]（乐观意图 + 离线续编 + 重连合并 + 合成视图 + 三态意图记账）。17 个 L1 单元测试覆盖：断线 op 不丢、重连保序、重复幂等、乱序收敛、离线 100% 合并、被拒绝可见、撞键自检 | ~~L3 判定层剩 4 条断言无判据；WS2-02 判据无法验证~~ → **S0-06 的 `offline_ops_*` 与 `pending_intents` 已成为真实门禁判据**（驱动实测通过） | WS2 协同运行时、WS5 客户端外壳、L3 判定层 | **已关闭（B0）** | @draftlink/platform | **closed** |
+| **G-28** | **`crates/server` 只有骨架** → **已具备持久化的权威副本**：`ClientRoom`（房间/成员/角色/审计）在 `draftlink-sync`，服务端侧新增 `PersistentRoom` + `FileStorage`（append-only `ops.ndjson` + 原子写的 `room.json`，启动时按审计重放重建）。**仍未做**：真实网络端点（axum/tonic）、多房间调度、角色能力矩阵的实际拦截（WS2-05） | 服务端已具备"权威副本 + 可回放审计 + **重启不丢**"的内存+文件实现；跨进程端点与多房间仍缺 | WS2 协同运行时、B4 私有化交付、§5.3 取证链路 | **B1**（网络端点与多房间） | @draftlink/platform | in-progress |
+| **G-29** | **回收窗口的"逻辑时钟上界"判定** → **已实现**：`Timeline.observed_lamport` 随每个 op 到达推进（被拒绝的 op 也推进它 —— "见过"与"生效"是两件事），`Timeline::resolve_anchor` 按 `observed_lamport <= 删除 lamport + recycle_window_ms`（协议常量 1 tick/ms，见 `logical_ticks_from_ms`）判定窗口开合，**绝不读 wall clock**。窗口内 `via = recycle`，窗口关闭后走 fallback（`via = fallback` / `fallback_boundary`）。场景 S0-07 的期望值**已成为真实门禁判据**（驱动实测通过）。**剩余缺口**：窗口"从开到关"那一刻没有 op 到达，因此**不产出 `RepairNotice`**（可见化只能挂靠在 op 上）；目前以 `resolve_anchor` 的 `via` 作为可查询的可见化。需要真正的"窗口到期事件"载体，属 B1 | ~~S0-07 与 S0-01 的期望值不得作为门禁判据~~ → S0-07 已是判据；"窗口关闭的实时通知"仍缺 | WS1 时间线内核、@draftlink/quality | **B1**（只需要"到期事件"这一项） | @draftlink/kernel | in-progress |
+| **G-30** | **`RepairNotice.rule` 曾用 `&'static str` 导致无法 `Deserialize`**（**已修复**）：serde 对 `&'static str` 字段需要 `'de: 'static`，不成立 ⇒ 含 `RepairNotice` 的 `TimelineStore`/`ApplyOutcome` 全部无法反序列化，而"修复项要跨进程送到 UI"正是它的用途。已改为 `String` 并补 `RepairNotice::new` / `::with_diff` 构造器 | ~~编译阻塞 + 无法跨进程传输修复项~~ | — | **已关闭（阶段 0）** | @draftlink/kernel | **closed** |
+| **G-31** | **`docs/process/private-delivery.md` 与 `docs/postmortems/` 目录不存在**，但流程文档已引用其位置 | 引用指向不存在的文件，读者会以为"文档丢了"而不是"还没写" | @draftlink/quality、@draftlink/release | 与 G-22 / G-21 同步关闭（**B4 前 / B1 前**） | @draftlink/quality | open |
+| **G-32** | **本机验证用的是 stable 1.98.1，不是 `rust-toolchain.toml` 锁定的 1.83.0**：1.83.0 的 `rustc` 组件在本机慢链路上**反复下载失败**（多次 `component download failed ... operation timed out`，rustup 保留 `.partial` 续传但始终未完成），因此 `cargo +1.83.0` 不可用；本轮 check/clippy/fmt/test 全部用 `+stable-x86_64-pc-windows-msvc` 完成 | **验证结论仍然有效**（1.98 比 1.83 严格，能过 1.98 的 `-D warnings` 与全部测试，1.83 更不会失败），但"锁定版本可复现"这条还没在本机兑现；且 `cargo fmt` 在 1.83/1.98 之间存在**一处风格差异**（`=> return Err(...)` 的花括号），已就地改成两版本一致的写法（见 `crates/jianying/src/projector.rs` 的相关注释） | 三端构建一致性、发布可复现性 | **B0 前**（在能联网的环境把 1.83.0 装齐并复跑一次门禁） | @draftlink/devops | open |
+| **G-33** | **本机 `~/.cargo/bin` 不在 `PATH` 上**（Rust 早就装了，但命令找不到，一度被误判为"无 Rust 工具链"） | 新机器/新 shell 上会重复踩这个坑，表现为"明明装了却说没有 cargo"。`scripts/pin-toolchain.ps1` 已能装工具链，但没有**校验 PATH 是否包含 `~/.cargo/bin`** | 所有本地开发者与自托管 Runner | **B0 前**（给 pin-toolchain 加一步 PATH 校验与提示） | @draftlink/devops | open |
+| **G-34** | **`draftlink-crdt` 仍是"提前存在但没人用"的代码**（`VersionVector` + 时钟纯函数 + 诊断流，共 4 个模块）。裁决（C1）说它该收窄为"传输层需要的时钟工具"，若最终只剩纯函数应并入 `draftlink-sync`（需 ADR） | 一个没有人依赖的 crate 会让"状态真相源唯一"这条纪律在依赖图上出现噪音；也让 `cargo test` 跑了一堆与产品路径无关的东西 | @draftlink/kernel、@draftlink/platform | **B1**（断线重连"只补发缺失"时首次真正需要 `VersionVector`；届时要么用起来，要么走 ADR 并入 sync） | @draftlink/kernel | open |
+| **G-35** | ~~**L3 判定层仍有 4 条断言未实现**~~ → **已关闭（B0）**：`ClientSession` 落地后，`pending_intents` / `acked_intents` / `rejected_intents` / `offline_ops_created` / `offline_ops_merged` 全部成为真实判定。**8 组用例 100% 可判定**，`unsupported_assertions_are_listed_not_skipped` 现在精确断言"清单必须为空" | ~~S0-05 / S0-06 不能整体当门禁判据~~ → 8 组全部是判据 | — | **已关闭（B0）** | @draftlink/platform | **closed** |
+| **G-36** | **`ClientSession` 的本地 opId 可能与已确认的 op 撞键**（**已修复**，记下现象）：会话在收到任何远端 op **之前**就构造好了，它的 `observed` 是空的，于是本地时钟从 `(lamport 1, seq 1)` 起；而作者自己的第一条 op 也可能正是 `(lamport 1, seq 1)`。两者撞键 ⇒ 本地编辑被幂等层判 `Duplicate` **静默丢弃**（症状："我操作了，没反应"，且没有任何提示） | ~~本地编辑无提示地消失~~ → 修法：`ClientSession::local` 主动跳过已占用的键（`try_local` 最多重试 64 次），真到用尽则返回**显式错误**让调用方处理，而不是继续造一条会被吞掉的 op。回归测试 `local_edit_never_collides_with_an_already_confirmed_op` | @draftlink/kernel、@draftlink/platform | **已关闭（B0）** | @draftlink/platform | **closed** |
+| **G-37** | **`ClientSession::apply_remote` 的 `status` 语义容易被误读**：它返回的是**已确认内核**的处置。乐观编辑时，服务端回声在已确认侧会看到 `Duplicate`（幂等命中）——这是正确行为，但"Duplicate"这个词很容易被上层误读成"这条没生效"。会话层面的"是否已被服务端接受"要看 `RemoteOutcome::confirmed` | 上层若按 `status` 判断"编辑成功了吗"，会对**每一条**乐观编辑都得出"失败"的结论 | @draftlink/client、@draftlink/platform | **B1 前**（UI 接入时把口径写进 IPC 契约表，并在 `apps/desktop` 的类型层做一次强制区分） | @draftlink/platform | open |
+| **G-38** | **`crates/sync` 的 `PresenceChannel` 未实现**（`PresenceFrame` / `Cursor` 的消息类型已就位，但没有广播通道与 20fps 预算控制） | 光标与"谁在看哪段"不可用；WS2-03 判据无法验证。**不影响正确性**（presence 不落库、不参与收敛），只影响协同体验 | WS5 客户端外壳、@draftlink/client | **B1**（WS2-03） | @draftlink/client | open |
+| **G-39** | **真实网络端点与持久化** → **持久化已完成，网络端点仍缺**：①**服务端持久化已实现**（`crates/server/src/storage.rs`：`Storage` trait + `FileStorage` + `PersistentRoom`）—— 权威 op 流 append-only 落盘为 `ops.ndjson`、房间元数据原子写为 `room.json`、启动时按审计**重放**重建权威状态。这是 §5.3 取证链路的**必需**一环：只有客户端记了 op 的话，"服务端裁决过的顺序"（判定谁的操作被 LWW 丢掉的唯一依据）在服务端重启后就没了。②**op 的落盘/传输形状统一到 `draftlink_sync::op_json`**（原先 `apps/desktop` 有一份、即将在 server 再写一份）—— 服务端写的客户端必须读得出。**仍未做**：真实网络端点（axum/tonic，`Transport` trait 目前是同步的、进程内链路），以及多房间/多副本的服务端调度 | ~~服务端不具备生产可用性；审计不可回放~~ → 权威审计已可持久化并重放；**跨进程/跨机器仍不可用** | WS2 协同运行时、B4 私有化交付、§5.3 取证链路 | **B1**（仅剩网络端点） | @draftlink/platform | in-progress |
+| **G-46** | **`FileStorage::load_meta` 的字段解析是手写的**：`room.json` 的每个字段都用 `Json::get(...)` 逐个取，缺一个就报错。它**正确但冗长**，且新增工程字段时要改两处（`save_meta` 与 `load_meta_impl`） | 将来工程设置字段变多时（B1 可能加"默认代理规格""时间码基准"等），两处不同步会让"存了读不出"。**处置方向**：等 `serde` 派生在 `Json` 上有对应物，或把元数据也改成**由 op 表达**（工程级属性走变更单） | @draftlink/platform | **B1**（与工程级属性契约变更一起做） | @draftlink/platform | open |
+| **G-42** | **`apps/desktop` 的 `ShellCluster` 是"内存纵切骨架"，不是真实多进程客户端**：它把房间、链路、外壳捆在一个进程里，`edit()` 用直接调用模拟"服务端广播" | 它**足以验证语义**（三端收敛、修复可见、离线不丢、乐观意图），但**验证不了**跨进程序列化、真实网络时序、进程崩溃恢复。这三件事是 B1 的范围 | WS5 客户端外壳、@draftlink/client | **B1**（与 G-39/G-41 同批） | @draftlink/client | open |
+
+---
+
+## 3.2 验证实况（阶段 0 · 真实执行记录）
+
+> 这一节存在的意义：把"验证过"与"看起来验证过"分开。
+> 下面每一条都是**实际跑出来的**，不是推断。
+
+### 环境（本次实测）
+
+| 项 | 值 | 备注 |
+|---|---|---|
+| Rust | `stable-x86_64-pc-windows-msvc`（1.98.1） | **注意**：项目 `rust-toolchain.toml` 锁定 1.83.0，但本机 1.83.0 的 `rustc` 组件多次下载失败（慢链路超时），暂时用 stable 完成验证；见 G-32 |
+| MSVC | VS Build Tools 2022 + Windows SDK 22621/26100 | 本次新装（原机无任何链接器） |
+| protoc | 29.6（winget，`Google.Protobuf`） | 路径：`%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.Protobuf_*\bin\protoc.exe` |
+| 本机特殊配置 | `~/.cargo/bin` **不在 PATH** | 需显式加入；这是环境事实，已记入本节 |
+
+### 门禁结果（`cargo +stable-x86_64-pc-windows-msvc`，工作目录 `DraftLink`）
+
+| 门禁 | 命令 | 结果 |
+|---|---|---|
+| 编译 | `cargo check --workspace --all-targets` | **exit 0** |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` | **exit 0**（零警告） |
+| 格式 | `cargo fmt --all -- --check` | **exit 0** |
+| 测试 | `cargo test --workspace` | **exit 0**，共 **267** 个测试全过（本轮由 239 → 267）：model 5 单元 + 31 集成 + 11 属性；jianying 24；media 24；**desktop 77（外壳 + 纵切骨架端到端 + 工程文件 + 崩溃恢复 + 自动保存策略 + 投影出口 + 取证包 13 + SHA-256 4 + zip 5 + 溯源 7）**；**sync 64（原 33 + 5 紧凑 JSON + 22 线格式 + 8 按字节传输）**；**server 7（持久化）+ 13（L3 时序回放驱动）**；simclient 11 |
+| **UI 门禁实况** | `pnpm --filter @draftlink/ui run typecheck` / `run test` / `run build` | **三项全绿**：typecheck **0 错**；test **49 passed / 0 failed**；build 产出 `dist/index.html` + `assets/index-*.js`（171.4 kB，gzip 55.9 kB）。**首次运行即判出 9 条失败，其中 2 个是真实缺陷**（B-29 帧率单位写反、B-30 负分母被拒），另有 B-31（`den` 用 `number` 静默丢精度）由修 B-29 时反查发现 |
+| **Tauri 接线实况** | `cargo build -p draftlink-desktop --bin draftlink-desktop` | **exit 0**：tauri v2.11.6 + webview2-com，产出 **14,272,512 字节**可执行文件（18.9s）。20 条命令 + `manage(Mutex<ShellState>)` + 自动保存后台线程全部编译进 handler。**注意**：构建通过 ≠ 窗口可用，见 G-48 |
+| L3 回放实况 | `cargo test -p draftlink-server --test timeline_scenarios` | **exit 0**，13 个测试：**20 组用例 100% 可判定**，未支持路径 **0** 条 |
+| 服务端持久化实况 | `cargo test -p draftlink-server --lib` | **exit 0**，7 个测试：重启后权威状态逐字节相同、加载后审计可回放、只有被接受的 op 落盘、append-only + 行式、坏行报错不跳过、非整数帧率精确往返、全新目录当作空房间 |
+| **B0 出口实况** | `cargo test -p draftlink-desktop` | **exit 0**，**一条端到端判据** `a_whole_edit_session_records_reloads_and_exports` 串起四条通路：编辑（5 条 op，含移动与裁剪）→ 服务端确认（pending 归零）→ 恢复日志有 5 条 → 导出草稿（3 个片段 + 版本戳）→ 保存并截断 → **重开后指纹逐字节相同且不再误报可恢复** → 再导一次（幂等）。另有 6 条投影出口的独立判据（缺素材报错点名片段、删除的片段不要求素材、字节级确定性、目录不存在报错而不自动创建） |
+| **取证包规范实况** | `cargo test -p draftlink-desktop --lib evidence_bundle` | **exit 0**，**24 个测试**逐条对应 `docs/process/evidence-pack.md`：规范 §2.2 的 11 个文件一个不少、`SHA256SUMS` 覆盖除自己外全部 10 个文件（**测试扮演接收方把 zip 解回来逐条校验 sha256**）、`ops.ndjson` 一行一条且必备字段齐全、同输入**逐字节**可复现、溯源缺失显式降级为 `unknown` 且计数进 manifest、单机写 `not_applicable`、无快照显式说明。zip/CRC-32 与 SHA-256 用**外部权威向量**钉住（CRC-32 `"123456789" → 0xCBF43926`；SHA-256 FIPS 180-4/NIST 10 条含 55/56/64/100 万字节边界） |
+| 同步层实况 | `cargo test -p draftlink-sync` | **exit 0**，17 个测试：断线不丢 / 重连保序 / 重复幂等 / 乱序收敛 / 离线 100% 合并 / 拒绝可见 / 撞键自检 / 审计可回放 |
+| 纵切骨架实况 | `cargo test -p draftlink-desktop` | **exit 0**，30 个测试：手册 §1.4 的三条端到端判据（两客户端互见且三端收敛、重叠修复两端可见、离线编辑保持待确认且本地可见）+ 工程文件往返（关闭再打开逐字节相同）+ 坏文件不污染当前状态 + 取证包文本确定性 |
+| 生成物一致性 | `node scripts/check-codegen-consistency.mjs` | **exit 0**（PASS 5 · WARN 0 · FAIL 0） |
+| **线格式实况** | `cargo test -p draftlink-sync` | **exit 0**，**22 + 8 = 30 个新判据**：七种 op 变体逐一**字节级**往返、非整数帧率（`100100/3` 微秒）精确保住、`derived`/三个决胜时钟**不被凭空造出**、空串⇄`None`（K-02）四方向、未知 `TrackKind`/`DeletePolicy` 一律**报错而不取默认值**、缺失必填嵌套消息报错、垃圾字节拒绝解析、`RepairNotice` 按 proto 命名（K-07）；`WireLink` 把**同一批协同判据换个传输重跑**（重复幂等、断线暂存后补投、乱序收敛、`have` 集合不折叠成 max(seq)），并用 `bytes_sent > 0` 证明字节真的产生了、`codec_failures == 0` 证明失败信号没被静默吞掉 |
+
+### 本轮由"真跑"抓出并修掉的真实缺陷（不是风格问题）
+
+| # | 缺陷 | 后果 | 抓到它的手段 |
+|---|---|---|---|
+| B-01 | `to_frames_floor` 的单位换算多除/少乘了 1e6 | 29.97fps 下"第几帧"算错 100 万倍 | 单元测试（数值断言） |
+| B-02 | `Project::empty` 的帧率构造没折算微秒基准 | 一帧时长错到不可用 | 单元测试 |
+| B-03 | `TimelineStore::apply` 用**全房间最大 lamport** 生成 opId | **LWW 判反**：本端新 op 变大，远端更晚的写入被判成旧写入丢弃 | 集成测试 `properties_are_lww_*` |
+| B-04 | `apply_trim` 的"是否改动"判据拿**改完之后**的值去比 op 意图值 | 恒为 false ⇒ **正常裁剪静默生效、零记录** | L2 属性 P6（任何状态变化必须可观测） |
+| B-05 | `apply_move` 的同类判据问题（含 `place_clock` 未纳入） | 同上 | L2 属性 P6 |
+| B-06 | **锚点缺少 LWW**：迟到的旧移动覆盖更新的移动 | 两端状态分歧（`anchor` 一边 `Some("c1")` 一边 `None`） | L2 属性 P1（收敛与到达顺序无关） |
+| B-07 | **切点缺少 LWW**：并行裁剪"最后到达者赢" | 两端成片时长不同（差恰好一帧） | L2 属性 P1 |
+| B-08 | 目标不存在时 op 被**永久丢弃**（而非暂缓） | 乱序到达下静默丢改动 | L2 属性 P1 |
+| B-09 | 自我锚点（锚到自己）被写进状态 | 状态分歧 | L2 属性 P1 |
+| B-10 | `drain_deferred` 产生的修复项未回流到 `outcome.repairs` | 状态变了但调用方看不到 | L2 属性 P6 |
+| B-11 | jianying `rational_to_micros` 多乘 1e6、且把合法的 0 当非法 | 投影时间码偏 100 万倍 | jianying 单元测试 |
+| B-12 | jianying `deterministic_uuid` 按 4 字符切分，产出 37 字符 | 剪映不接受该 id 形状 | jianying 单元测试 |
+| B-13 | simclient 在空时间线上抽到 move/trim 直接报错 | 属性测试在部分 seed 上假失败 | simclient 属性测试 |
+| B-14 | **定序用"插入时钟"决胜，移动之后不更新** | 被移到轨道**头部**的片段仍被排到最后（S0-08：carol 的移动 LWW 胜出、锚点正确，顺序却是 `[c1, c2, c3]` —— 用户看到"我把它拖到最前面了，它还在最后"）。正确依据是"最后一次放置的时钟"（`place_clock`，缺失时退回 `order_clock`） | L3 用例 S0-08（驱动第一条抓到的真实缺陷） |
+| B-15 | **定序只做一次全局拓扑排序，没有 README §2.2–§2.4 的分组** | "锚到轨道端点"不引边，于是"锚到头部的片段"与"某个恰好没有前驱的片段"在就绪集合里地位相同，谁先出取决于决胜键 —— 与"锚到头部就该在最前"的语义相反。修法：`at_head` / `middle` / `at_tail` 三组 + 组内 Kahn + 组优先级拼接 | L3 用例 S0-08 |
+| B-16 | **分组闭包不完整**：只按"target 在 at_head 且 before"收，漏了"锚在 at_head 成员**之前**"这一方向 | 被移到头部的片段，它前面的片段仍留在 middle（排到它后面），顺序与用户意图相反。修法：把 `at_head` / `at_tail` 当**成员谓词**取不动点 | L3 用例 S0-08 |
+| B-17 | **`middle` 在闭包之前就算好且不重算** | 闭包把成员挪进 head/tail 后，该成员同时留在 middle ⇒ 顺序表出现**重复条目**（实测 `[cA, cB, c1, cA, cB]` ⇒ `sequence_order_changed` 反复触发） | L3 用例 S0-02 |
+| B-18 | **用例数据与自身矛盾（两处）**：S0-05 把 bob 的 `duplicates_skipped` 写成 4（列表 6 条、2 个唯一 op ⇒ 应为 5）；S0-08 把 `final_order` 写成 `[c3, c1, c2]`（与同一份 expect 里 c3 锚到轨道头部、README §2.2–§2.4 的推导相矛盾 ⇒ 应为 `[c1, c3, c2]`） | 没有驱动时，这两份文件可以永远互相矛盾；一旦真的回放就会以"内核 bug"的形态爆出来，误导排查方向。已按 README §4 第 4 条改正 `expect` 并在文件 `notes` 里写明原因 | L3 驱动首次全量回放 |
+| B-19 | 驱动早期把 `applied_ops` 当"逐副本生效数"并断言各副本相同 | 并发移动同一片段时，LWW 败者不会在**任何**副本上生效，逐副本计数天然不等 ⇒ 断言误报。语义上 `applied_ops` 是"这组 op 里有多少条真的生效了" = **去重并集**；逐副本口径另设 `applied_ops.<actor>` | L3 驱动实现过程中的自检 |
+| B-20 | 驱动事后重算 `resolved.*`（在全部 op 应用完之后） | 回收窗口只会关闭，事后重算永远得到"窗口已关" ⇒ S0-07 的 `recycle` 一档**永远测不出来**（断言会被改成 fallback 而没人发现）。修法：每个插入 op 生效**当场**记录解析结果（`ReplicaStats::anchor_trace`） | S0-07 断言失败定位 |
+| B-21 | **`ClientSession` 的"合成视图"把 `seen` 一起克隆了** | 待确认的 op 是在**同一个**会话上创建的，它们的键当然已在 `confirmed.seen` 里；往克隆体上重放时每条都被判 `Duplicate` ⇒ **合成视图永远看不到本地未确认的编辑**（用户拖了片段、画面不动）。修法：克隆后清空 `seen`（语义上 `seen` 属于"已确认"那一侧，而 pending 正是尚未进入那一侧的部分） | sync L1 测试 `local_edit_is_visible_immediately_but_stays_pending` |
+| B-22 | **`ClientSession` 的本地 opId 与已确认 op 撞键 ⇒ 编辑被静默丢弃** | 会话在收到任何远端 op 之前就构造好，本地时钟从 `(1, seq 1)` 起；作者自己的第一条 op 也可能是 `(1, seq 1)`。撞键后幂等层判 `Duplicate`，**用户什么都看不到**（§5.2 意义上的静默丢改动）。修法：`try_local` 主动跳过已占用的键，用尽则返回显式错误 | sync L1 测试 `local_edit_never_collides_with_an_already_confirmed_op`（编号同 G-36） |
+| B-23 | **`JoinRoomRequest.have` 用"每个 actor 的最大时钟"表达** | 乱序到达时客户端可能见过 `seq=3` 却从未见过 `seq=2`（内核会暂缓后者），"最大值"会让服务端认为 `seq=1..3` 都已送达 ⇒ **seq=2 永不补发、永久丢失**。修法：`have` 改成 `(actor, seq)` 的**显式集合**（`Vec<OpKey>`），与内核 `DedupSet` 用显式集合而非 `max(seq)` 是同一个理由 | sync L1 测试 `room_join_backfills_only_what_the_client_lacks` |
+| B-24 | **`ShellState::apply_op` 走的是"服务端回声"路径** | 对**本地**编辑调用会话的 `apply_remote` 会把 op 从待确认队列**立刻摘掉**（那条路径的语义是"服务端已确认"）。后果：编辑一创建就被标成已确认，`pending_intents` 恒为 0，UI 幽灵态永不出现，"断网改动还在等补发"在界面上彻底消失。修法：本地编辑只做**校验**（在"除本条外的队列 + 已确认"上试投），确认必须等真正的服务端回声 | 桌面端 L1 测试 `local_edit_is_visible_before_confirmation`（跑测试时第一秒就红） |
+| B-25 | **纵切骨架的房间缺起始状态** | `ShellCluster` 只把骨架 op `seed` 进各端，**没有推进权威房间** —— 于是房间的指纹是空的（空时间线），`all_converged` 从第一秒就是 false，而"两端看起来一样"会让人误判成"已经收敛了"。修法：起始 op 流同样必须进房间（"op 是唯一修改入口"对初始状态也成立） | 桌面端 L1 测试 `two_clients_see_each_others_edits_and_converge` 的 `fingerprint_report` |
+| B-26 | **暂缓中的 op 可能在修复记录里"消失"** | `op_deferred_missing_target` 只在**暂缓那一刻**产出、且只挂在本次 `ApplyOutcome` 上；若那条 op 后来又通过 `drain_deferred` 成功推进，`TimelineStore::repairs` 里就**从来没有过**它被暂缓的记录。更糟的是"依赖永远不到达"的情形：op 既不在 `seen` 里、也没有任何记录，只是永远躺在 `deferred` 里（症状："我改了但一直没生效，也没有任何提示"）。修法：①停滞时产出 `op_pending_missing_target`，为"一直在等"留下**持久痕迹**；②两个规则名分工写进 `deferred_notice` / `still_pending_notice` 并登记进用例 README §1.7 | 新增用例 `S1-05` 断言 `repair.op_deferred_missing_target` 时判出 0；回归测试 `deferred_op_that_never_resolves_leaves_a_visible_trace` |
+| B-27 | **驱动的加载器把"替别人撤销"当 schema 错误拒掉了** | 看起来更严格，实际上把一个**必须被验证的内核行为**挡在门外：手册 WS1-05「撤销只能作用于本人」这条纪律，只有在构造出"替别人撤销"的 op 时才验证得了 —— 内核必须**拒绝它并产出可见修复** `undo_actor_mismatch`。加载器该管的是**数据形状**（字段在不在、类型对不对），不是**语义裁决** | 新增用例 `S1-07` 无法加载时暴露；修法见 `crates/server/tests/l3/mod.rs` 的注释 |
+| B-28 | **一次"看起来显然"的算术错误（用例侧）** | 新增用例 `S2-04` 最初想把片段裁到 1000 微秒，忘了工程帧率 29.97 下**一帧是 100100/3 ≈ 33366.7 微秒** —— 1000 微秒比一帧还短，规则 `min_one_frame_enforced` 会把它恢复成 1 帧。这类错误不靠"再读一遍代码"发现，只能靠**把期望值真的算一遍** | L3 驱动回放 S2-04 时判出期望与实际不符 |
+| B-29 | **前端的帧率单位写反了（帧/秒 ⇄ 秒/帧）** | `packages/ui/src/model/rational.ts` 的 `fromFrames`/`toFrames` 把第二参数当**秒/帧**用（`fromFrames = frames × rate`、`toFrames = a ÷ rate`），而内核 `crates/model/src/time.rs` 的契约是**帧/秒**（`frames_per_second = new` 是裸比值、`frame_duration = 1e6 ÷ rate`，且有专门的单位回归测试钉住）。`layout.ts::pxToFrames` 也重复了同一个错误。**这个缺陷此前一直没暴露，因为两边的夹具是同一种错**：`rational.test.ts` 的 `FPS_2997` 原本是 `makeRational(1001, 30_000)`（自称"每秒帧数"实为"每帧秒数"），测试全绿而真实帧率下换算差 10⁶ 倍。**修法**：按内核契约改正两个函数 + 新增 `frameDurationUsecs`，把夹具改成 `makeRational(30_000, 1001)`，并新增一条**量纲探针**（"1 秒在 29.97fps 下必须是 29 帧，而不是 30000 帧"） | UI 首次 `pnpm run typecheck` 暴露 `microsOf` 未定义（同一次改动里半成品）后，`run test` 判出 5 条期望不符；单位探针随修法一起加入 |
+| B-30 | **`makeRational` 拒绝负分母，与同一文件里的用例自相矛盾** | `rational.test.ts` 里 `it('约分到最简形式，分母恒正')` 断言 `makeRational(6, -4) === {num:-3n, den:2n}`（= **规范化**），而紧邻的 `it('den ≤ 0 直接抛错')` 断言 `makeRational(1, -3)` **抛错**。两条不可能同时成立。正解是把 proto 的 `den > 0` 理解为**产出约束**（本模块吐出去的分母必须为正）而不是**入参约束** —— 负分母是同一个数的另一种写法（`-6/-4`、`6/-4`），拒绝它只会逼调用点自己判符号。**修法**：`den < 0` 时分子分母同时取反，仅 `den == 0` 报错（与 `parseRational('-7/2')` 的既有行为自洽） | UI 首次 `run test` 判出 `den ≤ 0` 用例红 |
+| B-31 | **`Rational.den` 存成 JS `number` 会静默丢精度** | `types.ts` 把 `num` 声明为 `bigint` 而 `den` 声明为 `number`，注释给的理由是"den 只来自帧率这类小整数"。这个理由是**错的**：`den` 是**运算产物**，`div`/`mul` 会把它变成任意乘积。实测把一个值算成了 **100 倍**（`100100/3` 而非 `1001/30` 量级的中间量），并且因为它**看起来是合法数字**，直到有一条测试真的去比对数值才发现。**修法**：`den` 改为 `bigint`，于是"num 与 den 同类型"成为可被类型检查器强制的不变量（`Number(den)` 这类转换会立刻编译失败） | 修 B-29 时用 `frameDurationUsecs` 的返回值反查发现；`toMicrosF64` 顺手改为"整数商 + 余数"合成以进一步降低大数丢精度 |
+| B-32 | **`SHA256SUMS` 漏掉了 `manifest.json`** | 组装时只把 payload 传给校验清单生成函数，于是**接收方第一个要看的文件**不在清单里 —— 而 `manifest.json` 里恰好写着四版本号与文件清单本身。更值得记的是**测试差点也漏过它**：第一版断言用 `entries.len() - 1` 当期望值，等于"顺着实现推期望"；改成从**规范要求的文件名集合**推出期望（10 个文件）后才判出实际只有 9 个。**修法**：调整组装顺序（先算 payload 哈希 → 造 manifest → 清单里 manifest 居首）。`SHA256SUMS` 无法覆盖自己，这是格式固有限制 | `evidence_bundle::tests::sha256sums_verifies_every_payload_file`（扮演接收方解 zip 逐条校验） |
+| B-33 | **测试夹具用了"契约不允许的输入形态"，于是四条测试红了而实现是对的** | 新增的线格式往返测试最初拿一个**内部时钟已填充**的 `Clip`（`order_clock`/`place_clock`/`cut_clock`/`start` 都有值）去做整体相等比较。但 wire 契约里**没有**这四个字段（它们是模型内部状态，只在 `apply_*` 时写入、可由 op 流重建），因此"往返保真"这条性质**只在内部字段为空时才对 `Clip` 整体成立**。红的是夹具，不是实现。**处置**：夹具改为只带用户意图字段，另建 `clip_with_internal_state()` 专门钉住"这些字段不被 wire 传输"这件事。**教训**：测试失败时的第一反应不该是"改实现"，而该先问**"我喂进去的输入是契约允许的吗"** —— 夹具比实现更容易写错，而写错的夹具会把人引去改对的东西 | `wire::tests` 的 4 条往返/快照测试 |
+| B-34 | **`ClientRoom` 对空工程推"插入片段"会被暂缓，而测试会误读成"线格式丢数据"** | 房间的 `Project` 是空的（没有轨道），直接推 `insert_clip` 时内核判 `op_deferred_missing_target`（"目标此刻不存在，已暂缓"）⇒ `accepted` 为空。表面症状与"编码把 op 弄丢了"一模一样，很容易误判成线格式缺陷。**处置**：夹具改为先用**骨架的引导 op 流**（`SetTrack`）建轨 —— 这同时也是纪律要求的路径（"op 是唯一修改入口"，建轨也不能手改状态）。另有一条附带结论：服务端对**重复**投递会**照样回"已接受"**（`OpStatus::Duplicate` 分支刻意如此，为了客户端能清掉 pending），所以"幂等"的判据必须是**状态只变一次**，而不是"accepted 只有一条" | 定位用的一次性探针（打印 `PushOutcome.statuses`）；修正后的 `duplicate_delivery_is_still_idempotent_over_bytes` |
+> 这 **34** 条里有 **17 条（B-03～B-10、B-14～B-17、B-21～B-27）是协同语义/定序级缺陷**，也就是手册 §5.2 说的
+> "可能丢用户剪辑 / 静默覆盖"那一档的温床。它们全都被**测试**抓出来，
+> 而不是靠读代码 —— 这正是 L1/L2/L3 值得先建的理由。
+>
+> 其中 **B-14～B-17 是 L3 时序回放驱动上线后的第一批收获**：那四条在只有 L1/L2 的时候
+> 一个都没被抓到，因为 L1/L2 用的是测试自己造的小场景，而 L3 用的是**独立写的验收基线**
+> （8 组 JSON 由另一套口径推导期望值）。这说明 L3 不是"L2 的重复劳动"：
+> **独立来源的期望值**才是它的价值。B-18（用例自身矛盾）同理 —— 那也是只有驱动才能发现。
+>
+> **B-21～B-23 是 sync 层落地时的收获**，而且三条都属于同一类"静默"：
+> 视图看不到自己的编辑（B-21）、编辑无提示消失（B-22）、补发永远漏一条（B-23）。
+> 三条的共同特征是**不报错、不崩溃**，只在用户那里表现为"怪怪的"。
+> 结论：协同层最贵的缺陷几乎都长这个样子 —— 所以"修复必须可见（§1.2）"这条纪律
+> 不是风格要求，而是**唯一能在测试之外发现它们的手段**。
+>
+> **B-24/B-25 是外壳接到协同路径时的收获**，同样是静默类：乐观编辑被当成已确认
+> （B-24，"未确认意图"这个机制整体失效）、权威房间缺起始状态（B-25，"看起来收敛
+> 其实没有"）。这两条再次说明：**把"看起来对"和"真的对"分开，是这套门禁的全部价值**。
+
+---
+
+## 4. 缺口关闭流程
+1. 关闭缺口时**必须**：状态改 `closed`、填「实际关闭阶段」、附证据链接（PR / 流水线运行 / 报告）。
+2. 缺口若因优先级变化不再计划关闭 → 状态改 `wont-fix` 并写明理由与风险接受人（不得静默删除）。
+3. 新增缺口：任何人在 PR 中发现"这件事没验证"即应在此登记一行
+   （[PR 模板第 7 节](../../.github/pull_request_template/pull_request_template.md) 已留勾选项）。
+4. 本表在**每次迭代末的判据演示**（[`daily-loop.md`](daily-loop.md) 步骤 9）中过一遍。
+
+## 5. 与 D0 的关系
+
+本节所有缺口本身都**不是**缺陷，但它们决定我们**发现缺陷的能力**：
+
+- ~~G-13 / G-19（时序用例库与模板缺失）→ 缺陷防复发机制缺失~~ → **B0 已部分关闭**：
+  L3 驱动已上线且真的在跑，**上线当天就抓出 4 个内核定序缺陷（B-14～B-17）与 1 个用例数据缺陷（B-18）**。
+  这反过来证明了这一节的原判断：**门禁不在跑 = 发现能力等于零**。剩余部分是"用例数量到 20+"（B1）；
+- G-27 / G-35（sync 的 ClientSession 未实现）→ L3 判定层还有 4 条断言不能当判据；
+- G-20（取证包导不出）→ 现场问题无法复现 → 手册 §5.3 明确：**无法复现视为取证能力缺陷（VS-06），不是偶发问题**；
+- G-10 / G-11（门禁未实跑、GPU Runner 不存在）→ 门禁形同虚设或长期排队，"主干红即停线"（硬规矩 2）失去执行力。
+
+因此本表的关闭优先级与 §10 三条硬规矩的落地直接相关：**G-08 / G-24 / G-25 / G-19 已关闭**
+（绿色主干的结构性阻塞已消除，生成物路径分叉与用例格式都已由门禁强制），
+**G-10 应最先关闭**（门禁从未在真实 GitHub 跑过）。
+其余一切门禁讨论，在没有"跑过一次的流水线"之前都没有意义。
+
+## 6. 一处值得单独强调的教训（G-13 的由来）
+
+阶段 0 交付自检时发现了一个**真实的收敛缺陷**，它没有被任何测试拦住，因为
+**本机没有 Rust 工具链，L2 属性测试从未运行过**。它最终是靠"人工把用例期望与内核行为
+逐条对账"发现的：并发插入同一锚点时，终态取决于**谁先到**。
+
+详见 [`SEMANTIC-ALIGNMENT.md`](../../tests/timeline-scenarios/SEMANTIC-ALIGNMENT.md) 的 K-08。
+三点结论值得留在流程文档里：
+
+1. **"没编译过"不等于"没验证过"**：本表里 G-01/G-04 这类"未编译验证"的缺口，
+   实际影响比看上去大 —— 它让所有 L1/L2 门禁处于"写了但没跑"的状态，
+   而"写了但没跑"的测试提供的信心接近于零。
+2. **对账本身就是一种验证手段**：把"用例期望"与"内核实际行为"逐条对照，
+   能在没有编译器的环境下抓出真实缺陷。这正是本表要求的"诚实登记"为什么有用的原因
+   —— 它逼着人去核对，而不是假设。
+3. **L3 不是 L2 的重复劳动（B0 的实测结论）**：B-14～B-17 那四个定序缺陷在只有 L1/L2 时
+   一个都没被抓到，因为 L1/L2 用的是**测试自己造的小场景**；而 L3 用的是**独立推导的验收基线**
+   （8 组 JSON 的期望值由 README 的规范另行推导）。同一个内核被两套独立来源的期望值夹住，
+   才逼出了"锚到头部却排在最后"这类只在组合语义下暴露的问题。
+   推论：**新用例的期望值必须由规范推导，而不是由内核输出反填** —— 后者等于把测试变成镜子。

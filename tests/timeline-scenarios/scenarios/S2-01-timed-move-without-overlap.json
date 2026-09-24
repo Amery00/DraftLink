@@ -1,0 +1,62 @@
+{
+  "id": "S2-01",
+  "title": "时间型轨道移动后不重叠，且不触发推后",
+  "source": "§1.2 / WS1-04",
+  "schema_version": 1,
+  "notes": "时间型轨道的**位置是真相**：移动只改 start，不改锚点语义。这里把 a2 移到 a1 之后（起点 5000 > a1 结束点 2000），因此**不该**产生 overlap_push_back。这条用例的价值在于它是一个**反向断言**：光有『重叠会推后』的测试，实现可能被写成『任何移动都推后』而没人发现 —— 那会把用户的正常摆放也改掉（静默改用户数据）。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "au1", "kind": "timed", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "a1",
+      "track_id": "au1",
+      "asset_id": "asset-audio",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 2000, "den": 1 },
+      "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "a2",
+      "track_id": "au1",
+      "asset_id": "asset-audio",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 1000, "den": 1 },
+      "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "a2",
+        "to_track_id": "au1",
+        "to_anchor": { "clip_id": "", "before": false, "fallback_anchor": "" },
+        "to_start": { "num": 5000, "den": 1 },
+        "keep_linkage": true
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1"],
+    "bob": ["s1"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.a2.track_id", "eq": "au1" },
+      { "path": "clip.a1.deleted", "eq": false },
+      { "path": "clip.a2.deleted", "eq": false },
+      { "path": "applied_ops", "eq": 1 },
+      { "path": "repair.overlap_push_back", "eq": 0 },
+      { "path": "repair.move_applied", "gte": 1 }
+    ]
+  }
+}

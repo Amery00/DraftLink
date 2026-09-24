@@ -1,0 +1,158 @@
+# ============================================================================
+# DraftLink · 契约变更门禁（手册 §10 硬规矩 1 的自动化）
+# ============================================================================
+# 硬规矩 1：**契约变更必须走变更单** —— 协同语义一旦悄悄漂移，
+#           产生的是数据错乱，不是普通 bug。
+#
+# ⚠️ 为什么这里用 `pull_request`（不加 paths 过滤）而不是 paths 触发：
+#   如果本 workflow 被设为**必需状态检查**，而它因 paths 过滤根本没运行，
+#   GitHub 会让这个 PR 永远卡在 "Expected — Waiting for status to be reported"，
+#   永远合不了。因此本文件**始终运行**，把「是否触碰契约」的判断放在 job 内部，
+#   不触碰时快速成功退出（几秒钟）。
+#
+# 与其他门禁的分层防护（三层，缺一不可）：
+#   第 1 层 本文件                  —— 机械检查 PR 描述里有没有变更单链接
+#   第 2 层 .github/CODEOWNERS      —— 让协议 / 内核 owner 必须批准
+#   第 3 层 人工评审（§2 第 7 步）   —— 内核/协议/媒体需 2 人
+#
+# 本文件按 §3 覆盖全部五个契约触发点（docs/contracts/README.md 第 1 节）：
+#   ① proto/ 下任何 .proto 或 VERSION          ② crates/model 模型与派生规则
+#   ③ op 类型（在 proto/ 内）                  ④ crates/jianying 投影映射
+#   ⑤ 收敛/幂等/逻辑时钟语义（通常落在 ① 或 ② 的改动里）
+#
+# 阶段 0 说明：本检查已覆盖缺口 G-17 中「ADR 链接」的一部分
+#   （改动工具链真相源 versions.lock.toml 时同样要求 ADR 链接）。
+# ============================================================================
+
+name: 契约变更门禁
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: contract-change-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  contract-change-required:
+    name: contract-change-required（契约变更必须带变更单）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 需要与 base 比较，因此拉取完整历史（或至少足够深）
+          fetch-depth: 0
+
+      - name: 判定本 PR 是否触碰契约路径
+        id: touched
+        run: |
+          set -euo pipefail
+          BASE="origin/${{ github.base_ref }}"
+          git fetch --no-tags origin "${{ github.base_ref }}" --depth=1 || true
+
+          CHANGED=$(git diff --name-only "$BASE"...HEAD || git diff --name-only HEAD~1 HEAD)
+
+          echo "本 PR 改动的文件："
+          echo "$CHANGED" | sed 's/^/  · /'
+
+          # 契约路径清单（与文件头注释的五个触发点一一对应）
+          PATTERN='^(proto/|crates/model/|crates/jianying/)'
+          # 工具链真相源：改动它一律要求 ADR（手册 §1.2）+ 变更单视角复核
+          TOOLCHAIN_PATTERN='^(versions.lock.toml|toolchain.versions.json|rust-toolchain.toml|\.node-version)$'
+          # 契约文档与变更单目录本身的改动也纳入（防止绕过评审直接改说明）
+          DOCS_PATTERN='^docs/contracts/'
+
+          if echo "$CHANGED" | grep -Eq "$PATTERN"; then
+            echo "touched=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::本 PR 触碰契约路径（proto/ 、crates/model 、crates/jianying）→ 必须提供契约变更单链接"
+          elif echo "$CHANGED" | grep -Eq "$DOCS_PATTERN"; then
+            echo "touched=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::本 PR 改动 docs/contracts/ → 按契约变更流核对"
+          else
+            echo "touched=false" >> "$GITHUB_OUTPUT"
+            echo "本 PR 未触碰契约路径，跳过变更单强制检查。"
+          fi
+
+          if echo "$CHANGED" | grep -Eq "$TOOLCHAIN_PATTERN"; then
+            echo "toolchain=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "toolchain=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 强制要求契约变更单链接（§10 硬规矩 1）
+        if: steps.touched.outputs.touched == 'true'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          echo "校验 PR 描述中的契约变更单链接……"
+
+          if [ -z "${PR_BODY:-}" ]; then
+            echo "::error::PR 描述为空。触碰契约的 PR 必须在描述中给出契约变更单链接。"
+            exit 1
+          fi
+
+          # 变更单编号格式：CHG-YYYY-NNN（见 docs/contracts/README.md 第 4.1 节）
+          if ! printf '%s' "$PR_BODY" | grep -Eq 'CHG-[0-9]{4}-[0-9]{3}'; then
+            echo "::error title=缺少契约变更单::本 PR 触碰了契约路径，但 PR 描述中没有 CHG-YYYY-NNN 形式的变更单编号。"
+            echo ""
+            echo "按手册 §3 契约变更流执行六步："
+            echo "  1. 开变更单：复制 docs/contracts/CHANGE-TEMPLATE.md →"
+            echo "     docs/contracts/CHG-YYYY-NNN-<短标题>.md，填动机 / 五端影响面 / 兼容性结论"
+            echo "  2. 三方评审：内核 owner + 平台 + 客户端（投影改动加剪映适配 owner）"
+            echo "  3. 版本决策：向后兼容 → 协议 minor；不兼容 → major 且必须附迁移工具"
+            echo "  4. 同步生成物：protobuf 重生成 → TS 类型 → 契约文档"
+            echo "  5. 契约测试更新 + 全量回归（L1–L3 + L5 一轮）"
+            echo "  6. 归档变更单到 docs/contracts/ 并登记索引表"
+            echo ""
+            echo "禁止事项（手册 §3）：口头改字段 · UI 侧先改后补内核 · 跳过兼容性测试 · 直接手改生成物。"
+            echo "细则：docs/contracts/README.md"
+            exit 1
+          fi
+
+          CHG=$(printf '%s' "$PR_BODY" | grep -Eo 'CHG-[0-9]{4}-[0-9]{3}' | head -n 1)
+          echo "::notice::已找到契约变更单编号：$CHG"
+
+          # 变更单文件必须真实存在于仓库中（防止只写编号不归档）
+          if [ -d docs/contracts ]; then
+            if ls docs/contracts/"$CHG"*.md >/dev/null 2>&1; then
+              echo "✓ 变更单文件存在：$(ls docs/contracts/"$CHG"*.md | tr '\n' ' ')"
+            else
+              echo "::error title=变更单文件缺失::PR 描述引用了 $CHG，但 docs/contracts/ 下找不到 $CHG*.md"
+              echo "变更单必须归档到仓库，并在 docs/contracts/README.md 的索引表中登记（未登记 = 未归档）。"
+              echo "注意：变更单的归档与代码合入可以同一 PR 完成，但文件必须在本 PR 内出现。"
+              exit 1
+            fi
+          else
+            echo "::error::docs/contracts/ 目录不存在 —— 契约变更单模板与索引页缺失。"
+            exit 1
+          fi
+
+      - name: 工具链真相源改动需附 ADR（手册 §1.2 + 缺口 G-17）
+        if: steps.touched.outputs.toolchain == 'true'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          echo "本 PR 改动了工具链真相源（versions.lock.toml 等）→ 检查 ADR 链接。"
+          if ! printf '%s' "${PR_BODY:-}" | grep -Eq 'ADR-[0-9]{4}|docs/adr/'; then
+            echo "::error title=缺少 ADR::改动 versions.lock.toml / toolchain.versions.json / rust-toolchain.toml / .node-version 必须附 ADR 链接。"
+            echo "手册 §1.2：工具链第一天锁死；升级必须走 ADR，并同步更新 CI 与自托管 Runner 镜像。"
+            echo "在 docs/adr/ 新增 ADR-NNNN-<短标题>.md（模板见 docs/adr/0000-template.md），并在 PR 描述中引用。"
+            exit 1
+          fi
+          echo "✓ 已找到 ADR 引用。"
+
+      - name: 未触碰契约（快速通过）
+        if: steps.touched.outputs.touched == 'false'
+        run: |
+          echo "✓ 本 PR 未触碰契约路径，无需契约变更单。"
+          echo "  判定依据：改动文件不含 proto/ 、crates/model/ 、crates/jianying/ 、docs/contracts/。"
+          echo "  提示：若你认为本 PR 在语义上改变了收敛/幂等规则（即使没改这些路径），"
+          echo "        请按 docs/contracts/README.md 第 1 节第 5 条处理 —— 字段没变但语义变了同样算契约变更。"

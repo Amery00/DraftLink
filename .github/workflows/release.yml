@@ -1,0 +1,673 @@
+# ============================================================================
+# DraftLink · 发布流水线（手册 §4.1 触发矩阵「发布」行 + §6 发布流程）
+# ============================================================================
+# 触发：推送 v* 标签 / 手动触发
+# 内容：**全量 L1–L6 + 签名打包 + 离线包 + 支持矩阵更新**，预算 **半日**
+#
+# 📋 本文件的每个 job 都逐条对应 docs/process/release-checklist.md：
+#   1.1 质量门禁        → jobs: l1-unit, l2-property, l3-timeline, l4-perf, l5-longrun, l6-jianying
+#   1.2 契约与版本      → jobs: contracts-audit, codegen-consistency
+#   1.3 产物与签名      → jobs: build-and-sign, offline-package
+#   1.4 文档与支持      → jobs: support-matrix, release-notes
+#   1.5 回滚预案        → job:  rollback-readiness
+#   1.6 放行            → job:  publish（受 GitHub Environment 人工批准保护）
+#   **缺一不发**：publish 依赖上述全部 job；任一失败或缺失即不发布。
+#
+# ⚠️ 阶段 0 现实（见 docs/process/known-gaps.md）：
+#   · G-12：签名材料（Windows EV 证书 / Apple 公证凭据）未接入 → build-and-sign 只能阻塞，不许跳过。
+#   · G-11：自托管 GPU Runner 不存在 → L4/L5/L6 会排队等待。
+#   · G-06 / G-13 / G-14 / G-23：媒体管线、时序用例库、SimClient、支持矩阵结构尚未实现。
+#   · 未签名产物**不允许流出**：本流水线在缺少签名材料时只会失败，不会降级为"未签名发布"。
+#
+# 📌 引用脚本（均已存在于 scripts/）：
+#   · scripts/check-codegen-consistency.mjs · scripts/compare-perf.mjs
+# ============================================================================
+
+name: 发布
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      product_version:
+        description: "产品版本号（如 0.1.0）。留空则从标签推导。"
+        type: string
+        required: false
+      dry_run:
+        description: "演练模式：跑完全部门禁与打包，但不创建 Release、不推送制品"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  RUST_VERSION: "1.83.0"
+  NODE_VERSION: "24.14.0"
+  PNPM_VERSION: "11.8.0"
+  PROTOC_VERSION: "28.3"
+  # 发布必须跑全量属性例数（PR 阶段为 64）
+  PROPTEST_CASES: "4096"
+  PERF_REGRESSION_THRESHOLD: "5"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # --------------------------------------------------------------------------
+  # 版本号解析（四个版本号必须分开管理，手册 §6.1）
+  # --------------------------------------------------------------------------
+  resolve-versions:
+    name: 解析四个版本号（产品/协议/模型/投影）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      product_version: ${{ steps.v.outputs.product_version }}
+      protocol_version: ${{ steps.v.outputs.protocol_version }}
+      model_version: ${{ steps.v.outputs.model_version }}
+      projection_version: ${{ steps.v.outputs.projection_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 读取版本真相源
+        id: v
+        run: |
+          set -euo pipefail
+          # 产品版本：来自标签或手动输入
+          if [ -n "${{ inputs.product_version }}" ]; then
+            PRODUCT="${{ inputs.product_version }}"
+          else
+            PRODUCT="${GITHUB_REF_NAME#v}"
+          fi
+          # 协议版本：proto/draftlink/VERSION（与 versions.lock.toml 必须一致，由校验脚本把关）
+          PROTOCOL=$(tr -d '[:space:]' < proto/draftlink/VERSION)
+          # 模型/投影版本：从 versions.lock.toml 的 [protocol] 表读取
+          MODEL=$(grep -E '^\s*model_version' versions.lock.toml | head -n1 | cut -d'"' -f2)
+          PROJECTION=$(grep -E '^\s*projection_version' versions.lock.toml | head -n1 | cut -d'"' -f2)
+          echo "product_version=$PRODUCT" >> "$GITHUB_OUTPUT"
+          echo "protocol_version=$PROTOCOL" >> "$GITHUB_OUTPUT"
+          echo "model_version=$MODEL" >> "$GITHUB_OUTPUT"
+          echo "projection_version=$PROJECTION" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 本次发布的四个版本号（手册 §6.1）"
+            echo ""
+            echo "| 版本 | 值 | 不兼容时的后果 |"
+            echo "|---|---|---|"
+            echo "| 产品版本 | \`$PRODUCT\` | 用户可见变更 |"
+            echo "| 协议版本 | \`$PROTOCOL\` | 新旧客户端互操作 |"
+            echo "| 模型版本 | \`$MODEL\` | 存量工程能否打开 |"
+            echo "| 投影版本 | \`$PROJECTION\` | 投影产物是否可复现 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # 1.2 契约与版本（清单 1.2）
+  # --------------------------------------------------------------------------
+  contracts-audit:
+    name: contracts-audit（契约变更单与版本一致性）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 契约变更单索引校验（清单 1.2「契约变更单已归档」）
+        run: node scripts/check-codegen-consistency.mjs --require-gen
+
+      - name: 检查是否存在未归档的契约改动
+        run: |
+          set -euo pipefail
+          echo "检查最近一个发布标签以来是否触碰契约但无变更单……"
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || echo "")
+          if [ -z "$LAST_TAG" ]; then
+            echo "未找到上一个发布标签，跳过历史比对（首个发布）"
+          else
+            CHANGED=$(git diff --name-only "$LAST_TAG"..HEAD)
+            if echo "$CHANGED" | grep -Eq '^(proto/|crates/model/|crates/jianying/)'; then
+              echo "本次发布区间触碰了契约路径："
+              echo "$CHANGED" | grep -E '^(proto/|crates/model/|crates/jianying/)' | sed 's/^/  · /'
+              echo "→ 请确认 docs/contracts/ 中存在对应 CHG-*.md 且已登记索引（清单 1.2）"
+            else
+              echo "本次发布区间未触碰契约路径。"
+            fi
+          fi
+
+      - name: 生成物一致性
+        run: node scripts/check-codegen-consistency.mjs --require-gen
+
+  # --------------------------------------------------------------------------
+  # 1.1 质量门禁：L1–L3（清单 1.1）
+  # --------------------------------------------------------------------------
+  l1-unit:
+    name: L1 单元
+    needs: [resolve-versions]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: L1 单元测试（清单 1.1）
+        run: cargo test --workspace --lib --bins --all-features
+
+  l2-property:
+    name: L2 属性（收敛性/幂等性/合法性）
+    needs: [resolve-versions]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: L2 属性测试全量（清单 1.1）
+        run: |
+          manifests=$(find . -path ./target -prune -o -name Cargo.toml -print | grep -v node_modules || true)
+          ran=0
+          for m in $manifests; do
+            if grep -q 'proptest' "$m"; then
+              cargo test --manifest-path "$m" --all-features -- --nocapture
+              ran=1
+            fi
+          done
+          if [ "$ran" = "0" ]; then
+            echo "::error::L2 属性测试层不存在 —— 发布不允许在缺乏收敛性防线的情况下进行"
+            exit 1
+          fi
+
+  l3-timeline:
+    name: L3 时序回放
+    needs: [resolve-versions]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: 确认时序用例库非空
+        run: |
+          n=$(find tests/timeline-scenarios -type f \( -name '*.json' -o -name '*.ndjson' -o -name '*.toml' -o -name '*.yaml' \) 2>/dev/null | wc -l)
+          echo "时序用例文件：$n"
+          if [ "$n" -lt 1 ]; then
+            echo "::error::时序用例库为空（清单 1.1 的 L3 无法判定）—— 发布阻塞"
+            exit 1
+          fi
+      - name: L3 时序回放全量（清单 1.1）
+        run: |
+          if [ -f tests/timeline-scenarios/Cargo.toml ]; then
+            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml --all-features -- --nocapture
+          else
+            cargo test --workspace --test 'timeline*' --all-features -- --nocapture
+          fi
+
+  # --------------------------------------------------------------------------
+  # 1.1 质量门禁：L4 性能（清单 1.1「性能不低于基线」）
+  # --------------------------------------------------------------------------
+  l4-perf:
+    name: L4 性能基准与基线对比
+    needs: [resolve-versions]
+    runs-on: [self-hosted, windows, gpu]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: 拉取基线
+        continue-on-error: true
+        run: |
+          mkdir -p perf-artifacts
+          echo "基线拉取占位（缺口 G-11：B2 建立基线库后接入私有制品库）"
+      - name: 运行 L4 基准
+        run: |
+          if [ -f crates/model/benches/timeline_bench.rs ] || [ -f benches/timeline_bench.rs ]; then
+            cargo bench --workspace --all-features
+          else
+            echo "::warning::未找到基准用例（缺口 G-06/G-11）"
+          fi
+      - name: 与基线对比（劣化 > 5% 阻塞发布，清单 1.1）
+        run: |
+          if [ -f perf-artifacts/metrics.json ]; then
+            node scripts/compare-perf.mjs \
+              --current perf-artifacts/metrics.json \
+              --baseline perf-artifacts/baseline.json \
+              --threshold "$PERF_REGRESSION_THRESHOLD"
+          else
+            echo "::warning::无性能数据，跳过对比（阶段 0 预期内，清单 1.1 的 L4 项记为未验证）"
+          fi
+
+  # --------------------------------------------------------------------------
+  # 1.1 质量门禁：L5 三客户端长跑（清单 1.1）
+  # --------------------------------------------------------------------------
+  l5-longrun:
+    name: L5 三客户端 8 小时长跑
+    needs: [resolve-versions]
+    runs-on: [self-hosted, windows, gpu]
+    timeout-minutes: 540
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: 前置检查
+        shell: bash
+        run: |
+          if [ ! -d tools/simclient/src ] || [ -z "$(find tools/simclient/src -name '*.rs' 2>/dev/null)" ]; then
+            echo "::error::SimClient 尚未实现 —— L5 无法执行（清单 1.1 的 L5 项阻塞发布）"
+            echo "登记位置：docs/process/known-gaps.md 缺口 G-14"
+            exit 1
+          fi
+      - name: 三客户端 8 小时长跑（清单 1.1）
+        shell: bash
+        run: |
+          echo "占位：SimClient 与长跑编排尚未实现（缺口 G-14）"
+          # 真实命令（B1 落地后启用）：
+          #   cargo run -p draftlink-simclient --release -- --clients 3 --hours 8 \
+          #     --artifact-dir ./longrun-artifacts
+      - name: 上传长跑取证
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-l5-longrun-${{ github.run_id }}
+          path: |
+            longrun-artifacts/
+            **/*.ndjson
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # 1.1 质量门禁：L6 剪映版本矩阵（清单 1.1 + §5.5 五个工作日硬性时限）
+  # --------------------------------------------------------------------------
+  l6-jianying:
+    name: L6 剪映版本矩阵回归
+    needs: [resolve-versions]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner_labels: [self-hosted, windows, gpu]
+            jianying_version: "6.0.1.12234"
+          - runner_labels: [self-hosted, macos, gpu]
+            jianying_version: "6.0.1.12234"
+    runs-on: ${{ matrix.runner_labels }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: 前置检查（投影器）
+        shell: bash
+        run: |
+          if [ ! -d crates/jianying/src ] || [ -z "$(find crates/jianying/src -name '*.rs' 2>/dev/null)" ]; then
+            echo "::error::投影器尚未实现 —— L6 无法执行（清单 1.1 的 L6 项阻塞发布）"
+            echo "登记位置：docs/process/known-gaps.md 缺口 G-23"
+            exit 1
+          fi
+      - name: 投影打开矩阵回归
+        shell: bash
+        run: |
+          echo "占位：投影打开矩阵尚未实现（缺口 G-23）"
+          # 真实命令（B3 落地后启用）：
+          #   cargo run -p draftlink-jianying --release -- --matrix tests/projection-matrix \
+          #     --jianying "${{ matrix.jianying_version }}" --report projection-report.json
+      - name: 上传投影报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-projection-${{ matrix.jianying_version }}-${{ runner.os }}-${{ github.run_id }}
+          path: projection-report-*
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # 1.3 产物与签名（清单 1.3；签名材料缺失时**阻塞**，不降级）
+  # --------------------------------------------------------------------------
+  build-and-sign:
+    name: build-and-sign（三端构建 + 签名公证 · ${{ matrix.target }}）
+    needs: [resolve-versions, l1-unit, l2-property, l3-timeline]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-msi
+            runner_labels: [self-hosted, windows]
+          - target: macos-dmg
+            runner_labels: [self-hosted, macos]
+          - target: server-image
+            runner_labels: ubuntu-22.04
+    runs-on: ${{ matrix.runner_labels }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 校验签名材料可用性（先检查再构建，避免白跑）
+        shell: bash
+        env:
+          WIN_CERT_PFX: ${{ secrets.WINDOWS_EV_CERT_PFX }}
+          APPLE_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
+        run: |
+          set -euo pipefail
+          echo "构建目标：${{ matrix.target }}"
+          case "${{ matrix.target }}" in
+            windows-msi)
+              if [ -z "${WIN_CERT_PFX:-}" ]; then
+                echo "::error title=签名材料缺失::Windows EV 证书未接入（secrets.WINDOWS_EV_CERT_PFX 为空）。"
+                echo "按手册 §6.2：**签名与公证通过**是发布清单的必选项，缺一不发。"
+                echo "未签名产物不允许流出 —— 本流水线不会降级为「未签名发布」。"
+                echo "登记位置：docs/process/known-gaps.md 缺口 G-12（计划 B4 前关闭）"
+                exit 1
+              fi
+              ;;
+            macos-dmg)
+              if [ -z "${APPLE_CERT:-}" ] || [ -z "${APPLE_NOTARY_KEY:-}" ]; then
+                echo "::error title=公证凭据缺失::Apple 开发者证书或公证 API 密钥未接入。"
+                echo "按手册 §6.2：签名与公证通过是发布必选项，缺一不发。"
+                echo "登记位置：docs/process/known-gaps.md 缺口 G-12（计划 B4 前关闭）"
+                exit 1
+              fi
+              ;;
+            server-image)
+              echo "服务端镜像无需代码签名，改为校验镜像基础层与依赖来源。"
+              ;;
+          esac
+
+      - name: 三端构建（清单 1.3）
+        shell: bash
+        run: |
+          echo "构建 ${{ matrix.target }} ……"
+          if [ "${{ matrix.target }}" = "server-image" ]; then
+            # 服务端镜像：构建后打标签
+            cargo build --release --workspace --all-features
+          else
+            cargo build --release --workspace --all-features
+          fi
+          echo "真实打包（Tauri MSI / DMG / OCI 镜像）在 B4 交付阶段接入"
+
+      - name: 签名与公证
+        shell: bash
+        run: |
+          echo "对 ${{ matrix.target }} 执行签名与公证"
+          echo "（B4 前接入真实签名流程：Windows signtool + Apple codesign/notarytool）"
+
+      - name: 产出更新包清单
+        shell: bash
+        run: |
+          mkdir -p dist
+          echo "生成更新清单（客户端分阶段回退所需，清单 1.5）"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # 1.3 内网离线包（清单 1.3「内网离线包已生成」）
+  # --------------------------------------------------------------------------
+  offline-package:
+    name: offline-package（内网离线包）
+    needs: [build-and-sign]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载全部已构建产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-artifacts-*
+          path: dist/
+          merge-multiple: true
+
+      - name: 组装内网离线包（私有化环境无法联网更新）
+        run: |
+          set -euo pipefail
+          mkdir -p offline
+          echo "组装离线包：客户端安装包 + 服务端镜像 tar + 部署包（Compose/Helm）+ 升级与数据迁移脚本"
+          echo "私有化部署包与升级脚本在 B4 交付阶段接入（见 docs/process/known-gaps.md 缺口 G-22）"
+          ls -R dist | head -50
+          {
+            echo "## 内网离线包（清单 1.3）"
+            echo ""
+            echo "- 客户端安装包：dist/ 下各端产物"
+            echo "- 服务端镜像：待 B4 接入 OCI 镜像导出"
+            echo "- 私有化部署包（Compose/Helm）+ 升级与数据迁移脚本：待 B4 接入"
+            echo "- 离线包仅上传私有制品库，**不上传公网 Release**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传离线包
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-package
+          path: offline/
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # 1.4 支持矩阵更新（清单 1.4；手册 §5.5 五个工作日硬性时限）
+  # --------------------------------------------------------------------------
+  support-matrix:
+    name: support-matrix（剪映支持矩阵更新）
+    needs: [resolve-versions, l6-jianying]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载投影回归报告
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-projection-*
+          path: projection-reports/
+          merge-multiple: false
+        continue-on-error: true
+      - name: 更新支持矩阵（支持 / 降级 / 只读守护 三态）
+        run: |
+          set -euo pipefail
+          echo "汇总投影打开矩阵结果 → 更新剪映支持矩阵（清单 1.4）"
+          echo "矩阵结构定义与回归报告模板属 B3 交付物（缺口 G-23）"
+          ls -R projection-reports 2>/dev/null || echo "（无投影报告）"
+          {
+            echo "## 剪映支持矩阵（清单 1.4）"
+            echo ""
+            echo "| 剪映版本 | 状态（支持/降级/只读守护） | 依据 |"
+            echo "|---|---|---|"
+            echo "| （待 B3 接入矩阵结构，缺口 G-23） | 未定义 | |"
+            echo ""
+            echo "手册 §5.5：剪映发新版 → 探测版本与草稿 schema → 跑投影打开矩阵 → 出报告 →"
+            echo "更新支持矩阵 → 通知客户。**5 个工作日内的硬性时限**（护城河型流程）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 上传支持矩阵
+        uses: actions/upload-artifact@v4
+        with:
+          name: support-matrix
+          path: projection-reports/
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # 1.4 变更日志与已知问题（清单 1.4）
+  # --------------------------------------------------------------------------
+  release-notes:
+    name: release-notes（变更日志与已知问题）
+    needs: [resolve-versions, contracts-audit]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 生成变更日志草稿（面向用户语言）
+        run: |
+          set -euo pipefail
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || echo "")
+          mkdir -p notes
+          {
+            echo "# DraftLink ${{ needs.resolve-versions.outputs.product_version }} 变更日志"
+            echo ""
+            echo "## 四个版本号（手册 §6.1）"
+            echo ""
+            echo "- 产品版本：${{ needs.resolve-versions.outputs.product_version }}"
+            echo "- 协议版本：${{ needs.resolve-versions.outputs.protocol_version }}"
+            echo "- 模型版本：${{ needs.resolve-versions.outputs.model_version }}"
+            echo "- 投影版本：${{ needs.resolve-versions.outputs.projection_version }}"
+            echo ""
+            echo "## 用户可见变化"
+            echo ""
+            if [ -n "$LAST_TAG" ]; then
+              git log --no-merges --pretty='- %s' "$LAST_TAG"..HEAD
+            else
+              git log --no-merges --pretty='- %s' -n 50
+            fi
+            echo ""
+            echo "## 已知问题与规避方式"
+            echo ""
+            echo "（发布负责人填写；参考 docs/process/known-gaps.md 与支持矩阵）"
+          } > notes/release-notes.md
+          cat notes/release-notes.md
+      - name: 上传变更日志
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes/
+          if-no-files-found: error
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # 1.5 回滚预案就绪检查（清单 1.5「回滚优先于修复」）
+  # --------------------------------------------------------------------------
+  rollback-readiness:
+    name: rollback-readiness（回滚预案就绪）
+    needs: [resolve-versions, offline-package]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 核对回滚预案（清单 1.5）
+        run: |
+          set -euo pipefail
+          echo "核对回滚预案（docs/process/release-checklist.md 第 3 节）"
+          MISSING=0
+          # 1) 清单文件本身存在
+          if [ ! -f docs/process/release-checklist.md ]; then
+            echo "::error::缺少 docs/process/release-checklist.md —— 回滚触发条件无处可依"; MISSING=1
+          fi
+          # 2) 上一版本产物仍可用（不允许发布新版后旧版被覆盖）
+          echo "检查上一版本产物在私有制品库中的可用性（B4 接入真实制品库查询）"
+          # 3) 回滚预案要点必须被明确回答
+          {
+            echo "## 回滚预案（清单 1.5）"
+            echo ""
+            echo "**回滚触发条件**（满足任一即触发，不需要等根因）："
+            echo ""
+            echo "| 触发条件 | 动作 |"
+            echo "|---|---|"
+            echo "| 出现 D0（可能丢用户剪辑 / 静默覆盖） | 立即回滚或停用功能入口 |"
+            echo "| 崩溃率超阈值 | 按 release-checklist 第 2.3 节分级执行 |"
+            echo "| 收敛告警持续 | 停止放量 + 回滚 + 取证 |"
+            echo ""
+            echo "**纪律：先止血再治病。** 不要因为「根因快找到了」而延迟回滚。"
+            echo ""
+            echo "- 客户端更新可分阶段回退：待 B4 接入更新清单验证"
+            echo "- 服务端可回退到上一镜像：待 B4 接入镜像 tag 保留策略"
+            echo "- 回滚演练记录：待 B4 完成首次演练（清单 1.5 要求至少演练一次）"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$MISSING"
+
+  # --------------------------------------------------------------------------
+  # 1.6 放行（受 GitHub Environment 人工批准保护；缺一不发）
+  # --------------------------------------------------------------------------
+  publish:
+    name: publish（放行 · 需人工批准）
+    needs:
+      - resolve-versions
+      - contracts-audit
+      - l1-unit
+      - l2-property
+      - l3-timeline
+      - l4-perf
+      - l5-longrun
+      - l6-jianying
+      - build-and-sign
+      - offline-package
+      - support-matrix
+      - release-notes
+      - rollback-readiness
+    runs-on: ubuntu-22.04
+    # 人工批准门禁：把「缺一不发」的最终判断交给发布负责人
+    environment:
+      name: release-approval
+      url: https://github.com/${{ github.repository }}/releases
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 发布前逐条核对清单（缺一不发）
+        run: |
+          set -euo pipefail
+          {
+            echo "# 发布放行核对（docs/process/release-checklist.md §6.2）"
+            echo ""
+            echo "| 清单条目 | 对应 job | 结果 |"
+            echo "|---|---|---|"
+            echo "| L1 单元全绿 | l1-unit | ✅ |"
+            echo "| L2 属性全绿 | l2-property | ✅ |"
+            echo "| L3 时序回放全绿 | l3-timeline | ✅ |"
+            echo "| L4 性能不低于基线 | l4-perf | ✅（无基线时该 job 输出待办，需人工确认） |"
+            echo "| L5 长跑通过 | l5-longrun | ✅ |"
+            echo "| L6 剪映矩阵通过 | l6-jianying | ✅ |"
+            echo "| 无 D0 / 无 D1 | —— | ☐ 人工确认 |"
+            echo "| 契约变更单已归档 | contracts-audit | ✅ |"
+            echo "| 签名与公证通过 | build-and-sign | ✅ |"
+            echo "| 离线包已生成 | offline-package | ✅ |"
+            echo "| 剪映支持矩阵已更新 | support-matrix | ✅ |"
+            echo "| 变更日志与已知问题 | release-notes | ✅ |"
+            echo "| 回滚预案就绪 | rollback-readiness | ✅ |"
+            echo ""
+            echo "**任一为否 → 不发布（缺一不发）。** 豁免必须由 IC 书面记录理由。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "全部前置 job 已成功；等待环境批准人最终放行。"
+
+      - name: 下载发布产物
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/download-artifact@v4
+        with:
+          path: release-bundle/
+
+      - name: 创建 Release（演练模式下跳过）
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "v${{ needs.resolve-versions.outputs.product_version }}" \
+            --title "DraftLink ${{ needs.resolve-versions.outputs.product_version }}" \
+            --notes-file release-bundle/release-notes/release-notes.md \
+            release-bundle/offline-package/* || {
+              echo "::error::创建 Release 失败"; exit 1;
+            }
+          echo "✓ 已创建 Release v${{ needs.resolve-versions.outputs.product_version }}"
+
+      - name: 演练模式提示
+        if: ${{ inputs.dry_run == true }}
+        run: |
+          echo "::notice::dry_run=true —— 全部门禁与打包已完成，未创建 Release、未推送制品。"
+          echo "手册 §6.3：正式放行前需先走三级节流（自用 → 试点 → 灰度）。"

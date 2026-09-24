@@ -1,0 +1,622 @@
+//! **IPC 命令面**（Tauri 接线，G-41）。
+//!
+//! # 这一层只做三件事
+//!
+//! 1. **反序列化**入参（`String` → 内核类型）；
+//! 2. **转发**给 [`ShellState`]；
+//! 3. **序列化**出参（内核类型 → 裸 JSON 文本）。
+//!
+//! 它**不实现任何语义**。这不是风格要求：外壳里多一行判断，就多一个"模型之外
+//! 的真相源"（手册 §1.1），而那种缺陷的症状是"前端显示的和内核实际做的不一致"——
+//! 属于最难查的一类。`apps/desktop/README.md` 的分工表把这条写成了纪律。
+//!
+//! # 两条接口约定（由"输出侧没有原生 serde"这个事实逼出来）
+//!
+//! 本项目的裸 JSON 类型 [`draftlink_sync::json::Json`] 是**手写的**（它只需要
+//! `Serialize`/`Deserialize` 中的读一半：用于 op 与工程文件的落盘格式），
+//! 因此它**不能**直接作为 Tauri 命令的返回值（那要求 `Serialize`）。于是：
+//!
+//! - **入参走 serde**：`Json` 实现了 `Deserialize`，所以 `apply_op(op: Json)` 可以直接用；
+//! - **出参走文本**：命令返回 `String`（JSON 文本），前端 `JSON.parse` 一次即可。
+//!
+//! 为什么不给 `Json` 补一个 `Serialize`：那会让"落盘格式的写入路径"出现第二个实现
+//! （现有的 `to_string_pretty` 是**确定性**的，是工程文件与取证包逐字节可复现的基础）。
+//! 为了少一次 `JSON.parse` 而引入一个会漂移的第二实现，不划算。
+//!
+//! # 并发模型
+//!
+//! 所有命令都经 `State<Mutex<ShellState>>`。用 `Mutex` 而不是 `RwLock`：
+//! 编辑命令本来就是**写**，而读命令（派生快照）拿到的是**克隆**后的一致视图，
+//! 用 `RwLock` 只会让"读的时候写被挡"这件事变得难以推理，收益为零。
+
+use std::sync::Mutex;
+
+use draftlink_model::Operation;
+use draftlink_sync::json::{self, Json};
+use tauri::State;
+
+use crate::jianying_bridge::{self, ProjectionRequest};
+use crate::journal::ProjectJournal;
+use crate::{AutoSaveDecision, AutoSavePolicy, BundleDescription, ShellError, ShellState};
+
+/// IPC 层错误（**全部是文本**，因为它的消费方是 JavaScript）。
+pub type IpcResult<T> = Result<T, String>;
+
+/// 共享状态。
+///
+/// 别名一处，避免每个命令各写一遍长泛型导致签名字形不一致。
+///
+/// ⚠️ **生命周期必须是 `'_`，不能写 `'static`**：`tauri::generate_handler!` 生成的
+/// 包装函数要求 `State` 的生命周期由调用方决定（它借用 `AppHandle`）。
+/// 写成 `State<'static, _>` 会得到一串 `temporary value dropped while borrowed` /
+/// `argument requires that borrow lasts for 'static` —— 报错指向 `invoke_handler!`
+/// 那一行，看不出是参数类型的问题（实测踩过）。
+pub type SharedShell<'a> = State<'a, Mutex<ShellState>>;
+
+fn lock<'a>(state: &'a SharedShell<'_>) -> IpcResult<std::sync::MutexGuard<'a, ShellState>> {
+    state
+        .inner()
+        .lock()
+        .map_err(|_| "外壳状态已被污染（上一个持有者 panic 了）；请重启应用".to_string())
+}
+
+/// 把 op 的 JSON 文本解析成内核 op。
+fn parse_op(text: &str) -> IpcResult<draftlink_model::Op> {
+    draftlink_sync::op_json::op_from_text(text).map_err(|e| format!("op 不合法：{e}"))
+}
+
+/// 把内核 JSON 渲染成文本（**确定性**：同一状态两次得到相同字节）。
+fn render(value: &Json) -> String {
+    json::to_string_pretty(value)
+}
+
+// ---------------------------------------------------------------------------
+// 编辑
+// ---------------------------------------------------------------------------
+
+/// `apply_op`：前端的所有编辑都走它。
+///
+/// 入参是 op 的 JSON 文本（见模块注释的接口约定）。返回 `ApplyOutcome` 文本。
+#[tauri::command]
+pub fn apply_op(state: SharedShell<'_>, op: String) -> IpcResult<String> {
+    let op = parse_op(&op)?;
+    let mut shell = lock(&state)?;
+    let outcome = shell.apply_op(&op).map_err(|e| e.to_string())?;
+    Ok(render(&Json::object(vec![
+        ("status", Json::str(format!("{:?}", outcome.status))),
+        (
+            "repairs",
+            Json::Array(
+                outcome
+                    .repairs
+                    .iter()
+                    .map(|notice| {
+                        Json::object(vec![
+                            ("rule", Json::str(notice.rule.clone())),
+                            ("message", Json::str(notice.message.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])))
+}
+
+/// `apply_remote`：服务端回声 / 补发到达时调用（驱动意图从未确认转为已确认）。
+#[tauri::command]
+pub fn apply_remote(state: SharedShell<'_>, op: String) -> IpcResult<String> {
+    let op = parse_op(&op)?;
+    let mut shell = lock(&state)?;
+    let outcome = shell.apply_remote(&op);
+    Ok(render(&Json::object(vec![
+        ("status", Json::str(format!("{:?}", outcome.status))),
+        ("confirmed", Json::Bool(outcome.confirmed)),
+    ])))
+}
+
+/// `derive_snapshot`：前端渲染的唯一位置来源（ADR-0003）。
+#[tauri::command]
+pub fn derive_snapshot(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let snapshot = shell.derive_snapshot();
+    let tracks: Vec<Json> = snapshot
+        .tracks
+        .iter()
+        .map(|track| {
+            Json::object(vec![
+                ("track_id", Json::str(track.track_id.clone())),
+                ("kind", Json::str(format!("{:?}", track.kind))),
+                ("index", Json::Int(i64::from(track.index))),
+                ("locked", Json::Bool(track.locked)),
+                (
+                    "spans",
+                    Json::Array(
+                        track
+                            .spans
+                            .iter()
+                            .map(|(clip_id, span)| {
+                                Json::object(vec![
+                                    ("clip_id", Json::str(clip_id.clone())),
+                                    ("start", draftlink_sync::op_json::rational_json(span.start)),
+                                    (
+                                        "duration",
+                                        draftlink_sync::op_json::rational_json(span.duration),
+                                    ),
+                                    (
+                                        "revision",
+                                        Json::Int(i64::try_from(span.revision).unwrap_or(i64::MAX)),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    Ok(render(&Json::object(vec![
+        ("project_id", Json::str(snapshot.project_id)),
+        (
+            "frame_rate",
+            draftlink_sync::op_json::rational_json(snapshot.frame_rate),
+        ),
+        (
+            "pending_intent_count",
+            Json::Int(i64::try_from(snapshot.pending_intent_count).unwrap_or(i64::MAX)),
+        ),
+        ("tracks", Json::Array(tracks)),
+    ])))
+}
+
+/// `state_fingerprint`：已确认状态指纹（"两端是否一致"的判据）。
+#[tauri::command]
+pub fn state_fingerprint(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    Ok(shell.state_fingerprint())
+}
+
+/// `sync_status`：`sync_status_changed` 事件的数据源。
+#[tauri::command]
+pub fn sync_status(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let status = shell.sync_status();
+    Ok(render(&Json::object(vec![
+        ("connected", Json::Bool(status.connected)),
+        (
+            "pending",
+            Json::Int(i64::try_from(status.pending).unwrap_or(i64::MAX)),
+        ),
+        (
+            "acked",
+            Json::Int(i64::try_from(status.acked).unwrap_or(i64::MAX)),
+        ),
+        (
+            "rejected",
+            Json::Int(i64::try_from(status.rejected).unwrap_or(i64::MAX)),
+        ),
+        (
+            "offline_ops_created",
+            Json::Int(i64::try_from(status.offline_ops_created).unwrap_or(i64::MAX)),
+        ),
+        (
+            "offline_ops_merged",
+            Json::Int(i64::try_from(status.offline_ops_merged).unwrap_or(i64::MAX)),
+        ),
+    ])))
+}
+
+/// `repairs`：修复可见化（§1.2）—— 前端提示条的数据来源，**绝不静默**。
+#[tauri::command]
+pub fn repairs(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let items: Vec<Json> = shell
+        .repairs()
+        .iter()
+        .map(|notice| {
+            Json::object(vec![
+                ("rule", Json::str(notice.rule.clone())),
+                ("message", Json::str(notice.message.clone())),
+                ("before", Json::str(notice.before.clone())),
+                ("after", Json::str(notice.after.clone())),
+            ])
+        })
+        .collect();
+    Ok(render(&Json::Array(items)))
+}
+
+/// `rejected_intents`：被拒绝的意图与原因（"我改了没反应"的答案）。
+#[tauri::command]
+pub fn rejected_intents(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let items: Vec<Json> = shell
+        .rejected()
+        .iter()
+        .map(|(op, notice)| {
+            Json::object(vec![
+                ("op_kind", Json::str(op.kind_name().to_string())),
+                ("rule", Json::str(notice.rule.clone())),
+                ("message", Json::str(notice.message.clone())),
+            ])
+        })
+        .collect();
+    Ok(render(&Json::Array(items)))
+}
+
+// ---------------------------------------------------------------------------
+// 工程文件与崩溃恢复
+// ---------------------------------------------------------------------------
+
+/// `save_project`：原子写工程文件，并截断恢复日志。
+///
+/// **两个动作绑在一个命令里**是刻意的：`save_project` 与 `mark_saved` 必须成对，
+/// 而"漏掉后者"的后果是每次启动都误报"有可恢复的改动"。把成对约束交给前端去记，
+/// 迟早会漏；交给一个命令，就不会。
+#[tauri::command]
+pub fn save_project(state: SharedShell<'_>, path: String) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let target = crate::project_path(&path);
+    let written = shell.save_project(&target).map_err(|e| e.to_string())?;
+    let truncated = shell.mark_saved().map_err(|e| e.to_string())?;
+    Ok(render(&Json::object(vec![
+        ("path", Json::str(target.display().to_string())),
+        (
+            "bytes",
+            Json::Int(i64::try_from(written).unwrap_or(i64::MAX)),
+        ),
+        (
+            "journal_truncated",
+            Json::Int(i64::try_from(truncated).unwrap_or(i64::MAX)),
+        ),
+    ])))
+}
+
+/// `open_project`：打开工程（重放 op 流 + 自检），并报告被丢弃的未确认意图数。
+#[tauri::command]
+pub fn open_project(state: SharedShell<'_>, path: String) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let target = crate::project_path(&path);
+    let (discarded, applied, repairs) = shell.open_project(&target).map_err(|e| e.to_string())?;
+    // 打开之后关联恢复日志：此后所有已确认 op 都会增量落盘。
+    shell.attach_project(&target).map_err(|e| e.to_string())?;
+    Ok(render(&Json::object(vec![
+        (
+            "discarded_intents",
+            Json::Int(i64::try_from(discarded).unwrap_or(i64::MAX)),
+        ),
+        (
+            "applied_ops",
+            Json::Int(i64::try_from(applied).unwrap_or(i64::MAX)),
+        ),
+        (
+            "repairs",
+            Json::Int(i64::try_from(repairs).unwrap_or(i64::MAX)),
+        ),
+    ])))
+}
+
+/// `attach_project`：关联工程文件并开始记录恢复日志。
+#[tauri::command]
+pub fn attach_project(state: SharedShell<'_>, path: String) -> IpcResult<()> {
+    let mut shell = lock(&state)?;
+    shell
+        .attach_project(&crate::project_path(&path))
+        .map_err(|e| e.to_string())
+}
+
+/// `detect_recovery`：上次是否非正常退出、有多少改动可恢复。
+#[tauri::command]
+pub fn detect_recovery(state: SharedShell<'_>) -> IpcResult<Option<usize>> {
+    let shell = lock(&state)?;
+    Ok(shell.detect_recovery())
+}
+
+/// `recover_from_journal`：把恢复日志里的 op 补进已确认状态。
+#[tauri::command]
+pub fn recover_from_journal(state: SharedShell<'_>) -> IpcResult<usize> {
+    let mut shell = lock(&state)?;
+    shell.recover_from_journal().map_err(|e| e.to_string())
+}
+
+/// `discard_journal`：丢弃恢复日志（用户明确不要那些改动）。
+#[tauri::command]
+pub fn discard_journal(state: SharedShell<'_>) -> IpcResult<()> {
+    let mut shell = lock(&state)?;
+    shell.discard_journal().map_err(|e| e.to_string())
+}
+
+/// `auto_save_now`：执行一次自动保存。
+///
+/// # 为什么判定与执行分成两个命令
+///
+/// 判定（[`crate::auto_save::decide`]）是**纯函数**，可以脱离窗口与文件系统穷举测试；
+/// 执行要写盘。分成两个命令，让"什么时候会触发自动保存"这件事有一个可测的答案，
+/// 而不是只能盯着定时器看。
+///
+/// 前端拿到的 `decision` 是**带理由**的（`skip:*`），因为定时器是"平时不触发"的机制，
+/// 出问题时唯一能回答"为什么没自动保存"的就是这个理由。
+#[tauri::command]
+pub fn auto_save_now(state: SharedShell<'_>) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let (written, truncated) = shell.auto_save_now().map_err(|e| e.to_string())?;
+    Ok(render(&Json::object(vec![
+        (
+            "bytes",
+            Json::Int(i64::try_from(written).unwrap_or(i64::MAX)),
+        ),
+        (
+            "journal_truncated",
+            Json::Int(i64::try_from(truncated).unwrap_or(i64::MAX)),
+        ),
+    ])))
+}
+
+/// `should_auto_save`：按策略判定（**不写盘**），返回 `save` 或 `skip:<理由>`。
+#[tauri::command]
+pub fn should_auto_save(
+    state: SharedShell<'_>,
+    since_last_edit_ms: u64,
+    since_last_save_ms: Option<u64>,
+    dirty: bool,
+) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let decision = shell.should_auto_save(
+        AutoSavePolicy::default(),
+        std::time::Duration::from_millis(since_last_edit_ms),
+        since_last_save_ms.map(std::time::Duration::from_millis),
+        dirty,
+    );
+    Ok(match decision {
+        AutoSaveDecision::Save => "save".to_string(),
+        AutoSaveDecision::Skip(reason) => format!("skip:{}", reason.as_str()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 导出与取证
+// ---------------------------------------------------------------------------
+
+/// `export_draft`：投影出口（写剪映草稿）。
+///
+/// 入参 `request` 是 JSON 文本（含草稿名、剪映版本、**素材路径映射**、是否强制）。
+#[tauri::command]
+pub fn export_draft(
+    state: SharedShell<'_>,
+    draft_dir: String,
+    request: String,
+) -> IpcResult<String> {
+    let value = json::parse(&request).map_err(|e| format!("request 不合法：{e}"))?;
+    let get =
+        |key: &str| -> Option<String> { value.get(key).and_then(Json::as_str).map(str::to_string) };
+    let mut projection =
+        ProjectionRequest::new(get("draft_name").unwrap_or_else(|| "DraftLink 导出".to_string()));
+    projection.jianying_version = get("jianying_version");
+    projection.force_unsupported_version = value
+        .get("force_unsupported_version")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    if let Some(assets) = value.get("asset_paths").and_then(Json::as_object) {
+        for (asset_id, path) in assets {
+            if let Some(path) = path.as_str() {
+                projection
+                    .asset_paths
+                    .insert(asset_id.clone(), path.to_string());
+            }
+        }
+    }
+
+    let shell = lock(&state)?;
+    // 投影的是**合成视图**（用户看到的那条片子），不是已确认状态 ——
+    // 用后者会让刚做的编辑凭空消失在成片里。
+    let store = shell.store();
+    let outcome = jianying_bridge::export_draft(
+        &store.timeline,
+        std::path::Path::new(&draft_dir),
+        &projection,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(render(&jianying_bridge::outcome_to_json(&outcome)))
+}
+
+/// `export_evidence_pack_text`：取证包 JSON 文本（§5.3）。
+///
+/// ⚠️ 这是**会话视图**（单文件 JSON），不是规范交付物。
+/// 要交给支持人员的包请用 `export_evidence_bundle`。
+#[tauri::command]
+pub fn export_evidence_pack_text(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    shell.export_evidence_pack_text().map_err(|e| e.to_string())
+}
+
+/// `export_evidence_bundle`：产出**符合规范 §2.2 的取证包**并落盘（§5.3 / G-44）。
+///
+/// # 入参为什么要带"人对现象的判断"
+///
+/// `silent` / `severity_guess` / `summary` / `replay_expectation` **不能由客户端猜**：
+/// `silent` 与 `severity_guess` 是 D0 分级的关键输入（规范 §3.2），
+/// 猜错的后果是一个 D0 **静默数据事故**被自动降级成 D3 体验问题。
+/// `replay_expectation` 更不能猜 —— 自动生成的期望会让回放"永远符合期望"。
+///
+/// 入参 `request` 是 JSON 文本：`{severity_guess?, incident_id?, summary?, silent?, replay_expectation?}`。
+/// 全部可省；省掉时用最保守的值，并把"这是默认值"记进 manifest 的 `critique`。
+///
+/// 返回 JSON 文本：`{package_id, path, bytes, files, provenance_unknown}`。
+#[tauri::command]
+pub fn export_evidence_bundle(
+    state: SharedShell<'_>,
+    out_dir: String,
+    request: String,
+) -> IpcResult<String> {
+    let value = json::parse(&request).map_err(|e| format!("request 不合法：{e}"))?;
+    let get =
+        |key: &str| -> Option<String> { value.get(key).and_then(Json::as_str).map(str::to_string) };
+
+    let mut description = BundleDescription::minimal(get("summary").unwrap_or_default());
+    if let Some(severity) = get("severity_guess") {
+        description.severity_guess = severity;
+    }
+    if let Some(incident) = get("incident_id") {
+        // 空串视为"未开单"（前端清空输入框时会传空串，那不是单号）。
+        description.incident_id = if incident.trim().is_empty() {
+            None
+        } else {
+            Some(incident)
+        };
+    }
+    if let Some(expectation) = get("replay_expectation") {
+        description.replay_expectation = expectation;
+    }
+    if let Some(silent) = value.get("silent").and_then(Json::as_bool) {
+        description.silent = silent;
+    }
+
+    let shell = lock(&state)?;
+    // 一次构建、一次落盘（`export_bundle_to` 内部已做自校验）。
+    let outcome = shell
+        .export_bundle_to(std::path::Path::new(&out_dir), &description)
+        .map_err(|e| e.to_string())?;
+
+    Ok(render(&Json::object(vec![
+        ("package_id", Json::str(outcome.package_id.clone())),
+        ("path", Json::str(outcome.path.display().to_string())),
+        (
+            "bytes",
+            Json::Int(i64::try_from(outcome.bytes).unwrap_or(i64::MAX)),
+        ),
+        (
+            "files",
+            Json::Array(outcome.files.iter().cloned().map(Json::Str).collect()),
+        ),
+        (
+            "provenance_unknown",
+            Json::Int(i64::try_from(outcome.provenance_unknown).unwrap_or(i64::MAX)),
+        ),
+    ])))
+}
+
+/// `journal_len`：待恢复的已确认 op 数（`detect_recovery` 的轻量形式）。
+#[tauri::command]
+pub fn journal_len(state: SharedShell<'_>) -> IpcResult<usize> {
+    let shell = lock(&state)?;
+    Ok(shell.journal_len())
+}
+
+/// `journal_path`：恢复日志路径（前端提示"有可恢复的改动"时要显示它）。
+#[tauri::command]
+pub fn journal_path(state: SharedShell<'_>) -> IpcResult<Option<String>> {
+    let shell = lock(&state)?;
+    Ok(shell.journal_path().map(|p| p.display().to_string()))
+}
+
+/// `open_journal`：打开（或创建）指定工程对应的恢复日志。
+///
+/// 单独暴露是因为"宿主启动时该用哪个工程文件"是**部署/配置**问题，
+/// 而不是 IPC 语义问题 —— 测试与非 Tauri 场景下调用方自己决定。
+#[tauri::command]
+pub fn open_journal(path: String) -> IpcResult<usize> {
+    let journal = ProjectJournal::open(&crate::project_path(&path)).map_err(|e| e.to_string())?;
+    Ok(journal.len())
+}
+
+/// `shell_error_kind`：把一个 [`ShellError`] 归类成前端可分支的字符串。
+///
+/// 存在的意义：前端需要区分"未实现（可以不管）"与"被拒绝（必须提示用户）"，
+/// 而把 `Display` 文本传给前端再让它做字符串匹配是脆的。
+#[must_use]
+pub fn classify_shell_error(error: &ShellError) -> &'static str {
+    match error {
+        ShellError::NotImplemented { .. } => "not_implemented",
+        ShellError::Rejected { .. } => "rejected",
+        ShellError::Sync { .. } => "sync",
+    }
+}
+
+/// **生成的命令处理器**（供 `tauri::Builder` 使用）。
+///
+/// 把它做成宏而不是让 `main.rs` 手写 `generate_handler![...]`：
+/// 命令清单只出现一处，而"清单与实现不同步"（少注册一条命令）在编译期就会暴露。
+#[macro_export]
+macro_rules! draftlink_ipc_handler {
+    () => {
+        tauri::generate_handler![
+            $crate::ipc::apply_op,
+            $crate::ipc::apply_remote,
+            $crate::ipc::derive_snapshot,
+            $crate::ipc::state_fingerprint,
+            $crate::ipc::sync_status,
+            $crate::ipc::repairs,
+            $crate::ipc::rejected_intents,
+            $crate::ipc::save_project,
+            $crate::ipc::open_project,
+            $crate::ipc::attach_project,
+            $crate::ipc::detect_recovery,
+            $crate::ipc::recover_from_journal,
+            $crate::ipc::discard_journal,
+            $crate::ipc::auto_save_now,
+            $crate::ipc::should_auto_save,
+            $crate::ipc::export_draft,
+            $crate::ipc::export_evidence_pack_text,
+            $crate::ipc::export_evidence_bundle,
+            $crate::ipc::journal_len,
+            $crate::ipc::journal_path,
+            $crate::ipc::open_journal,
+        ]
+    };
+}
+
+/// 构造一条**最小合法 op** 的 JSON 文本（前端与测试构造 op 时用）。
+///
+/// 提供它不是为了"方便"，而是因为 opId 必须由持有逻辑时钟的那一端分配 ——
+/// 前端**不该**自己拼 `id`。走这个命令，`id` 由外壳生成。
+#[tauri::command]
+pub fn build_insert_op(
+    state: SharedShell<'_>,
+    clip_id: String,
+    track_id: String,
+    asset_id: String,
+    source_in_us: i64,
+    source_out_us: i64,
+) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let clip = draftlink_model::Clip {
+        clip_id,
+        track_id,
+        asset_id,
+        source_in: draftlink_model::Rational::micros(source_in_us),
+        source_out: draftlink_model::Rational::micros(source_out_us),
+        anchor: draftlink_model::Anchor::tail(),
+        order_clock: None,
+        start: draftlink_model::Rational::ZERO,
+        cut_clock: None,
+        place_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    };
+    let op = shell
+        .build_local(Operation::InsertClip(Box::new(
+            draftlink_model::InsertClipOp {
+                clip,
+                anchor: draftlink_model::Anchor::tail(),
+                on_anchor_deleted: draftlink_model::DeletePolicy::Recycle,
+            },
+        )))
+        .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+/// `build_move_op`：构造一条移动 op（同样由外壳分配 opId）。
+#[tauri::command]
+pub fn build_move_op(
+    state: SharedShell<'_>,
+    clip_id: String,
+    to_track_id: String,
+) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let op = crate::build_move_op(
+        &mut shell,
+        clip_id,
+        to_track_id,
+        draftlink_model::Anchor::head(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}

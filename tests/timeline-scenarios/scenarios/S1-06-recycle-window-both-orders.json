@@ -1,0 +1,91 @@
+{
+  "id": "S1-06",
+  "title": "回收窗口内并发插入仍可锚定（删除先到 vs 插入先到，两端同解）",
+  "source": "WS1-02 / §1.2",
+  "schema_version": 1,
+  "notes": "c1 被 recycle 删除（窗口 1000ms = 1000 逻辑 tick），alice 与 bob 各自把自己那条插入锚定到 c1。**两端到达顺序刻意相反**：alice 先收删除、bob 先收插入。无论哪一侧，c1 在插入生效的那一刻都在回收窗口内（observed_lamport ≤ 删除 lamport + 窗口），因此两条插入都必须解析到 c1 —— 这就是『回收区的定义：窗口内仍占据顺序槽位』。两端必须给出同一个顺序。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "c1",
+        "policy": "recycle",
+        "recycle_window_ms": 1000
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "alice",
+      "lamport": 2,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cA",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 300, "den": 1 },
+          "anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s3",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cB",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 300, "den": 1 },
+          "anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2", "s3"],
+    "bob": ["s3", "s1", "s2"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.c1.deleted", "eq": true },
+      { "path": "clip.cA.deleted", "eq": false },
+      { "path": "clip.cB.deleted", "eq": false },
+      { "path": "resolved.cA.target", "eq": "c1" },
+      { "path": "resolved.cB.target", "eq": "c1" },
+      { "path": "applied_ops", "eq": 3 },
+      { "path": "repair.delete_tombstoned", "gte": 1 }
+    ]
+  }
+}

@@ -1,0 +1,178 @@
+syntax = "proto3";
+
+// DraftLink · op 协议契约（v0，阶段 0 冻结 → B0 使用 → B1 首次实战契约变更流）
+//
+// 设计约束（手册 §3 + 工作计划 WS1-06 / WS2-02）：
+//   1. op 必须可重放：同一 opId 重复投递只生效一次（幂等）。
+//   2. op 必须可乱序到达：收敛结果与到达顺序无关（L2 属性测试保证）。
+//   3. op 必须可逆：撤销栈存的是「逆操作」，不是「快照回滚」（WS1-05）。
+//   4. op 必须是唯一能修改模型的入口：UI 不得旁路内核直接改字段。
+
+package draftlink.v1;
+
+import "draftlink/timeline.proto";
+
+// ---------------------------------------------------------------------------
+// 编辑操作集
+// ---------------------------------------------------------------------------
+
+// 移动片段：纵切骨架要打通的第一个闭环（一个空时间线 + 两个客户端实时同步）。
+// 序列型轨道移动 = 改锚点；时间型轨道移动 = 改位置。两者不可混用。
+message MoveClipOp {
+  string clip_id = 1;
+  string to_track_id = 2;
+  Anchor to_anchor = 3;       // 序列型：新锚点
+  Rational to_start = 4;      // 时间型：新起点
+  bool keep_linkage = 5;      // 音视频联动是否保持
+}
+
+// 插入片段（并发插入锚点在此生效）
+message InsertClipOp {
+  Clip clip = 1;
+  Anchor anchor = 2;
+  DeletePolicy on_anchor_deleted = 3;
+}
+
+// 裁剪：边界夹取（意图保持三件套之三）
+// 夹取规则：source_in/out 必须落在素材可用区间内且 duration ≥ 1 帧；
+// 被夹取时必须以「修复可见化」方式提示用户，不得静默改动。
+message TrimClipOp {
+  string clip_id = 1;
+  Rational new_source_in = 2;
+  Rational new_source_out = 3;
+  bool ripple = 4;            // 波纹裁剪：后续片段是否顺移
+}
+
+// 删除：删除优先 + 回收区（意图保持三件套之二）
+message DeleteClipOp {
+  string clip_id = 1;
+  DeletePolicy policy = 2;
+  // 回收区保留窗口：窗口内允许并发插入仍锚定到本片段，之后才物理回收
+  uint64 recycle_window_ms = 3;
+}
+
+// 属性变更：属性走 LWW（Last-Writer-Wins），决胜靠 LogicalClock 全序
+message SetPropertyOp {
+  string target_id = 1;       // clip_id 或 project_id
+  string key = 2;
+  string value_json = 3;
+}
+
+// 轨道结构变更
+message SetTrackOp {
+  Track track = 1;
+}
+
+// 撤销 / 重做：按人独立（WS1-05）。逆操作栈只影响本人的操作，
+// 因此 undone_op_ids 必须是「本人 opId 列表」，绝不能跨人回滚。
+message UndoOp {
+  string actor = 1;
+  repeated OpId undone_op_ids = 2;
+  bool redo = 3;
+}
+
+// ---------------------------------------------------------------------------
+// 信封：一切进入同步层的东西都是 Envelope
+// ---------------------------------------------------------------------------
+
+message Op {
+  OpId id = 1;
+  // 幂等去重键：(actor, seq) 唯一；重复投递必须无副作用
+  string room_id = 3;
+  // 依赖：本 op 语义上依赖的前序 op（因果顺序提示，不强制到达顺序）
+  repeated OpId deps = 4;
+  // 结构版本：投影与冻结点需要（WS4-01）
+  string model_version = 5;
+
+  oneof kind {
+    MoveClipOp move_clip = 10;
+    InsertClipOp insert_clip = 11;
+    TrimClipOp trim_clip = 12;
+    DeleteClipOp delete_clip = 13;
+    SetPropertyOp set_property = 14;
+    SetTrackOp set_track = 15;
+    UndoOp undo = 16;
+  }
+}
+
+// 意图：本地产生、尚未被服务端确认的乐观操作。
+// UI 显示的是 (已确认状态 + 未确认意图) 的合成结果 —— 这是「拖动幽灵态」的基础。
+message Intent {
+  Op op = 1;
+  uint64 created_at_unix_ms = 2;
+  IntentState state = 3;
+}
+
+enum IntentState {
+  INTENT_STATE_UNSPECIFIED = 0;
+  INTENT_STATE_PENDING = 1;
+  INTENT_STATE_ACKED = 2;
+  INTENT_STATE_REJECTED = 3;   // 被合法性修复器拒绝，必须可见化提示
+}
+
+// ---------------------------------------------------------------------------
+// 同步服务（B0 用内存实现满足纵切；B1 换成真服务端，接口不变）
+// ---------------------------------------------------------------------------
+
+message JoinRoomRequest {
+  string room_id = 1;
+  string actor = 2;
+  string client_version = 3;
+  string protocol_version = 4;
+  // 客户端已有的最大时钟，服务端据此只补发缺失部分
+  repeated LogicalClock have = 5;
+}
+
+message JoinRoomResponse {
+  string room_id = 1;
+  string protocol_version = 2;
+  // 全量快照：纵切骨架先全量，B1 再换增量
+  Project snapshot = 3;
+  repeated Op recent_ops = 4;
+}
+
+message PushOpsRequest {
+  string room_id = 1;
+  string actor = 2;
+  repeated Op ops = 3;
+}
+
+message PushOpsResponse {
+  // 被接受（含因幂等而跳过的）op 的 id
+  repeated OpId accepted = 1;
+  // 被修复器改写过的 op：必须回传实际生效值，让发起端可见化
+  repeated RepairNotice repairs = 2;
+}
+
+// 修复可见化（§1.2 约束修复器）：修复绝不静默。
+message RepairNotice {
+  OpId op_id = 1;
+  string rule = 2;            // 如 "overlap_push_back" / "zero_duration_to_one_frame"
+  string message = 3;         // 面向用户的中文说明
+  string before_json = 4;
+  string after_json = 5;
+}
+
+message PullOpsRequest {
+  string room_id = 1;
+  string actor = 2;
+  repeated LogicalClock have = 3;
+}
+
+message PullOpsResponse {
+  repeated Op ops = 1;
+  repeated LogicalClock server_clock = 2;
+}
+
+// Presence：光标广播（20fps 预算，见 WS2-03）；不落库、不参与收敛。
+message PresenceFrame {
+  string room_id = 1;
+  Cursor cursor = 2;
+  uint64 sent_at_unix_ms = 3;
+}
+
+service SyncService {
+  rpc JoinRoom(JoinRoomRequest) returns (JoinRoomResponse);
+  rpc PushOps(PushOpsRequest) returns (PushOpsResponse);
+  rpc PullOps(PullOpsRequest) returns (PullOpsResponse);
+}

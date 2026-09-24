@@ -1,0 +1,616 @@
+//! 客户端会话：**已确认状态 + 未确认意图**的合成视图（WS2-02 / WS2-03）。
+//!
+//! # 它要解决的两个真实问题
+//!
+//! 1. **乐观编辑**：用户按下"移动"到看到画面变化之间的这段延迟不该存在。
+//!    所以本地立刻生效（进 [`ClientSession::pending`]），服务端确认后才并入已确认状态。
+//!    UI 显示的是**合成结果**（[`ClientSession::compose`]），于是"我说的"和"世界说的"
+//!    是同一幅画面。
+//!
+//! 2. **离线续编**：断网时用户必须能继续剪。断网期间产生的 op 全部堆在待确认队列里，
+//!    重连时一次性补发；`offline_ops_created` / `offline_ops_merged` 就是回答
+//!    "断网期间的改动有没有 100% 合并"的两个计数（WS2-02 的判据）。
+//!
+//! # 一条容易做错的边界：**"没送到" ≠ "被拒绝"**
+//!
+//! - 服务端**接受**了 → `acked`（从 pending 摘掉，状态成为已确认）；
+//! - 服务端**拒绝了**（目标是非法/不存在）→ `rejected`，**必须可见地提示用户**
+//!   （§1.2 修复可见化）—— 静默把用户的编辑吞掉是 D0 级事故；
+//! - 链路**断了**（没送到）→ **仍然留在 pending**，什么都不变。
+//!
+//! 把第三种当成第一种，用户会以为"已经保存了"；当成第二种，用户会看到一堆
+//! 假报错。两种都错，所以三态必须分开记。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use draftlink_model::{
+    envelope, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp, Intent, IntentState,
+    MoveClipOp, Op, OpKey, OpStatus, Rational, RepairNotice, SetPropertyOp, SetTrackOp,
+    TimelineStore, Track, TrimClipOp,
+};
+
+use crate::error::{SyncError, SyncResult};
+use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
+use crate::transport::Transport;
+
+/// op 的来源（本地记账，**不是** wire 契约字段）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// 在线时创建。
+    Online,
+    /// **断网期间**创建（`offline_ops_created` 的来源）。
+    Offline,
+}
+
+/// 一条待确认意图。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingIntent {
+    /// 原始意图（含 `created_at_unix_ms`，**只用于展示**，不参与任何顺序判定）。
+    pub intent: Intent,
+    /// 来源。
+    pub origin: Origin,
+}
+
+/// 统计口径（与 `tests/timeline-scenarios/README.md` §1.5 的断言一致）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    /// 未确认意图数（`pending_intents`）。
+    pub pending: usize,
+    /// 已确认意图数（`acked_intents`）。
+    pub acked: usize,
+    /// 被拒绝意图数（`rejected_intents`）。
+    pub rejected: usize,
+    /// 断网期间创建的 op 数（`offline_ops_created`）。
+    pub offline_ops_created: usize,
+    /// 其中最终被服务端确认的数量（`offline_ops_merged`）。
+    pub offline_ops_merged: usize,
+}
+
+/// 一个 op 的处置结果（`apply_remote` 的返回值）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteOutcome {
+    /// 处置。
+    pub status: OpStatus,
+    /// 该 op 是否被算作"服务端确认"（`Duplicate` 也算：服务端见过它）。
+    pub confirmed: bool,
+    /// 服务端/内核产生的修复项（原样透传，绝不静默）。
+    pub repairs: Vec<RepairNotice>,
+}
+
+/// 从一个**内核状态**里导出"实际生效过的 op 流"（确定顺序）。
+///
+/// # 为什么是自由函数而不是只做 `ClientSession` 的方法
+///
+/// 起始状态（骨架时间线）在成为会话之前就是一份 `TimelineStore`。要把那份状态
+/// 交给另一个副本，就必须导出它的 op 流 —— 而这条逻辑与"会话导出自己的 op"完全
+/// 相同。写成自由函数，两边共用一份；写成两份，"种子 op 流"与"会话 op 流"迟早会
+/// 出现细微差别，然后表现为"另开一个实例看到的起始状态不一致"这种极难查的问题。
+///
+/// 顺序按 `(lamport, actor, seq)`：**因果安全**（同一 actor 的先后不会颠倒），
+/// 跨 actor 的并发 op 本来就没有因果顺序。
+///
+/// 房间号会被**统一改写**为目标房间：`history` 里的 op 带的是创建时的房间，不改写
+/// 会让跨房间播种被服务端以 `RoomMismatch` 拒绝 —— 而那是**正确**的房间隔离，
+/// 所以这里显式统一，而不是去放宽服务端的校验。
+#[must_use]
+pub fn confirmed_ops_of(store: &TimelineStore, room_id: &str) -> Vec<Op> {
+    let mut ops: Vec<Op> = store
+        .history
+        .ops
+        .values()
+        .filter(|op| store.seen.contains(&op.key()))
+        .cloned()
+        .collect();
+    ops.sort_by(|a, b| a.id.clock.cmp(&b.id.clock));
+    for op in &mut ops {
+        op.room_id = room_id.to_string();
+    }
+    ops
+}
+
+/// 客户端会话。
+///
+/// **两个 store 的关系**：`confirmed` 是"服务端已经确认的世界"，`compose()` 返回
+/// "叠加了本地未确认意图之后的画面"。UI 只应该读 `compose()` —— 直接读 `confirmed`
+/// 会让用户刚做的编辑消失一瞬（这是"卡顿感"最常见的来源）。
+#[derive(Clone, Debug)]
+pub struct ClientSession {
+    /// room id。
+    pub room_id: String,
+    /// actor。
+    pub actor: String,
+    /// 已确认状态（服务端权威状态在本地的投影）。
+    pub confirmed: TimelineStore,
+    /// 待确认意图（按创建顺序）。
+    pub pending: Vec<PendingIntent>,
+    /// 已确认意图的 opId（按确认顺序）。
+    pub acked: Vec<draftlink_model::OpId>,
+    /// 被拒绝的意图（含原因）。
+    pub rejected: Vec<(Op, RepairNotice)>,
+    /// 连接状态。
+    connected: bool,
+    /// 断网期间创建的 op（键 → op），用于 `offline_ops_merged` 的统计。
+    offline_created: BTreeMap<OpKey, Op>,
+    /// 已被确认的断网期 op 的键。
+    offline_acked: BTreeSet<OpKey>,
+    /// 本地"最近一次创建意图"的 wall clock（**仅展示**）。
+    wall_clock_ms: u64,
+}
+
+impl ClientSession {
+    /// 新建（默认已连接）。
+    #[must_use]
+    pub fn new(
+        room_id: impl Into<String>,
+        actor: impl Into<String>,
+        project: draftlink_model::Project,
+    ) -> Self {
+        let actor = actor.into();
+        let confirmed = TimelineStore::new(project, actor.clone());
+        Self {
+            room_id: room_id.into(),
+            confirmed,
+            actor,
+            pending: Vec::new(),
+            acked: Vec::new(),
+            rejected: Vec::new(),
+            connected: true,
+            offline_created: BTreeMap::new(),
+            offline_acked: BTreeSet::new(),
+            wall_clock_ms: 0,
+        }
+    }
+
+    /// 设置连接状态。
+    ///
+    /// 断开**不会**丢弃任何东西 —— 这正是"离线续编"的定义。
+    pub const fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
+    }
+
+    /// 是否已连接。
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// 设置"当前 wall clock"（仅用于意图的展示字段与审计，**绝不参与顺序判定**）。
+    pub const fn set_wall_clock_ms(&mut self, ms: u64) {
+        self.wall_clock_ms = ms;
+    }
+
+    /// 当前 wall clock（展示用）。
+    #[must_use]
+    pub const fn wall_clock_ms(&self) -> u64 {
+        self.wall_clock_ms
+    }
+
+    /// 设置工程名（**展示字段**，不属于时间线语义，因此可以不走 op）。
+    ///
+    /// 为什么工程名可以例外：它不参与收敛判定、不影响派生位置、也不进状态指纹的
+    /// 结构部分（见 `Timeline::state_fingerprint`）。而**帧率/分辨率/色彩空间**不行 ——
+    /// 它们改变投影结果，因此必须走 op（阶段 0 的 `apply_set_property` 对工程级属性
+    /// 明确返回"需走变更单"，正是这个道理）。
+    pub fn set_project_name(&mut self, name: &str) {
+        self.confirmed.timeline.project.name = name.to_string();
+    }
+
+    /// **接入一个已有的时间线状态**：把它当作本端已确认的基线。
+    ///
+    /// # 为什么需要它
+    ///
+    /// "加载一个本地工程"有两种实现，而只有一种是对的：
+    ///
+    /// - ❌ 把 `Timeline` 直接塞进 `confirmed` 而**不动 `seen`**：内核会认为这份状态
+    ///   完全没有对应的 op，于是**任何一条 op 重投都会造成重复插入**（例如"重新加入
+    ///   房间"时服务端补发的历史）。这是"两端看起来一模一样、一合并就出两份"的经典成因。
+    /// - ✅ 走 [`Self::seed`]：把基线当成 **op 流**投进内核，让 `seen` 与状态一致。
+    ///
+    /// 这正是"op 是唯一修改模型的入口"（手册 §3）在客户端侧的表达：**连初始状态也不例外**。
+    ///
+    /// 返回真正生效的 op 数。
+    pub fn seed(&mut self, ops: &[Op]) -> usize {
+        let mut applied = 0usize;
+        for op in ops {
+            if self.confirmed.apply(op).status == OpStatus::Applied {
+                applied = applied.saturating_add(1);
+            }
+        }
+        let _ = self.confirmed.drain_deferred();
+        applied
+    }
+
+    /// 本端已确认状态里**实际生效**的 op（确定顺序导出）。
+    ///
+    /// 用途：把一个已确认状态交给另一个副本（例如"另开一个实例看同一份工程"）。
+    /// 导出的是 **op 流**而不是状态快照 —— 只有 op 流才能保证接收端的 `seen`
+    /// 与状态一致（见 [`Self::seed`] 的说明）。
+    ///
+    /// 顺序按 `(lamport, actor, seq)`：这是**因果安全**的（同一 actor 的先后不会颠倒），
+    /// 跨 actor 的并发 op 本来就没有因果顺序。
+    pub fn confirmed_ops(&self, room_id: &str) -> Vec<Op> {
+        confirmed_ops_of(&self.confirmed, room_id)
+    }
+
+    /// 合成视图（含未确认意图）的 op 流。
+    pub fn composed_ops(&self, room_id: &str) -> Vec<Op> {
+        let mut ops = self.confirmed_ops(room_id);
+        for item in &self.pending {
+            let mut op = item.intent.op.clone();
+            op.room_id = room_id.to_string();
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// 统计口径。
+    #[must_use]
+    pub fn stats(&self) -> SessionStats {
+        SessionStats {
+            pending: self.pending.len(),
+            acked: self.acked.len(),
+            rejected: self.rejected.len(),
+            offline_ops_created: self.offline_created.len(),
+            offline_ops_merged: self.offline_acked.len(),
+        }
+    }
+
+    /// **合成视图**：已确认状态 + 全部未确认意图。
+    ///
+    /// 实现是"克隆已确认状态再按序叠加 pending"。看起来笨，但它是**唯一**能同时
+    /// 保证三件事的做法：待确认队列里任一条被确认/被拒绝后，视图自动回到正确状态；
+    /// 不需要"撤销某一条待确认 op"这种容易写错的逆操作；也不需要向内核加任何 API。
+    ///
+    /// # ⚠️ 必须清空克隆体的 `seen`（这里踩过坑）
+    ///
+    /// `seen` 是内核的幂等去重集合。待确认的 op 是我们**自己刚创建**的，
+    /// 它们的键当然已经在 `confirmed.seen` 里（本地乐观应用时就写进去了）。
+    /// 若不清空，往克隆体上重放 pending 时，每一条都会被判 `Duplicate` ——
+    /// 于是合成视图**永远看不到本地未确认的编辑**，也就是"用户拖了片段，画面不动"。
+    ///
+    /// 语义上也必须清：`seen` 属于"已确认状态"这一侧，而 pending 恰恰是
+    /// **尚未**进入已确认状态的那部分。
+    #[must_use]
+    pub fn compose(&self) -> TimelineStore {
+        let mut store = self.confirmed.clone();
+        store.seen.clear();
+        for item in &self.pending {
+            let _ = store.apply(&item.intent.op);
+        }
+        let _ = store.drain_deferred();
+        store
+    }
+
+    /// 生成本地下一个 opId（时钟属于本端，只在本端创建意图时前进）。
+    ///
+    /// ⚠️ **它不保证与"已确认的 op"不撞键** —— 会话是在收到第一条远端 op **之前**
+    /// 就构造出来的（`ClientSession::new`），在此之前它的 `observed` 是空的，
+    /// 于是它会从 `(lamport 1, seq 1)` 开始发号；而作者自己的第一条 op 也可能正是
+    /// `(lamport 1, seq 1)`。两者撞上，后创建的那条会被幂等层判 `Duplicate` 静默丢弃。
+    ///
+    /// 因此创建意图请走 [`Self::local`]（它带撞键自检），**不要**自己拼 opId。
+    /// 本方法保留给"已经确认过全部既有 op、时钟基线可靠"的调用点（例如驱动的显式
+    /// 时钟场景）。
+    pub fn next_op_id(&mut self) -> draftlink_model::OpId {
+        self.confirmed.next_op_id()
+    }
+
+    /// 本地创建一个 op：立刻进待确认队列并生效于合成视图。
+    ///
+    /// 这是**所有**客户端编辑的唯一入口 —— UI 不得旁路它直接改 `confirmed`
+    /// （手册 §3：op 是唯一能修改模型的入口）。
+    ///
+    /// # 撞键自检（这是一个真实缺陷的修法）
+    ///
+    /// 若生成的 opId 与**已确认**的某条 op 撞键（同一 actor 同一 seq），这条编辑会被
+    /// 幂等层判 `Duplicate` 并**静默丢弃** —— 用户看到的是"我操作了，没反应"。
+    /// 所以这里主动跳过已占用的键；真到用尽仍撞（说明本地时钟被外部改坏），
+    /// 就返回 `None` 让调用方**显式**处理，而不是继续造一条会被吞掉的 op。
+    pub fn try_local(&mut self, kind: draftlink_model::Operation) -> Option<Op> {
+        for _ in 0..64 {
+            let id = self.next_op_id();
+            let key = OpKey::from(&id);
+            if self.confirmed.seen.contains(&key) {
+                continue;
+            }
+            let op = envelope(
+                id,
+                self.room_id.clone(),
+                self.confirmed.timeline.project.model_version.clone(),
+                kind,
+            );
+            self.queue(op.clone());
+            return Some(op);
+        }
+        None
+    }
+
+    /// 同 [`Self::try_local`]，但在撞键耗尽时**抛 panic 之外**的显式错误。
+    ///
+    /// 返回 `SyncResult` 而不是 `Option`：调用方（UI/驱动）必须能看见"这次编辑
+    /// 没能被创建"这件事，而不是拿到一个会被静默吞掉的 op。
+    pub fn local(&mut self, kind: draftlink_model::Operation) -> SyncResult<Op> {
+        self.try_local(kind).ok_or_else(|| SyncError::Backend {
+            message: "无法生成本地 opId：连续 64 次都与已确认的 op 撞键，\
+                      说明本端逻辑时钟基线不可信（详见 known-gaps 的 G-36）"
+                .to_string(),
+        })
+    }
+
+    /// 把一条已经构造好的 op 放进待确认队列（驱动/SimClient 用）。
+    ///
+    /// 用于"用例显式给出 lamport/seq"的场景：opId 由调用方决定，但**仍然走同一条
+    /// 记账路径**，不会出现"测试专用的旁路"。
+    pub fn queue(&mut self, op: Op) -> Op {
+        let origin = if self.connected {
+            Origin::Online
+        } else {
+            Origin::Offline
+        };
+        if origin == Origin::Offline {
+            self.offline_created.insert(op.key(), op.clone());
+        }
+        self.pending.push(PendingIntent {
+            intent: Intent {
+                op: op.clone(),
+                created_at_unix_ms: self.wall_clock_ms,
+                state: IntentState::Pending,
+            },
+            origin,
+        });
+        op
+    }
+
+    // --- 便捷构造（本地编辑）------------------------------------------------
+
+    /// 插入片段。
+    pub fn insert_clip(
+        &mut self,
+        clip: Clip,
+        anchor: Anchor,
+        on_anchor_deleted: DeletePolicy,
+    ) -> SyncResult<Op> {
+        self.local(draftlink_model::Operation::InsertClip(Box::new(
+            InsertClipOp {
+                clip,
+                anchor,
+                on_anchor_deleted,
+            },
+        )))
+    }
+
+    /// 移动片段。
+    pub fn move_clip(&mut self, mv: MoveClipOp) -> SyncResult<Op> {
+        self.local(draftlink_model::Operation::MoveClip(Box::new(mv)))
+    }
+
+    /// 裁剪片段。
+    pub fn trim_clip(&mut self, trim: TrimClipOp) -> SyncResult<Op> {
+        self.local(draftlink_model::Operation::TrimClip(trim))
+    }
+
+    /// 删除片段。
+    pub fn delete_clip(
+        &mut self,
+        clip_id: impl Into<String>,
+        policy: DeletePolicy,
+        window_ms: u64,
+    ) -> SyncResult<Op> {
+        self.local(draftlink_model::Operation::DeleteClip(DeleteClipOp {
+            clip_id: clip_id.into(),
+            policy,
+            recycle_window_ms: window_ms,
+        }))
+    }
+
+    /// 设置属性。
+    pub fn set_property(
+        &mut self,
+        target_id: impl Into<String>,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> SyncResult<Op> {
+        self.local(draftlink_model::Operation::SetProperty(SetPropertyOp {
+            target_id: target_id.into(),
+            key: key.into(),
+            value,
+        }))
+    }
+
+    /// 设置轨道。
+    pub fn set_track(&mut self, track: Track) -> SyncResult<Op> {
+        self.local(draftlink_model::Operation::SetTrack(SetTrackOp { track }))
+    }
+
+    /// 时间用量（供构造 `MoveClipOp.to_start` 时避免浮点）。
+    #[must_use]
+    pub const fn zero() -> Rational {
+        Rational::ZERO
+    }
+
+    /// 应用一条**来自服务端**的 op（确认流）。
+    ///
+    /// 关键点：**必须把确认也应用到已确认状态**。很多实现只把它从 pending 里摘掉，
+    /// 结果"确认后画面回退"（因为 confirmed 里从来没有这条 op）。
+    pub fn apply_remote(&mut self, op: &Op) -> RemoteOutcome {
+        let key = op.key();
+        // 已确认状态先吃下这条 op。
+        let outcome = self.confirmed.apply(op);
+        let status = outcome.status;
+
+        // 如果这条 op 是**本人**创建的，它从待确认变成已确认。
+        let is_mine = self.pending.iter().any(|p| p.intent.op.key() == key);
+        let confirmed = status != OpStatus::Rejected;
+        if confirmed {
+            if is_mine {
+                self.acked.push(op.id.clone());
+            }
+            if self.offline_created.contains_key(&key) {
+                self.offline_acked.insert(key.clone());
+            }
+        }
+
+        match status {
+            OpStatus::Applied | OpStatus::Duplicate => {
+                // 从待确认队列摘掉（含重复投递的情形：服务端见过 = 已确认）。
+                self.pending.retain(|p| p.intent.op.key() != key);
+            }
+            OpStatus::Rejected => {
+                // 被拒绝：**不**静默丢弃，也不无限重试 —— 移出 pending，
+                // 记入 rejected 并带一条可见说明。
+                if is_mine {
+                    self.pending.retain(|p| p.intent.op.key() != key);
+                    let notice = outcome.repairs.first().cloned().unwrap_or_else(|| {
+                        RepairNotice::with_diff(
+                            op.id.clone(),
+                            "server_rejected_op",
+                            "服务端拒绝了这条操作（目标不存在或非法），它没有生效；请检查后重做",
+                            op.kind_name().to_string(),
+                            "rejected",
+                        )
+                    });
+                    self.rejected.push((op.clone(), notice));
+                }
+            }
+        }
+
+        RemoteOutcome {
+            status,
+            confirmed,
+            repairs: outcome.repairs,
+        }
+    }
+
+    /// 服务端对 `apply_remote` 的确认（当服务端用 wire 响应而非 echo 时使用）。
+    ///
+    /// 语义：把 `accepted` 里的 opId 从待确认队列移入已确认 —— 但**不**重复应用
+    /// （op 本体已经通过 `apply_remote` 或本地乐观应用生效过）。
+    pub fn acknowledge(&mut self, accepted: &[draftlink_model::OpId]) {
+        let keys: BTreeSet<OpKey> = accepted.iter().map(OpKey::from).collect();
+        // 先整体取出再回填：`drain` 的借用期覆盖整个循环，循环里再 `push` 会冲突。
+        // （这不是风格问题，是 Rust 借用规则逼出来的正确写法。）
+        let drained = std::mem::take(&mut self.pending);
+        for item in drained {
+            let key = item.intent.op.key();
+            if keys.contains(&key) {
+                self.acked.push(item.intent.op.id.clone());
+                if self.offline_created.contains_key(&key) {
+                    self.offline_acked.insert(key);
+                }
+            } else {
+                // 没被接受的仍然留在队列里（可能只是还没送到）。
+                self.pending.push(item);
+            }
+        }
+    }
+
+    /// 待确认队列里的 op（按创建顺序）。
+    #[must_use]
+    pub fn pending_ops(&self) -> Vec<Op> {
+        self.pending.iter().map(|p| p.intent.op.clone()).collect()
+    }
+
+    /// 加入房间的请求（`have` = 本端已确认的全部 op 键，用于"只补发缺失"）。
+    #[must_use]
+    pub fn join_request(&self) -> JoinRoomRequest {
+        JoinRoomRequest {
+            room_id: self.room_id.clone(),
+            actor: self.actor.clone(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
+            have: self.have(),
+        }
+    }
+
+    /// 本端**已确认**的 op 键集合。
+    ///
+    /// 直接取已确认内核的 `seen`：那是内核唯一权威的"我处理过哪些 op"记录。
+    /// 另建一份本地副本会立刻产生"两份真相"，而它们迟早会漂移。
+    ///
+    /// ⚠️ **绝不能用"每个 actor 的最大时钟"代替**：乱序到达时客户端可能见过
+    /// seq=3 却从未见过 seq=2，最大值会让服务端把 seq=2 当成"已送达"而永久不发。
+    /// 详见 [`JoinRoomRequest::have`] 的说明。
+    #[must_use]
+    pub fn have(&self) -> Vec<OpKey> {
+        self.confirmed.seen.iter().cloned().collect()
+    }
+
+    /// 加入房间：把服务端补发的 op 逐条确认进已确认状态。
+    ///
+    /// 返回补发并确认的 op 数。
+    pub fn join_via<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
+        let response = transport.join(self.join_request())?;
+        let mut n = 0usize;
+        for op in &response.recent_ops {
+            let _ = self.apply_remote(op);
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    /// 推送待确认队列。
+    ///
+    /// - 断线：`Transport` 会把它们暂存在链路里并返回空 `accepted` —— 因此
+    ///   它们**仍然留在 pending**（"没送到" ≠ "被拒绝"）；
+    /// - 在线：服务端逐条回复接受，已接受的从 pending 摘掉。
+    ///
+    /// 返回**被服务端接受**的 op 数。
+    pub fn flush_to<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
+        let ops = self.pending_ops();
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let response = transport.push_ops(PushOpsRequest {
+            room_id: self.room_id.clone(),
+            actor: self.actor.clone(),
+            ops,
+        })?;
+        let accepted = response.accepted.len();
+        self.acknowledge(&response.accepted);
+        Ok(accepted)
+    }
+
+    /// 拉取缺失的 op（断线重连的第二种补法：客户端主动拉）。
+    pub fn pull_missing<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
+        let response = transport.pull_ops(PullOpsRequest {
+            room_id: self.room_id.clone(),
+            actor: self.actor.clone(),
+            have: self.have(),
+        })?;
+        let mut n = 0usize;
+        for op in &response.ops {
+            let _ = self.apply_remote(op);
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    /// **重连合并**（WS2-02 的核心动作）：
+    /// 1. 重新加入房间（拿回断线期间服务端收到的 op）；
+    /// 2. 补发本地待确认的离线改动；
+    /// 3. 再拉一次，确保双方一致。
+    ///
+    /// 返回 `(补回数, 补发被接受数, 再补回数)`。
+    pub fn reconnect<T: Transport>(
+        &mut self,
+        transport: &mut T,
+    ) -> SyncResult<(usize, usize, usize)> {
+        self.set_connected(true);
+        let back = self.join_via(transport)?;
+        let pushed = self.flush_to(transport)?;
+        let again = self.pull_missing(transport)?;
+        Ok((back, pushed, again))
+    }
+
+    /// 已确认状态的指纹（收敛判定的客户端口径）。
+    #[must_use]
+    pub fn confirmed_fingerprint(&self) -> String {
+        self.confirmed.state_fingerprint()
+    }
+
+    /// 合成视图的指纹。
+    #[must_use]
+    pub fn composed_fingerprint(&self) -> String {
+        self.compose().state_fingerprint()
+    }
+}

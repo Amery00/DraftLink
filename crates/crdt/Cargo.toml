@@ -1,0 +1,21 @@
+[package]
+name = "draftlink-crdt"
+description = "协同收敛内核：逻辑时钟全序、序列型顺序 CRDT、属性 LWW、删除优先 + 回收区（WS2-01/02/03、WS1-02/03/05）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+draftlink-model = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+# 注：lint 表不会自动生效，必须显式声明（根 Cargo.toml 注释）。
+[lints]
+workspace = true

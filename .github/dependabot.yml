@@ -1,0 +1,123 @@
+# DraftLink · 依赖升级机器人配置（手册 §1.2 工具链固定 + §3 契约变更流 + §10 硬规矩 1）
+#
+# ⚠️ 核心纪律：**依赖升级 PR 不是普通 PR。**
+# 本仓库的依赖分两类，两类都不能被机器人静默合入：
+#
+#   1. 契约级依赖（prost / tonic / protobuf 生态）
+#      升级可能改变生成代码的序列化行为与 op 兼容性 → 必须走 §3 契约变更流：
+#      变更单 CHG-YYYY-NNN → 三方评审 → 版本决策 → 重生成 → 契约测试+全量回归。
+#
+#   2. 工具链级依赖（rust / node / pnpm / protoc / typescript / ffmpeg）
+#      真值在 versions.lock.toml。改动它 = 契约级变更 → **必须附 ADR**（docs/adr/），
+#      并同步 .github/workflows 的 env、rust-toolchain.toml、.node-version、
+#      toolchain.versions.json，否则 scripts/check-codegen-consistency.mjs 会直接失败。
+#
+# 因此本配置的策略是「降低噪音 + 强制人工复核」，不做自动合并：
+#   · 所有 PR 带 contract-review 标签，提醒评审者核对是否需要变更单/ADR；
+#   · 每类生态同时最多 5 个开放 PR，避免机器人刷屏把真正的契约 PR 淹没；
+#   · 只允许 patch/minor 自动开 PR（major 需人工显式发起，且必然带 ADR）。
+#
+# 复核清单（评审 dependabot PR 时逐条走）：
+#   [ ] package-version 变化是否触碰 versions.lock.toml？→ 是则要求 ADR 链接
+#   [ ] proto / prost / tonic 相关升级？→ 要求 CHG-YYYY-NNN 变更单链接
+#   [ ] 生成物（proto/gen、UI TS 类型）是否随 PR 一起重生成？
+#   [ ] 三端构建是否全绿（Windows / macOS / Linux）？
+#   [ ] L1–L3 是否全绿？FFmpeg 相关改动是否有 L4/L6 证据？
+#   [ ] 是否引入了新的许可证（本仓库 FFmpeg 强制 LGPL-2.1-only 配置）？
+#   [ ] 升级被合入后，是否需要同步自托管 GPU Runner 镜像？
+
+version: 2
+updates:
+  # ---------------------------------------------------------------------------
+  # Rust 依赖（含 prost/tonic：契约级，最高风险）
+  # ---------------------------------------------------------------------------
+  - package-ecosystem: "cargo"
+    directory: "/"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "contract-review" # 触发人工核对：是否需要契约变更单 / ADR
+      - "toolchain"
+    commit-message:
+      # 前缀让评审者一眼看出这条升级是否触碰契约层
+      prefix: "chore(deps-rust)"
+      include: "scope"
+    # 契约与序列化相关的包单独分组：这组 PR 一律要求变更单 + 重生成生成物
+    groups:
+      proto-contract-stack:
+        patterns:
+          - "prost*"
+          - "tonic*"
+          - "*protobuf*"
+        update-types: ["minor", "patch"]
+      rust-general:
+        patterns: ["*"]
+        exclude-patterns:
+          - "prost*"
+          - "tonic*"
+          - "*protobuf*"
+        update-types: ["minor", "patch"]
+    ignore:
+      # major 升级不自动开 PR：必然涉及 ADR 与可能的迁移工具，需人工发起
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # ---------------------------------------------------------------------------
+  # Node / pnpm 依赖（UI 侧；typescript 版本真值在 versions.lock.toml）
+  # ---------------------------------------------------------------------------
+  - package-ecosystem: "npm"
+    directory: "/"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    versioning-strategy: "increase"
+    labels:
+      - "dependencies"
+      - "contract-review"
+    commit-message:
+      prefix: "chore(deps-npm)"
+      include: "scope"
+    groups:
+      ui-tooling:
+        patterns: ["typescript", "@types/*", "vitest", "vite", "*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # typescript 由 versions.lock.toml 固定：升级必须走 ADR + 三处配置同步
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # ---------------------------------------------------------------------------
+  # GitHub Actions 本身（改动会改变门禁行为 → 等同于流程变更）
+  # ---------------------------------------------------------------------------
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+      - "ci"
+      - "contract-review"
+    commit-message:
+      prefix: "chore(deps-ci)"
+      include: "scope"
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

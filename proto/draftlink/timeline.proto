@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+// DraftLink · 时间线数据模型契约（阶段 0 / B0 冻结）
+//
+// 契约纪律（手册 §3 / §10）：本文件是 model 契约的唯一定义处。
+// 任何字段增删改 → 必须走 docs/contracts/ 变更单 → 三方评审 → 重生成 → 全量回归。
+// 禁止：口头改字段、UI 侧先改后补内核、直接手改 proto/gen 下的生成物。
+//
+// 版本策略：向后兼容 = 协议 minor；不兼容 = major 且必须附带迁移工具。
+
+package draftlink.v1;
+
+// ---------------------------------------------------------------------------
+// 逻辑时钟：手册 §2 工作包 WS2-01「拒绝本地时钟」
+// 三端只认 (lamport, actor, seq)，绝不使用 wall clock 判定操作顺序。
+// ---------------------------------------------------------------------------
+message LogicalClock {
+  uint64 lamport = 1;   // 逻辑时钟，单调递增
+  string actor = 2;     // 操作者 id（设备级，非人类显示名）
+  uint64 seq = 3;       // 该 actor 的本地序号，用于同 lamport 决胜
+}
+
+// 决胜全序：lamport → actor（字典序）→ seq。任意两端对同一对操作排序结果必须一致。
+message OpId {
+  LogicalClock clock = 1;
+}
+
+// ---------------------------------------------------------------------------
+// 时间与轨道语义（§1.1 序列型 / 时间型双轨道语义）
+// ---------------------------------------------------------------------------
+
+// 时间量一律用「有理数微秒」表示，禁止浮点：投影时间码必须零漂移。
+// 帧率 30000/1001 这类非整数帧率必须精确表达。
+message Rational {
+  int64 num = 1;
+  int64 den = 2;  // 必须 > 0
+}
+
+enum Timebase {
+  TIMEBASE_UNSPECIFIED = 0;
+  TIMEBASE_FRAMES = 1;    // 帧计数（序列型轨道语义）
+  TIMEBASE_MICROS = 2;    // 微秒（时间型轨道语义）
+}
+
+// 序列型轨道：顺序为真相，位置由派生引擎计算（见派生位置）
+// 时间型轨道：位置为真相，顺序由位置派生
+enum TrackKind {
+  TRACK_KIND_UNSPECIFIED = 0;
+  TRACK_KIND_SEQUENCE = 1;  // 序列型：视频主轨、字幕轨
+  TRACK_KIND_TIMED = 2;     // 时间型：音频、贴纸、效果轨
+}
+
+message Track {
+  string track_id = 1;
+  TrackKind kind = 2;
+  uint32 index = 3;         // 轨道在工程中的层序
+  bool locked = 4;          // 段落所有权提醒（§7）用，不是互斥锁
+  string owner_hint = 5;    // 段落归属提示：某人负责不代表别人不能改
+}
+
+// 派生位置：不落库、不参与 CRDT 收敛，由 crates/model 的派生引擎按顺序+时长推导。
+// 落库的位置只作为「缓存」存在，任何冲突以重算为准。
+message DerivedSpan {
+  Rational start = 1;
+  Rational duration = 2;
+  uint64 revision = 3;      // 派生引擎版本，用于诊断「为什么两端位置不同」
+}
+
+// ---------------------------------------------------------------------------
+// 片段（Clip）：纵切骨架里被「移动」的那个东西
+// ---------------------------------------------------------------------------
+
+// 并发插入锚点（意图保持三件套之一）
+// 删除优先 + 回收区（之二）、trim 边界夹取（之三）见 op 定义。
+message Anchor {
+  // 锚向哪个片段；空串表示「轨道头部 / 轨道尾部」
+  string clip_id = 1;
+  // 相对锚点的插入偏向：true = 插在锚点之前
+  bool before = 2;
+  // 锚点片段被并发删除时，回溯到它的锚（保证插入不丢）
+  string fallback_anchor = 3;
+}
+
+enum DeletePolicy {
+  DELETE_POLICY_UNSPECIFIED = 0;
+  DELETE_POLICY_EAGER = 1;     // 直接删
+  DELETE_POLICY_RECYCLE = 2;   // 进回收区（并发插入仍可找回）
+}
+
+message Clip {
+  string clip_id = 1;
+  string track_id = 2;
+  string asset_id = 3;          // 内容寻址（哈希）素材引用
+  Rational source_in = 4;       // 素材内切点
+  Rational source_out = 5;
+  Rational duration = 6;        // 派生缓存：= source_out - source_in
+  Anchor anchor = 7;            // 顺序语义的真相所在（序列型轨道）
+  DerivedSpan derived = 8;      // 只读派生结果
+  repeated PropertyOverrides properties = 9;
+  string deleted_by = 10;       // 非空 = 已删除；配合回收区判定
+}
+
+message PropertyOverrides {
+  string key = 1;
+  string value_json = 2;        // 属性走 LWW，值类型由 key 的契约定义
+  LogicalClock last_write = 3;  // LWW 决胜依据
+}
+
+// ---------------------------------------------------------------------------
+// 工程（Project）：模型版本决定存量工程能否打开（手册 §6.1）
+// ---------------------------------------------------------------------------
+
+message Project {
+  string project_id = 1;
+  string name = 2;
+  string model_version = 3;     // 与 proto/draftlink/VERSION 同源
+  Rational frame_rate = 4;      // 一个工程一个帧率，代理与投影统一（§4、§8-11）
+  uint32 resolution_width = 5;
+  uint32 resolution_height = 6;
+  string color_space = 7;       // 如 "bt709" / "bt2020"
+  repeated Track tracks = 8;
+  repeated Clip clips = 9;
+}
+
+// ---------------------------------------------------------------------------
+// 相机 / 视角与临时拖拽在时间线里只是「一段可复现的操作序列」，不是模型成员。
+// ---------------------------------------------------------------------------
+
+message Cursor {
+  string actor = 1;
+  TrackKind focus_track_kind = 2;
+  string focus_track_id = 3;
+  Rational playhead = 4;
+  LogicalClock at = 5;
+}

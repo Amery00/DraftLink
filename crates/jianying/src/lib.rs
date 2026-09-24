@@ -1,0 +1,58 @@
+// 未编译验证：本机无 Rust 工具链（阶段 0 记录，见 docs/process/known-gaps.md）
+//! DraftLink 剪映适配层（手册 §1.1：`crates/jianying` = 草稿 Schema 适配层 + 投影器 + 版本探测）。
+//!
+//! # 阶段 0（B0）的实际范围
+//!
+//! | 能力 | 状态 | 设计条目 |
+//! |---|---|---|
+//! | 剪映版本 / 草稿 schema 探测 | **真实实现**（读真实文件、宽容解析；文件缺失 = 「未知版本」，不报错） | WS4-07 |
+//! | 支持矩阵（白名单制 + 降级判定） | **真实实现**（矩阵本身是阶段 0 占位，须由 VS-05 校正） | WS4-07 / VS-05 |
+//! | 草稿 Schema 类型（最小子集） | **真实定义**（只写我们确实会写的字段，不写假字段） | WS4-02 |
+//! | 模型 → 明文草稿投影器 | **真实实现**（字节级确定性；未覆盖输入返回 `Unsupported`） | WS4-02 / WS4-01 |
+//!
+//! # 三条纪律
+//! 1. **不重写工程模型**：投影位置一律取自 `draftlink-model` 的派生引擎
+//!    （`Timeline::derive_track`），投影器只做「有理数 → 整数微秒」的边界量化。
+//! 2. **确定性**：同输入 → 字节相同。所有集合有序、id 由内容哈希派生、无时间戳/随机数。
+//! 3. **不假装支持**：未覆盖的输入与未验证的剪映版本都返回显式错误/提示，绝不静默跳过片段。
+//!
+//! # 依赖纪律
+//! 只依赖 `draftlink-model`（唯一一份工程模型），**不依赖** `draftlink-sync` / `draftlink-server`
+//! —— 投影器不在同步栈里，也不该被网络类型污染。
+
+// 测试代码允许 unwrap/expect/panic —— 生产代码路径由 workspace lint 禁止。
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+pub mod projector;
+pub mod schema;
+pub mod version;
+pub mod versions;
+
+pub use projector::{
+    deterministic_uuid, project, rational_decimal_string, rational_to_micros, AssetMaterialInfo,
+    DraftSchemaProfile, MicrosConversion, Projection, ProjectionError, ProjectionNotice,
+    ProjectionOptions, ProjectionStamp, PRODUCT_VERSION, PROTOCOL_VERSION,
+};
+pub use schema::{
+    decimal_number, empty_materials, integer_number, AudioMaterial, AxisPair, CanvasConfig,
+    DraftContent, DraftContentHeader, DraftMaterials, DraftMetaInfoHeader, DraftSegment,
+    DraftTrack, FlipFlags, HdrSettings, MaterialTable, PlatformHeader, PlatformInfo,
+    SegmentClipTransform, TimeRange, UniformScale, VideoMaterial,
+};
+pub use version::{
+    classify_support, classify_support_with, detect_draft_version, read_content_header,
+    read_meta_header, support_hint, DetectionQuality, DraftVersionInfo, SupportMatrix,
+    VersionSupport, DRAFT_CONTENT_FILE, DRAFT_META_FILE,
+};
+pub use versions::{
+    four_versions, model_version, product_version, projection_version, protocol_version,
+    FourVersions, FourVersionsError,
+};

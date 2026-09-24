@@ -1,0 +1,61 @@
+{
+  "id": "S1-07",
+  "title": "撤销只能作用于本人：替别人撤销必须被拒且可见",
+  "source": "WS1-05 / §1.2",
+  "schema_version": 1,
+  "notes": "alice 试图撤销 bob 的插入。按人独立撤销（WS1-05）是判据『每人 50 次撤销、他人成果零损失』的结构性保证，所以替别人撤销必须被**拒绝**，而且必须有可见说明 undo_actor_mismatch —— 静默忽略会让用户以为撤销生效了。同时验证：bob 的片段**仍在**（他人成果零损失），且两端状态一致。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cBob",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 900, "den": 1 },
+          "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "undo",
+        "actor": "bob",
+        "undone_op_ids": ["s1"],
+        "redo": false
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s1", "s2"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.cBob.deleted", "eq": false },
+      { "path": "order.v1", "eq": ["cBob"] },
+      { "path": "applied_ops", "eq": 1 },
+      { "path": "repair.undo_actor_mismatch", "gte": 1 },
+      { "actor": "alice", "path": "pending_intents", "eq": 0 }
+    ]
+  }
+}

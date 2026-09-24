@@ -1,0 +1,9 @@
+﻿{
+  "$comment": "手册 §1.2 工具链固定的机器可读镜像；必须与 versions.lock.toml 逐项一致，CI 校验 scripts/check-toolchain-consistency.mjs。",
+  "rust": "1.83.0",
+  "node": "24.14.0",
+  "pnpm": "11.8.0",
+  "protoc": "29.6",
+  "typescript": "5.7.2",
+  "ffmpeg": "7.1"
+}

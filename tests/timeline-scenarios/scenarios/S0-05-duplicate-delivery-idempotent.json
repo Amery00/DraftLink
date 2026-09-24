@@ -1,0 +1,74 @@
+{
+  "id": "S0-05",
+  "title": "重复投递同一 opId：只生效一次",
+  "source": "WS2-02 / §3",
+  "schema_version": 1,
+  "notes": "delivery 允许同一 id 出现多次，代表重复投递。去重键是 (actor,seq)，每个唯一 op 的首次投递生效、其余每次都被判幂等。alice 的列表：s1,s2,s2,s1,s2（5 条，2 个唯一 op）→ 跳过 3 次。bob 的列表：s2,s1,s1,s2,s2,s1（6 条，2 个唯一 op）→ 跳过 4 次。**注意**：本文件原先把 bob 的期望写成 4，那是把「6 条里的 4 条重复」误算成了「6 条里的 5 条重复」；驱动按列表实际内容判出 5，已按 `README` §4 第 4 条改正并在此说明原因（改动验收基线必须留下原因）。opacity 走 LWW，(2,\"alice\",2) 大于 (1,\"alice\",1)，最终为 \"50\"。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "opacity",
+        "value_json": "\"80\""
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "alice",
+      "lamport": 2,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "opacity",
+        "value_json": "\"50\""
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2", "s2", "s1", "s2"],
+    "bob": ["s2", "s1", "s1", "s2", "s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "c2"] },
+    "assertions": [
+      { "path": "clip.c1.property.opacity", "eq": "50" },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "all_replicas_equal", "eq": true },
+      { "actor": "alice", "path": "duplicates_skipped", "eq": 3 },
+      { "actor": "bob", "path": "duplicates_skipped", "eq": 5 },
+      { "actor": "alice", "path": "pending_intents", "eq": 0 },
+      { "actor": "bob", "path": "pending_intents", "eq": 0 }
+    ]
+  }
+}

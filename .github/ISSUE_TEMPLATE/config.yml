@@ -1,0 +1,29 @@
+# DraftLink · Issue 选择器配置（手册 §1.3 仓库治理 / §9 流程资产清单）
+# 作用：把新 issue 强制引导到三类模板之一，并让流程说明可被直接点开。
+# 纪律：这里不放"空白 issue"入口 —— 无模板的 issue 一定缺判据与测试来源（DoR 三项之一）。
+blank_issues_enabled: false
+
+contact_links:
+  - name: 📘 日常开发循环（§2 九步：DoR → 契约评估 → 分支 → 本地验证 → PR → CI → Review → 合并 → 演示）
+    url: https://github.com/draftlink/draftlink/blob/main/docs/process/daily-loop.md
+    about: 开工前先读这个。每一步的出口条件与批准人都在里面，DoR 三项不齐不许开工。
+
+  - name: 🚨 D0 数据事故处理流（§5.2：冻结发布 → 24h 根因 → 补时序用例 → 复盘）
+    url: https://github.com/draftlink/draftlink/blob/main/docs/process/triage.md
+    about: 怀疑可能丢用户剪辑或静默覆盖时，立刻按此流程走，不要先讨论要不要修。
+
+  - name: 📦 取证包规范（§5.3：格式 + 四个版本号，无法复现视为取证能力缺陷）
+    url: https://github.com/draftlink/draftlink/blob/main/docs/process/evidence-pack.md
+    about: 提缺陷前先看这里，取证包缺版本号等于没有取证包。
+
+  - name: ✍️ 契约变更单流程（§3 六步：动机 → 三方评审 → 版本决策 → 生成物 → 回归 → 归档）
+    url: https://github.com/draftlink/draftlink/blob/main/docs/contracts/README.md
+    about: 要改 model 字段 / op 类型 / 投影映射时先读这个，口头改字段是硬规矩 1 的违反。
+
+  - name: 🏛 架构决策记录（ADR：何时写、编号规则、状态机）
+    url: https://github.com/draftlink/draftlink/blob/main/docs/adr/README.md
+    about: 工具链升级、新增依赖、结构级取舍一律先写 ADR。
+
+  - name: 🧭 阶段 0 已知缺口登记表（哪些东西还没验证、谁在什么阶段关闭）
+    url: https://github.com/draftlink/draftlink/blob/main/docs/process/known-gaps.md
+    about: 报告问题前先查这里，避免把已知缺口当新缺陷重复上报。

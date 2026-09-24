@@ -1,0 +1,62 @@
+{
+  "id": "S2-04",
+  "title": "时间型轨道裁剪触发波纹：后续片段按确定性顺序顺移",
+  "source": "§1.2 / WS1-01",
+  "schema_version": 1,
+  "notes": "时间型轨道上对 a1 做 ripple 裁剪。时间型轨道的『位置是真相』，所以波纹必须显式改后续片段的 start（序列型轨道不需要 —— 那里顺序本身就决定了顺移，这正是两类轨道的语义差别）。\n\n**一次由驱动纠正的算术错误（值得留在这里）**：本用例最初想把 a1 裁到 1000 微秒。但工程帧率是 29.97（30000/1001），**一帧 = 100100/3 ≈ 33366.7 微秒**，所以 1000 微秒比一帧还短 —— 规则 min_one_frame_enforced 会把它恢复成 1 帧。期望值因此必须按『裁到 1000 → 夹到 1 帧 → out = 0 + 100100/3』推导。这类『看起来显然』的算术错误正是 L3 的价值：它不给人留『我觉得应该行』的余地。\n\na2 原本紧接 a1 的旧结束点（2000 微秒），波纹后必须顺移到 a1 的新结束点（100100/3 微秒）。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "au1", "kind": "timed", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "a1",
+      "track_id": "au1",
+      "asset_id": "asset-audio",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 2000, "den": 1 },
+      "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "a2",
+      "track_id": "au1",
+      "asset_id": "asset-audio",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 1000, "den": 1 },
+      "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "trim_clip",
+        "clip_id": "a1",
+        "new_source_in": { "num": 0, "den": 1 },
+        "new_source_out": { "num": 1000, "den": 1 },
+        "ripple": true
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1"],
+    "bob": ["s1"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.a1.source_out", "eq": { "num": 100100, "den": 3 } },
+      { "path": "clip.a2.deleted", "eq": false },
+      { "path": "derived.a1.start", "eq": { "num": 0, "den": 1 } },
+      { "path": "derived.a1.duration", "eq": { "num": 100100, "den": 3 } },
+      { "path": "derived.a2.start", "eq": { "num": 100100, "den": 3 } },
+      { "path": "applied_ops", "eq": 1 },
+      { "path": "repair.min_one_frame_enforced", "gte": 1 }
+    ]
+  }
+}

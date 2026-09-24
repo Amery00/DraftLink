@@ -1,0 +1,176 @@
+//! 媒体层错误类型。
+//!
+//! 纪律（手册 §1.2 修复可见化 / §5.2 D0）：
+//! - **任何降级都必须能被调用方看见**：ffprobe 缺失、素材未知、功能未实现，都返回显式错误，
+//!   绝不用「返回默认值」把问题吞掉。
+//! - 本模块不 panic：所有失败路径都是 `Result`（workspace lint 已 `deny` panic/unwrap/expect）。
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+/// 媒体层错误。
+///
+/// 设计条目：WS3-01（内容寻址）、WS3-02（代理管线）、VS-06（取证：错误信息必须能定位现场）。
+#[derive(Debug, Error)]
+pub enum MediaError {
+    /// 文件 I/O 失败。
+    #[error("读取素材失败：{path}（{source}）")]
+    Io {
+        /// 出问题的路径。
+        path: PathBuf,
+        /// 底层错误。
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// 哈希过程中文件长度发生变化：说明素材正在被写入/替换，此时登记 asset_id 会写错。
+    #[error(
+        "素材在计算内容哈希期间被并发修改：{path}（元数据 {metadata_len} 字节，实际读到 {hashed_len} 字节）。已放弃本次登记，避免把内容错误的素材挂到某个 asset_id 上（数据安全优先，§5.2 D0）。"
+    )]
+    AssetChangedWhileHashing {
+        /// 素材路径。
+        path: PathBuf,
+        /// 文件元数据里的长度。
+        metadata_len: u64,
+        /// 实际流式读到的字节数。
+        hashed_len: u64,
+    },
+
+    /// 空文件不建立内容寻址：否则所有空文件会共享同一个 asset_id。
+    #[error(
+        "素材文件为空：{path}。空内容不建立内容寻址，避免不同空文件被当成同一份素材（WS3-01）。"
+    )]
+    EmptyAsset {
+        /// 素材路径。
+        path: PathBuf,
+    },
+
+    /// 没有可用的 ffprobe：**优雅降级**，不 panic（WS3-02 判据）。
+    #[error(
+        "未找到可用的 ffprobe（{hint}）。素材仍可导入，但时长/帧率/分辨率/色彩空间会标记为「未知」，代理与投影需要这些信息时会明确提示而不是静默猜测（WS3-02 / WS4-02）。安装 FFmpeg，或把 {env} 环境变量指到 ffprobe 可执行文件即可恢复。"
+    )]
+    FfprobeUnavailable {
+        /// 中文可读的排查提示（说明在哪里找过）。
+        hint: String,
+        /// 用于覆盖探测路径的环境变量名。
+        env: &'static str,
+    },
+
+    /// ffprobe 跑起来了但失败。
+    #[error("ffprobe 执行失败（退出码 {code}）：{stderr}")]
+    FfprobeFailed {
+        /// 进程退出码；被信号杀死时为 -1。
+        code: i32,
+        /// 截断后的 stderr，便于取证。
+        stderr: String,
+    },
+
+    /// ffprobe 的输出不是合法 JSON。
+    #[error("ffprobe 输出无法解析为 JSON：{detail}")]
+    FfprobeOutputInvalid {
+        /// 解析器给出的细节。
+        detail: String,
+    },
+
+    /// 素材里没有视频流（纯音频素材做视频代理时需要显式拒绝，而不是产出空代理）。
+    #[error("素材没有视频流：{path}")]
+    NoVideoStream {
+        /// 素材路径。
+        path: PathBuf,
+    },
+
+    /// 数值解析失败（例如 ffprobe 给出 "N/A" 或非十进制表示）。
+    #[error("数值解析失败：{what}（原始值 {raw:?}）")]
+    NumberParse {
+        /// 解析的是什么量。
+        what: &'static str,
+        /// 原始文本。
+        raw: String,
+    },
+
+    /// 工程级视频设置非法（帧率 <= 0、分辨率 0、未知色彩空间等）。
+    ///
+    /// 这类问题必须**响亮失败**：静默回退到某个默认分辨率就是「静默统一」，
+    /// 正是 WS3-02 明确禁止的行为。
+    #[error("工程级视频设置非法：{detail}")]
+    InvalidProjectSpec {
+        /// 中文可读说明。
+        detail: String,
+    },
+
+    /// 素材缺少 `asset_id`：内容寻址是素材身份的唯一来源（WS3-01），没有它就无法建缓存键。
+    #[error("素材缺少 asset_id：{detail}。内容寻址是素材身份的唯一来源（WS3-01），没有它无法建立可复用的代理缓存键。")]
+    MissingAssetId {
+        /// 中文可读说明。
+        detail: String,
+    },
+
+    /// 序列化失败（构造确定性指纹时）。
+    #[error("序列化失败：{detail}")]
+    Serialization {
+        /// 细节。
+        detail: String,
+    },
+
+    /// 明确标注的未实现功能。
+    ///
+    /// 阶段 0 **不允许**假装实现（手册 §1.2：修复/降级必须可见）。调用方必须显式处理本错误，
+    /// 而不是得到一个空数组当成"没有波形"。
+    #[error(
+        "未实现：{feature}。计划在 {planned_stage} 阶段关闭（设计条目 {design_item}）。阶段 0 明确不假装实现，调用方必须处理此错误（§1.2 降级可见化）。"
+    )]
+    NotImplemented {
+        /// 功能中文名。
+        feature: &'static str,
+        /// 计划实现的阶段，如 "B2"。
+        planned_stage: &'static str,
+        /// 设计条目编号，如 "WS3-02"。
+        design_item: &'static str,
+    },
+}
+
+impl MediaError {
+    /// 是否属于「ffprobe 不可用」这一可降级情形。
+    ///
+    /// 调用方（素材导入流程）据此把素材标记为「元数据未知」，而不是中断导入。
+    #[must_use]
+    pub fn is_ffprobe_unavailable(&self) -> bool {
+        matches!(self, Self::FfprobeUnavailable { .. })
+    }
+
+    /// 是否属于「明确未实现」。
+    #[must_use]
+    pub fn is_not_implemented(&self) -> bool {
+        matches!(self, Self::NotImplemented { .. })
+    }
+
+    /// 是否属于「素材内容不可信」——不允许登记 asset_id 的情形（WS3-01）。
+    #[must_use]
+    pub fn is_asset_untrusted(&self) -> bool {
+        matches!(
+            self,
+            Self::AssetChangedWhileHashing { .. } | Self::EmptyAsset { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_implemented_message_is_actionable_chinese() {
+        let err = MediaError::NotImplemented {
+            feature: "波形峰值提取",
+            planned_stage: "B2",
+            design_item: "WS3-02",
+        };
+        let text = err.to_string();
+        assert!(text.contains("未实现"), "{text}");
+        assert!(text.contains("B2"), "{text}");
+        assert!(text.contains("WS3-02"), "{text}");
+        assert!(err.is_not_implemented());
+        assert!(!err.is_ffprobe_unavailable());
+    }
+}

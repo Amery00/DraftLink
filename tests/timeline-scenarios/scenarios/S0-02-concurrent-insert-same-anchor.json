@@ -1,0 +1,76 @@
+{
+  "id": "S0-02",
+  "title": "两人在同一锚点并发插入：顺序确定且两端一致",
+  "source": "§1.2 / WS1-03",
+  "schema_version": 1,
+  "notes": "cA 与 cB 都锚定到 c1 且 before=true，属于同一锚点同偏向的并发插入：两者同时就绪，按 OpId 最小先出，(1,\"alice\",1) < (1,\"bob\",1)，所以 cA 在 cB 之前，再轮到锚点 c1。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cA",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1500, "den": 1 },
+          "anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "eager"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cB",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1500, "den": 1 },
+          "anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "eager"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["cA", "cB", "c1"] },
+    "assertions": [
+      { "path": "order.v1", "eq": ["cA", "cB", "c1"] },
+      { "path": "clip.cA.anchor.clip_id", "eq": "c1" },
+      { "path": "clip.cB.anchor.clip_id", "eq": "c1" },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "applied_ops", "eq": 2 }
+    ]
+  }
+}

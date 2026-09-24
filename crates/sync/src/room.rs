@@ -1,0 +1,362 @@
+//! 房间：服务端的**权威副本** + 可回放审计流（WS2-05 的占位与 §5.3 取证包的基础）。
+//!
+//! # 这个类型的定位
+//!
+//! 它是"世界真相"的持有者：所有 op 的到达顺序可能有千万种，但房间应用它们的顺序
+//! 是**唯一一条**（按到达顺序追加），并且**全部记录在案**。于是：
+//!
+//! - [`ClientRoom::replay`] 可以从审计流重放出任意历史时刻的状态（取证包的基础）；
+//! - [`ClientRoom::audit`] 是"谁在什么时候改了什么"的唯一书面答案（§5.3）；
+//! - 客户端的乐观状态与服务端权威状态可以**逐字段对比**（收敛判定的服务端口径）。
+//!
+//! # 为什么审计流要记"接受"与"被暂缓"两种
+//!
+//! 只记"成功应用"的 op，事后就无法回答"为什么这条改动没生效"。
+//! 被暂缓的 op（目标还没到）**同样进日志**，并标注它当时的处置 ——
+//! 这样重放时能看到完整因果，而不是一条断掉的链。
+//!
+//! # 权限占位（WS2-05）
+//!
+//! 阶段 0/B0 **不拦截任何写入**。但每一次"本可拦截而没拦"都要留痕：
+//! [`Member::role`] + [`Role::can_write`] 的判定结果进审计流。
+//! 这样"权限矩阵是空的"这件事在日志里是**显式**的，而不是看不出来。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use draftlink_model::{LogicalClock, Op, OpKey, OpStatus, Project, RepairNotice, TimelineStore};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{SyncError, SyncResult};
+use crate::message::{
+    JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest,
+    PushOpsResponse,
+};
+use crate::transport::Backend;
+
+/// 房间成员的角色（**权限占位**，WS2-05）。
+///
+/// 阶段 0/B0 的语义：**只记录、不拦截**。这不是"忘了拦"，而是刻意的顺序 ——
+/// 先把"谁做了什么"记准，再谈"谁不许做什么"。反过来的话，早期就会因为权限
+/// 配置不全而挡住合法编辑（用户看到的是"我改不了"，而不是"权限还没配"）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Role {
+    /// 只读观察者。
+    Viewer,
+    /// 可编辑。
+    ///
+    /// 默认给 Editor：阶段 0/B0 的目标是"打开就能剪"。默认 Viewer 会让每个新成员
+    /// 都要人工提权一次，而权限矩阵还不存在，只能人工口口相传。
+    #[default]
+    Editor,
+    /// 可编辑 + 可管理成员与工程设置。
+    Owner,
+}
+
+impl Role {
+    /// 该角色是否允许写。
+    #[must_use]
+    pub const fn can_write(self) -> bool {
+        matches!(self, Self::Editor | Self::Owner)
+    }
+
+    /// 稳定的字符串名（审计日志用）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+/// 房间成员。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// actor（设备级 id）。
+    pub actor: String,
+    /// 角色。
+    pub role: Role,
+    /// 客户端版本（诊断与支持矩阵用）。
+    pub client_version: String,
+    /// 协议版本。
+    pub protocol_version: String,
+    /// 加入时的逻辑时钟（**不是** wall clock，WS2-01）。
+    pub joined_at: LogicalClock,
+}
+
+/// 审计条目：**append-only**，一经写入不修改。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// 房间 id。
+    pub room_id: String,
+    /// 该 op 属于哪个 actor 的推送。
+    pub pushed_by: String,
+    /// 推送时的服务端序号（从 1 递增）。它**不是**逻辑时钟，只表示"第几次推送"。
+    pub server_seq: u64,
+    /// op。
+    pub op: Op,
+    /// 服务端当时的处置。
+    pub status: OpStatus,
+    /// 该 actor 的角色。
+    pub role: Role,
+    /// **权限判定结果**：为 `false` 时表示"本可拦截但因权限矩阵为空而未拦"（WS2-05 占位）。
+    pub write_allowed: bool,
+    /// 服务端产生的修复项（原样透传给客户端，绝不静默）。
+    pub repairs: Vec<RepairNotice>,
+}
+
+/// 推送结果（服务端口径，比 wire 的 `PushOpsResponse` 多一份"逐条处置"）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushOutcome {
+    /// wire 响应。
+    pub response: PushOpsResponse,
+    /// 逐条 op 的处置（键是幂等键 `(actor, seq)`）。
+    pub statuses: BTreeMap<OpKey, OpStatus>,
+}
+
+/// 房间：权威副本 + 审计流 + 成员表。
+#[derive(Clone, Debug)]
+pub struct ClientRoom {
+    /// 房间 id。
+    pub room_id: String,
+    /// 权威时间线。
+    pub store: TimelineStore,
+    /// 审计流（append-only）。
+    audit: Vec<AuditEntry>,
+    /// 成员（按 actor 有序）。
+    members: BTreeMap<String, Member>,
+    /// 服务端推送序号。
+    server_seq: u64,
+    /// 已应用过的 op（按 (actor, seq) 去重；**不含**被暂缓的）。
+    applied: BTreeSet<OpKey>,
+}
+
+impl ClientRoom {
+    /// 新建房间（服务端自己是一个 actor：`@server`，它的本地时钟不参与业务）。
+    #[must_use]
+    pub fn new(room_id: impl Into<String>, project: Project) -> Self {
+        let room_id = room_id.into();
+        Self {
+            store: TimelineStore::new(project, SERVER_ACTOR),
+            room_id,
+            audit: Vec::new(),
+            members: BTreeMap::new(),
+            server_seq: 0,
+            applied: BTreeSet::new(),
+        }
+    }
+
+    /// 审计流（只读）。
+    #[must_use]
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    /// 审计流长度。
+    #[must_use]
+    pub fn audit_len(&self) -> usize {
+        self.audit.len()
+    }
+
+    /// 成员表（只读）。
+    #[must_use]
+    pub fn members(&self) -> &BTreeMap<String, Member> {
+        &self.members
+    }
+
+    /// 已应用 op 的幂等键集合（诊断用）。
+    #[must_use]
+    pub fn applied_keys(&self) -> &BTreeSet<OpKey> {
+        &self.applied
+    }
+
+    /// 加入房间（幂等：重复加入只更新版本信息，不重置状态）。
+    ///
+    /// 返回 `recent_ops` = 客户端 `have` 之后的全部 op。**只补发缺失部分**是
+    /// 断线重连的核心：客户端不必重下整份历史，服务端也不必重算。
+    pub fn join(&mut self, request: &JoinRoomRequest) -> SyncResult<JoinRoomResponse> {
+        if request.room_id != self.room_id {
+            return Err(SyncError::RoomMismatch {
+                expected: self.room_id.clone(),
+                actual: request.room_id.clone(),
+            });
+        }
+        let clock = self.store.clock.clone();
+        self.members.insert(
+            request.actor.clone(),
+            Member {
+                actor: request.actor.clone(),
+                role: Role::default(),
+                client_version: request.client_version.clone(),
+                protocol_version: request.protocol_version.clone(),
+                joined_at: clock,
+            },
+        );
+
+        let have: BTreeSet<OpKey> = request.have.iter().cloned().collect();
+        let recent_ops: Vec<Op> = self
+            .audit
+            .iter()
+            .filter(|entry| entry.status == OpStatus::Applied)
+            .map(|entry| entry.op.clone())
+            .filter(|op| !have.contains(&op.key()))
+            .collect();
+
+        Ok(JoinRoomResponse {
+            room_id: self.room_id.clone(),
+            protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
+            snapshot: self.store.timeline.project.clone(),
+            recent_ops,
+        })
+    }
+
+    /// 推送 op：逐条应用、逐条记账，回复被接受的 opId 与修复项。
+    ///
+    /// **同一批里的顺序就是权威顺序**：客户端推送的顺序会被原样记入审计流，
+    /// 因此 `replay` 能精确重建。
+    pub fn push(&mut self, request: &PushOpsRequest) -> SyncResult<PushOutcome> {
+        if request.room_id != self.room_id {
+            return Err(SyncError::RoomMismatch {
+                expected: self.room_id.clone(),
+                actual: request.room_id.clone(),
+            });
+        }
+        let role = self
+            .members
+            .get(&request.actor)
+            .map(|m| m.role)
+            .unwrap_or_default();
+        let write_allowed = role.can_write();
+
+        let mut accepted = Vec::new();
+        let mut repairs = Vec::new();
+        let mut statuses = BTreeMap::new();
+
+        for op in &request.ops {
+            self.server_seq = self.server_seq.saturating_add(1);
+            let outcome = self.store.apply(op);
+            let status = outcome.status;
+            match status {
+                OpStatus::Applied => {
+                    self.applied.insert(op.key());
+                    accepted.push(op.id.clone());
+                }
+                // 幂等命中：仍然回复"已接受" —— 否则客户端会永远不敢把这条意图
+                // 标为已确认，于是"重连后 pending 归零"这条判据永远达不到。
+                OpStatus::Duplicate => {
+                    if self.applied.contains(&op.key()) {
+                        accepted.push(op.id.clone());
+                    }
+                }
+                // 被暂缓：**不**回复接受（客户端应保持它待确认），但照样记审计。
+                OpStatus::Rejected => {}
+            }
+            repairs.extend(outcome.repairs.iter().cloned());
+            statuses.insert(op.key(), status);
+            self.audit.push(AuditEntry {
+                room_id: self.room_id.clone(),
+                pushed_by: request.actor.clone(),
+                server_seq: self.server_seq,
+                op: op.clone(),
+                status,
+                role,
+                write_allowed,
+                repairs: outcome.repairs,
+            });
+        }
+        // 一批投递落定后重放暂缓队列（乱序到达的必需品）。
+        let _ = self.store.drain_deferred();
+
+        Ok(PushOutcome {
+            response: PushOpsResponse { accepted, repairs },
+            statuses,
+        })
+    }
+
+    /// 拉取缺失的 op。
+    pub fn pull(&self, request: &PullOpsRequest) -> SyncResult<PullOpsResponse> {
+        if request.room_id != self.room_id {
+            return Err(SyncError::RoomMismatch {
+                expected: self.room_id.clone(),
+                actual: request.room_id.clone(),
+            });
+        }
+        let have: BTreeSet<OpKey> = request.have.iter().cloned().collect();
+        let ops: Vec<Op> = self
+            .audit
+            .iter()
+            .filter(|e| e.status == OpStatus::Applied)
+            .map(|e| e.op.clone())
+            .filter(|op| !have.contains(&op.key()))
+            .collect();
+        let mut server_clock: BTreeMap<String, LogicalClock> = BTreeMap::new();
+        for op in self.audit.iter().map(|e| &e.op) {
+            let actor = op.actor().to_string();
+            let entry = server_clock
+                .entry(actor)
+                .or_insert_with(|| op.id.clock.clone());
+            if op.id.clock > *entry {
+                *entry = op.id.clock.clone();
+            }
+        }
+        Ok(PullOpsResponse {
+            ops,
+            server_clock: server_clock.into_values().collect(),
+        })
+    }
+
+    /// **可回放审计流**：从头重放前 `up_to` 条审计记录，返回重放出的时间线状态指纹。
+    ///
+    /// 这是 §5.3 取证包的基础能力：现场给出的 `log` 必须能在本地**逐字节**重放出
+    /// 同一个状态，否则"无法复现"就该被登记成取证能力缺陷（VS-06），而不是
+    /// 当成偶发问题糊过去。
+    ///
+    /// `up_to = None` 表示重放到最新。
+    #[must_use]
+    pub fn replay(&self, up_to: Option<usize>) -> String {
+        let limit = up_to.unwrap_or(self.audit.len()).min(self.audit.len());
+        let mut store = TimelineStore::new(self.store.timeline.project.clone(), SERVER_ACTOR);
+        for entry in self.audit.iter().take(limit) {
+            let _ = store.apply(&entry.op);
+        }
+        let _ = store.drain_deferred();
+        store.state_fingerprint()
+    }
+
+    /// 与当前权威状态一致的审计前缀长度（用于"审计可回放"自检）。
+    ///
+    /// 返回 `Some(n)` 表示"重放前 n 条就与当前状态一致"；
+    /// 返回 `None` 表示**任何前缀都对不上** —— 那说明审计流不完整，
+    /// 属于严重问题（审计不可回放 = 取证能力失效），调用方必须报告，不能忽略。
+    #[must_use]
+    pub fn replayable_prefix(&self) -> Option<usize> {
+        let target = self.store.state_fingerprint();
+        (0..=self.audit.len()).find(|&n| self.replay(Some(n)) == target)
+    }
+}
+
+impl Backend for ClientRoom {
+    fn handle_join(&mut self, request: JoinRoomRequest) -> SyncResult<JoinRoomResponse> {
+        self.join(&request)
+    }
+
+    fn handle_push(&mut self, request: PushOpsRequest) -> SyncResult<PushOpsResponse> {
+        Ok(self.push(&request)?.response)
+    }
+
+    fn handle_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
+        self.pull(&request)
+    }
+}
+
+/// 服务端自己的 actor 标识。**不是**真实参与者：它只用于持有权威副本的本地时钟，
+/// 因此与任何真实 actor 的 `(actor, seq)` 空间不重叠。
+pub const SERVER_ACTOR: &str = "@server";
+
+/// 服务端错误的便捷包装（把 [`SyncError::Backend`] 的用法收敛到一处）。
+pub fn backend_error(message: impl Into<String>) -> SyncError {
+    SyncError::Backend {
+        message: message.into(),
+    }
+}

@@ -1,0 +1,392 @@
+# ============================================================================
+# DraftLink · 每日构建 / 夜间 / 每周（手册 §4.1 触发矩阵第二、三行）
+# ============================================================================
+# 每日构建：PR 全部内容（L1–L3 + 三端构建 + 生成物一致性）
+#           + **L4 性能基准与基线对比，劣化 > 5% 报警**
+# 夜间/每周：+ **L5 三客户端 8 小时长跑** + **L6 剪映版本矩阵回归**
+#
+# 🖥 L4/L6 必须真机（手册 §1.2）：用自托管 GPU Runner，至少 1 台 Windows + 1 台 macOS。
+#    标签约定：`[self-hosted, windows, gpu]` / `[self-hosted, macos, gpu]`
+#
+# ⚠️ 阶段 0 现实（见 docs/process/known-gaps.md，红不等于代码写错）：
+#   · G-11：自托管 GPU Runner 尚不存在 → longrun-l5 / jianying-matrix-l6 会一直排队等待。
+#           这是**登记过的缺口**；手册 §8 明确 GPU Runner 在 B2 才需要上线。
+#   · G-06 / G-13 / G-14：媒体管线、时序用例库、SimClient 尚未实现 →
+#           L4 无基准对象、L5 无客户端可跑、L6 无投影器可测。
+#   · G-09：尚无 Cargo.lock → 不使用 --locked（补入仓后应逐步加上）。
+#
+# 📌 引用脚本（均已存在于 scripts/）：
+#   · scripts/check-codegen-consistency.mjs  · scripts/check-pr-template.mjs
+#   · scripts/compare-perf.mjs   ← L4 基线对比（用对比不用绝对值，§4.2 规则 2）
+# ============================================================================
+
+name: 每日构建与夜间回归
+
+on:
+  schedule:
+    # 每日 02:00 UTC（北京时间 10:00）—— L1–L4 + 一周一次的 L5/L6
+    - cron: "0 2 * * *"
+    # 每周日 18:00 UTC（北京时间周一 02:00）—— 全量长跑与剪映矩阵
+    - cron: "0 18 * * 0"
+  # 允许手动触发：可选择只跑每日档或带长跑的完整档
+  workflow_dispatch:
+    inputs:
+      run_long_tests:
+        description: "是否运行 L5 8 小时长跑与 L6 剪映版本矩阵（需自托管 GPU Runner）"
+        type: boolean
+        default: false
+  # 主干每次合并都会触发一次（§2 第 8 步：合并主干 → 触发每日构建）
+  push:
+    branches: [main]
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUST_VERSION: "1.83.0"
+  NODE_VERSION: "24.14.0"
+  PNPM_VERSION: "11.8.0"
+  PROTOC_VERSION: "28.3"
+  # L2 夜间跑全量例数（PR 阶段限时为 64）
+  PROPTEST_CASES: "1024"
+  # L4 劣化阈值：> 5% 报警（§4.1 每日构建行）
+  PERF_REGRESSION_THRESHOLD: "5"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ==========================================================================
+  # 一、PR 全部内容（L1–L3 + 三端构建 + 生成物一致性）
+  # ==========================================================================
+  lint-rust:
+    name: lint-rust（fmt + clippy）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  test-l1:
+    name: test-l1（L1 单元）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: L1 单元测试
+        run: cargo test --workspace --lib --bins --all-features
+
+  test-l2:
+    name: test-l2（L2 属性，全量例数）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: L2 属性测试（PROPTEST_CASES=${{ env.PROPTEST_CASES }}）
+        run: |
+          manifests=$(find . -path ./target -prune -o -name Cargo.toml -print | grep -v node_modules || true)
+          ran=0
+          for m in $manifests; do
+            if grep -q 'proptest' "$m"; then
+              cargo test --manifest-path "$m" --all-features -- --nocapture
+              ran=1
+            fi
+          done
+          if [ "$ran" = "0" ]; then
+            echo "::error::未找到任何使用 proptest 的 crate —— L2 属性测试层不存在（收敛性/幂等性无防线）"
+            exit 1
+          fi
+
+  test-l3:
+    name: test-l3（L3 时序回放）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: 确认时序用例库非空
+        run: |
+          n=$(find tests/timeline-scenarios -type f \( -name '*.json' -o -name '*.ndjson' -o -name '*.toml' -o -name '*.yaml' \) 2>/dev/null | wc -l)
+          echo "发现时序用例文件：$n"
+          if [ "$n" -lt 1 ]; then
+            echo "::error::tests/timeline-scenarios 下没有时序用例（缺口 G-13 / G-19）"
+            exit 1
+          fi
+      - name: L3 时序回放
+        run: |
+          if [ -f tests/timeline-scenarios/Cargo.toml ]; then
+            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml --all-features -- --nocapture
+          else
+            cargo test --workspace --test 'timeline*' --all-features -- --nocapture
+          fi
+
+  ui-typecheck:
+    name: ui-typecheck（tsc + vitest）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 安装固定版本 pnpm
+        run: |
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+      - name: 安装依赖
+        run: |
+          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi
+      - name: tsc --noEmit
+        run: pnpm -r --if-present typecheck
+      - name: vitest
+        run: pnpm -r --if-present test
+
+  build-three-targets:
+    name: build-three-targets（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-14, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: cargo build
+        shell: bash
+        run: cargo build --workspace --all-features
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: pnpm build（UI）
+        shell: bash
+        run: |
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi
+          pnpm -r --if-present build
+
+  codegen-consistency:
+    name: codegen-consistency（生成物一致性）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: 校验 proto 定义可编译
+        run: |
+          protoc --proto_path=proto --descriptor_set_out=/tmp/draftlink.pb \
+            proto/draftlink/timeline.proto proto/draftlink/op.proto
+      - name: 生成物与版本一致性校验
+        run: node scripts/check-codegen-consistency.mjs --require-gen
+
+  # ==========================================================================
+  # 二、L4 性能基准与基线对比（劣化 > 5% 报警）
+  # ==========================================================================
+  perf-l4:
+    name: perf-l4（L4 性能基准与基线对比）
+    needs: [build-three-targets]
+    runs-on: [self-hosted, windows, gpu]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 拉取上一基线（私有制品库）
+        # 基线由本 job 上次成功运行产出并上传；阶段 0 尚无基线库（B2 交付物）。
+        # 拉不到基线时脚本会打印明确待办并以 0 退出（"无基线"≠"通过"）。
+        continue-on-error: true
+        run: |
+          mkdir -p perf-artifacts
+          # 真实实现：从私有制品库按 branch=main 拉取 baseline.json
+          # 例：curl -fsSL "$PERF_BASELINE_URL" -o perf-artifacts/baseline.json
+          echo "基线拉取为占位流程：真实制品库地址在 B2 建立基线库后接入（缺口 G-11）"
+
+      - name: 运行 L4 基准并产出 metrics.json
+        run: |
+          if [ -f crates/model/benches/timeline_bench.rs ] || [ -f benches/timeline_bench.rs ]; then
+            cargo bench --workspace --all-features
+          else
+            echo "::warning::未找到基准用例 —— L4 无测可跑（缺口 G-06/G-11）"
+          fi
+          # 真实实现：把基准输出归一化为 scripts/compare-perf.mjs 需要的格式
+          # 必需的指标（与 docs/process/release-checklist.md 1.1 节口径一致）：
+          #   timeline_apply_1000_clips_ms（1000 片段 60fps 的派生/应用耗时）
+          #   projection_export_ms（投影导出耗时）
+          #   sync_roundtrip_p95_ms（同步往返 P95）
+          #   first_frame_remote_ms（远端首帧，B2 门禁：< 2s）
+          if [ ! -f perf-artifacts/metrics.json ]; then
+            echo "::warning::尚未产出 perf-artifacts/metrics.json —— 基准采集器待实现"
+          fi
+
+      - name: 与基线对比（劣化 > ${{ env.PERF_REGRESSION_THRESHOLD }}% 报警）
+        # §4.2 规则 2：性能门禁用对比不用绝对值。
+        # 退出码：0 通过或无基线 / 1 劣化超阈值 / 2 基建故障
+        run: |
+          if [ -f perf-artifacts/metrics.json ]; then
+            node scripts/compare-perf.mjs \
+              --current perf-artifacts/metrics.json \
+              --baseline perf-artifacts/baseline.json \
+              --threshold "$PERF_REGRESSION_THRESHOLD"
+          else
+            echo "::warning::无本次性能数据，跳过对比（阶段 0 预期内）"
+            echo "登记位置：docs/process/known-gaps.md（G-06 媒体管线未实现 / G-11 GPU Runner 不存在）"
+          fi
+
+      - name: 上传性能产物（作为下一晚的候选基线）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-metrics-${{ github.run_id }}
+          path: perf-artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ==========================================================================
+  # 三、L5 三客户端 8 小时长跑（夜间 / 每周；需自托管 GPU Runner）
+  # ==========================================================================
+  longrun-l5:
+    name: longrun-l5（L5 三客户端 8 小时长跑 · ${{ matrix.runner_label }}）
+    needs: [test-l3]
+    # 每周日定时、手动勾选、或主干合并（只跑一小时冒烟版见下）
+    if: >-
+      github.event_name == 'schedule' && github.event.schedule == '0 18 * * 0'
+      || (github.event_name == 'workflow_dispatch' && inputs.run_long_tests)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner_label: windows-gpu
+            runner_labels: [self-hosted, windows, gpu]
+          - os: macos
+            runner_label: macos-gpu
+            runner_labels: [self-hosted, macos, gpu]
+    runs-on: ${{ matrix.runner_labels }}
+    # 8 小时长跑（480 分钟）+ 构建与取证余量 = 540 分钟上限
+    timeout-minutes: 540
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 前置检查（SimClient 与用例库必须存在）
+        shell: bash
+        run: |
+          if [ ! -d tools/simclient/src ] || [ -z "$(find tools/simclient/src -name '*.rs' 2>/dev/null)" ]; then
+            echo "::error::SimClient 尚未实现（tools/simclient/src 下无 Rust 源文件）—— L5 无客户端可跑。"
+            echo "手册 §8：B1 的交付物包含 SimClient。登记位置：docs/process/known-gaps.md 缺口 G-14。"
+            exit 1
+          fi
+          echo "SimClient 源文件存在，继续。"
+
+      - name: 三客户端 8 小时长跑
+        shell: bash
+        run: |
+          echo "启动三客户端 8 小时长跑（${{ matrix.os }}）……"
+          # 真实命令（B1 落地后启用）：
+          #   cargo run -p draftlink-simclient --release -- \
+          #     --clients 3 --hours 8 --room longrun-${{ github.run_id }} \
+          #     --ops-per-minute 120 --artifact-dir ./longrun-artifacts
+          echo "占位：SimClient 与长跑编排尚未实现（缺口 G-14）"
+          echo "长跑期间必须持续观测：内存增长、收敛校验失败次数、同步延迟 P95、投影失败率"
+          # 长跑脚本本身由 tools/simclient 提供；本 workflow 不重复实现
+
+      - name: 收集长跑取证（失败必须可回放，§4.2 规则 4）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: longrun-l5-${{ matrix.runner_label }}-${{ github.run_id }}
+          path: |
+            longrun-artifacts/
+            **/*.ndjson
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ==========================================================================
+  # 四、L6 剪映版本矩阵回归（夜间 / 每周；需自托管 GPU Runner）
+  # ==========================================================================
+  jianying-matrix-l6:
+    name: jianying-matrix-l6（L6 剪映版本矩阵 · 剪映 ${{ matrix.jianying_version }}）
+    needs: [test-l3]
+    if: >-
+      github.event_name == 'schedule' && github.event.schedule == '0 18 * * 0'
+      || (github.event_name == 'workflow_dispatch' && inputs.run_long_tests)
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          # 剪映版本矩阵：版本清单的真值来源是剪映支持矩阵（B3 交付物，缺口 G-23）。
+          # 此处先列两个代表版本，接入真实矩阵后由矩阵文件驱动。
+          - runner_labels: [self-hosted, windows, gpu]
+            jianying_version: "6.0.1.12234"
+          - runner_labels: [self-hosted, macos, gpu]
+            jianying_version: "6.0.1.12234"
+    runs-on: ${{ matrix.runner_labels }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 前置检查（投影器必须存在）
+        shell: bash
+        run: |
+          if [ ! -d crates/jianying/src ] || [ -z "$(find crates/jianying/src -name '*.rs' 2>/dev/null)" ]; then
+            echo "::error::投影器尚未实现（crates/jianying/src 下无 Rust 源文件）—— L6 无投影器可测。"
+            echo "手册 §8：B3 的交付物包含投影契约与剪映支持矩阵。"
+            exit 1
+          fi
+
+      - name: 投影打开矩阵回归
+        shell: bash
+        run: |
+          echo "对剪映 ${{ matrix.jianying_version }} 跑投影打开矩阵……"
+          # 真实命令（B3 落地后启用）：
+          #   cargo run -p draftlink-jianying --release -- \
+          #     --matrix tests/projection-matrix --jianying "${{ matrix.jianying_version }}" \
+          #     --report projection-report-${{ matrix.jianying_version }}.json
+          echo "占位：投影打开矩阵与报告模板尚未实现（缺口 G-23）"
+          echo "回归口径（手册 §5.5）：打开成功率必须 100%；失败必须给出版本差异与降级策略"
+
+      - name: 上传投影打开报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: projection-report-${{ matrix.jianying_version }}-${{ github.run_id }}
+          path: |
+            projection-report-*.json
+            projection-report-*.md
+          if-no-files-found: warn
+          retention-days: 30

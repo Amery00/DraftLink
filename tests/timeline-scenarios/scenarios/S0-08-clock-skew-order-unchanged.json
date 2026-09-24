@@ -1,0 +1,105 @@
+{
+  "id": "S0-08",
+  "title": "三机 wall clock 漂移 ±5 分钟：操作顺序判定仍一致",
+  "source": "WS2-01 / §2",
+  "schema_version": 1,
+  "notes": "三台机器的 wall clock 故意相差 ±5 分钟（bob 快 5 分钟、carol 慢 5 分钟），但顺序判定只由 (lamport, actor, seq) 决定：三人 lamport 全是 1，于是按 actor 字典序决胜，carol 的 OpId (1,\"carol\",1) 最大，其锚点（轨道头部）生效。wall_clock_ms 字段仅记录、不参与任何顺序判定。**顺序推导与一次 expect 修正**：carol 把 c3 移到轨道头部（clip_id 为空串、before=true），c1 自身也锚在轨道头部，两者因此都在 at_head 组；c1 与 c3 之间没有边（锚到轨道端点不引边），组内就绪集按 README §2.3 取决胜键最小者 —— c1 的放置时钟来自初始 OpId (0,__init__,1)，c3 的是 (1,carol,1)，故 c1 先出、c3 紧随；c2 锚在 c1 之后（before=false），不满足 at_head 闭包条件（闭包只收锚在 at_head 成员之前的片段），因此留在 middle，排在最后。最终 [c1, c3, c2]。本条曾把 expect 写成 [c3, c1, c2]（把锚到头部误读成排在所有人前面），已按 README §4 第 4 条改正并在本字段说明原因。",
+  "actors": ["alice", "bob", "carol"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c3",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c2", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "wall_clock_ms": 1700000000000,
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "c3",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "wall_clock_ms": 1700000300000,
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "c3",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "c2", "before": true, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    },
+    {
+      "id": "s3",
+      "actor": "carol",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "wall_clock_ms": 1699999700000,
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "c3",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "", "before": true, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2", "s3"],
+    "bob": ["s3", "s1", "s2"],
+    "carol": ["s2", "s3", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "c3", "c2"] },
+    "assertions": [
+      { "path": "clip.c3.anchor.clip_id", "eq": "" },
+      { "path": "clip.c3.anchor.before", "eq": true },
+      { "path": "order.v1", "eq": ["c1", "c3", "c2"] },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "applied_ops", "eq": 3 },
+      { "actor": "alice", "path": "wall_clock_seen_ms", "eq": 1700000300000 },
+      { "actor": "carol", "path": "wall_clock_seen_ms", "eq": 1700000300000 }
+    ]
+  }
+}

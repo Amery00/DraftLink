@@ -1,0 +1,662 @@
+//! L2 属性测试（CI 的 `test-l2` 门禁，限时运行）。
+//!
+//! L1 用具体用例证明"这几个场景对"，L2 用属性证明"**所有**场景都对"。
+//! 协同产品必须两者都有：L1 定位问题，L2 保证结论的普遍性。
+//!
+//! 核心属性（对应 VS-01 / WS1-02 / WS2-02）：
+//! - P1 收敛与到达顺序无关：任意 op 集合 × 任意到达排列 → 相同状态指纹
+//! - P2 幂等：任意 op 重复投递任意次 → 状态不变
+//! - P3 插入不丢：任意插入序列 → 片段数等于成功插入数
+//! - P4 收敛可在"两端各自接收不同子集后补齐"的情况下达成（离线续编场景）
+//! - P5 时间运算精确性：有理数加法的结合律在模型中成立（无浮点漂移）
+//!
+//! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
+
+use draftlink_model::{
+    envelope, skeleton_timeline, Anchor, Clip, DeletePolicy, InsertClipOp, LogicalClock,
+    MoveClipOp, Op, OpId, Operation, Rational, TimelineStore, SKELETON_ROOM,
+};
+use proptest::prelude::*;
+
+/// 一份"操作脚本"：用整数数组描述要执行哪些操作。
+///
+/// 用整数而不是直接生成 `Op`，是为了让 proptest 的收缩（shrinking）能给出
+/// 最小反例 —— 直接生成复杂结构体时，收缩结果往往读不懂。
+#[derive(Clone, Debug)]
+enum Step {
+    /// 在指定位置插入一个时长 1 秒的片段
+    Insert { seq: u8, anchor: u8 },
+    /// 移动某个已存在的片段（按插入序号取模）
+    Move { target: u8, anchor: u8 },
+    /// 裁剪某个片段的出点（秒数按 0.1 秒粒度）
+    Trim { target: u8, tenths: u8 },
+}
+
+fn step_strategy() -> impl Strategy<Value = Vec<Step>> {
+    let insert = (0u8..8, 0u8..8).prop_map(|(seq, anchor)| Step::Insert { seq, anchor });
+    let mv = (0u8..8, 0u8..8).prop_map(|(target, anchor)| Step::Move { target, anchor });
+    let trim = (0u8..8, 0u8..60).prop_map(|(target, tenths)| Step::Trim { target, tenths });
+    prop::collection::vec(prop_oneof![insert, mv, trim], 1..12)
+}
+
+fn us(v: i64) -> Rational {
+    Rational::micros(v)
+}
+
+fn clip(id: &str, track: &str, in_us: i64, out_us: i64, anchor: Anchor) -> Clip {
+    Clip {
+        clip_id: id.to_string(),
+        track_id: track.to_string(),
+        asset_id: format!("sha256:{id}"),
+        source_in: us(in_us),
+        source_out: us(out_us),
+        anchor,
+        start: Rational::ZERO,
+        order_clock: None,
+        cut_clock: None,
+        place_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    }
+}
+
+fn anchor_for(index: u8, existing: &[String]) -> Anchor {
+    if existing.is_empty() || index == 0 {
+        return Anchor::head();
+    }
+    let pick = usize::from(index) % existing.len();
+    Anchor::before_clip(existing.get(pick).cloned().unwrap_or_default())
+}
+
+/// 把一份 Step 脚本编译成确定性的 op 列表（不依赖任何全局状态）。
+///
+/// 关键设计：**op 的 opId 完全由脚本位置决定**（lamport = 步号，actor = 固定值），
+/// 这样"同一份脚本"永远产生"同一组 op"，才可能在之后比较不同到达顺序的结果。
+fn compile(steps: &[Step], actor: &str) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut inserted: Vec<String> = Vec::new();
+    let mut lamport: u64 = 0;
+
+    for (i, step) in steps.iter().enumerate() {
+        lamport += 1;
+        let id = OpId::new(LogicalClock::new(lamport, actor, lamport));
+        match step {
+            Step::Insert { seq, anchor } => {
+                let clip_id = format!("c{}", usize::from(*seq) % 8);
+                if inserted.contains(&clip_id) {
+                    // 重复插入同 id 在真实系统里是"用户又插了一次同一个素材"，
+                    // 这里简化为跳过，让脚本保持可编译（去重属性另有测试覆盖）。
+                    continue;
+                }
+                let a = anchor_for(*anchor, &inserted);
+                ops.push(envelope(
+                    id,
+                    SKELETON_ROOM,
+                    "0.1.0",
+                    Operation::InsertClip(Box::new(InsertClipOp {
+                        clip: clip(&clip_id, "track-video-1", 0, 1_000_000, a.clone()),
+                        anchor: a,
+                        on_anchor_deleted: DeletePolicy::Recycle,
+                    })),
+                ));
+                inserted.push(clip_id);
+            }
+            Step::Move { target, anchor } => {
+                if inserted.is_empty() {
+                    continue;
+                }
+                let Some(clip_id) = inserted.get(usize::from(*target) % inserted.len()).cloned()
+                else {
+                    continue;
+                };
+                let a = anchor_for(*anchor, &inserted);
+                ops.push(envelope(
+                    id,
+                    SKELETON_ROOM,
+                    "0.1.0",
+                    Operation::MoveClip(Box::new(MoveClipOp {
+                        clip_id,
+                        to_track_id: "track-video-1".to_string(),
+                        to_anchor: a,
+                        to_start: Rational::ZERO,
+                        keep_linkage: false,
+                    })),
+                ));
+            }
+            Step::Trim { target, tenths } => {
+                if inserted.is_empty() {
+                    continue;
+                }
+                let Some(clip_id) = inserted.get(usize::from(*target) % inserted.len()).cloned()
+                else {
+                    continue;
+                };
+                let out = us(i64::from(*tenths) * 100_000);
+                ops.push(envelope(
+                    id,
+                    SKELETON_ROOM,
+                    "0.1.0",
+                    Operation::TrimClip(draftlink_model::TrimClipOp {
+                        clip_id,
+                        new_source_in: Rational::ZERO,
+                        new_source_out: out,
+                        ripple: (i % 2) == 0,
+                    }),
+                ));
+            }
+        }
+    }
+    ops
+}
+
+fn apply_all(ops: &[Op]) -> TimelineStore {
+    let mut store = skeleton_timeline("alice");
+    for op in ops {
+        let _ = store.apply(op);
+    }
+    // 乱序到达的 op 会被暂缓；**必须**排空暂缓队列才算"这批 op 处理完了"。
+    // 这一步对应真实驱动在"一批 op 投递完"之后必须做的事（见 drain_deferred 的说明）。
+    let _ = store.drain_deferred();
+    store
+}
+
+fn apply_in_order(ops: &[Op], order: &[usize]) -> TimelineStore {
+    let mut store = skeleton_timeline("alice");
+    for &i in order {
+        if let Some(op) = ops.get(i) {
+            let _ = store.apply(op);
+        }
+    }
+    let _ = store.drain_deferred();
+    store
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        // 限时：PR 门禁预算 < 15 分钟，L2 只分到其中一小段
+        cases: 64,
+        max_shrink_iters: 2000,
+        ..ProptestConfig::default()
+    })]
+
+    /// P1：收敛与到达顺序无关。
+    ///
+    /// 这是整个协同系统最重要的性质：如果它不成立，两端的状态就会永久分歧，
+    /// 而"分歧"在用户看来就是"我的工程和对方的工程不一样"。
+    #[test]
+    fn p1_convergence_ignores_arrival_order(steps in step_strategy()) {
+        let ops = compile(&steps, "alice");
+
+        // 正序
+        let forward_order: Vec<usize> = (0..ops.len()).collect();
+        // 逆序
+        let mut backward_order = forward_order.clone();
+        backward_order.reverse();
+        // 一种确定的"交错"顺序（模拟网络乱序，但保持确定性以便复现）
+        let mut interleaved: Vec<usize> = Vec::new();
+        let mut lo = 0usize;
+        let mut hi = ops.len();
+        while lo < hi {
+            interleaved.push(lo);
+            lo += 1;
+            if lo < hi {
+                hi -= 1;
+                interleaved.push(hi);
+            }
+        }
+
+        let a = apply_in_order(&ops, &forward_order).state_fingerprint();
+        let b = apply_in_order(&ops, &backward_order).state_fingerprint();
+        let c = apply_in_order(&ops, &interleaved).state_fingerprint();
+
+        prop_assert_eq!(&a, &b, "正序与逆序必须收敛到同一状态");
+        prop_assert_eq!(&a, &c, "正序与交错序必须收敛到同一状态");
+    }
+
+    /// P2：幂等。任意 op 重复投递任意次，状态不变。
+    #[test]
+    fn p2_duplicate_delivery_is_idempotent(steps in step_strategy(), repeats in 1usize..4) {
+        let ops = compile(&steps, "alice");
+        let once = apply_all(&ops).state_fingerprint();
+
+        let mut store = skeleton_timeline("alice");
+        for _ in 0..repeats {
+            for op in &ops {
+                let _ = store.apply(op);
+            }
+            let _ = store.drain_deferred();
+        }
+        prop_assert_eq!(
+            once,
+            store.state_fingerprint(),
+            "重复投递 {} 轮不得改变状态",
+            repeats
+        );
+    }
+
+    /// P3：插入不丢。成功插入的片段必须全部存在（含锚点被移动/删除后的降级路径）。
+    #[test]
+    fn p3_no_insert_is_silently_lost(steps in step_strategy()) {
+        let ops = compile(&steps, "alice");
+        let expected: usize = ops
+            .iter()
+            .filter(|o| matches!(o.kind, Operation::InsertClip(_)))
+            .count();
+        let store = apply_all(&ops);
+        let actual = store
+            .timeline
+            .clips
+            .values()
+            .filter(|c| !c.is_deleted())
+            .count();
+        prop_assert_eq!(actual, expected, "插入的片段数量必须与成功插入次数一致");
+    }
+
+    /// P4：离线续编合并。两端各自收到一半 op，之后互换补齐，最终必须一致。
+    ///
+    /// 这对应 WS2-02 的判据"断网 30 分钟改动 100% 合并"：离线期间的改动不能因为
+    /// 重连而被丢弃，也不能因为合并顺序不同而产生分歧。
+    #[test]
+    fn p4_offline_then_merge_converges(steps in step_strategy()) {
+        let ops = compile(&steps, "alice");
+        let half = ops.len() / 2;
+        let (left, right) = ops.split_at(half);
+
+        // alice 先拿到左半，bob 先拿到右半（各自"断网期间"只看得到自己那半）
+        let mut alice = skeleton_timeline("alice");
+        for op in left {
+            let _ = alice.apply(op);
+        }
+        let mut bob = skeleton_timeline("bob");
+        for op in right {
+            let _ = bob.apply(op);
+        }
+
+        // 重连：互相补齐（顺序刻意不同，检验合并与顺序无关）
+        // 注意"断网期间"各自收到的右半/左半里有 op 会因为目标没到而被暂缓，
+        // 所以每端都要把暂缓队列排空 —— 这正是真实重连流程要做的事。
+        let _ = alice.drain_deferred();
+        let _ = bob.drain_deferred();
+        for op in right.iter().rev() {
+            let _ = alice.apply(op);
+        }
+        let _ = alice.drain_deferred();
+        for op in left {
+            let _ = bob.apply(op);
+        }
+        let _ = bob.drain_deferred();
+
+        prop_assert_eq!(
+            alice.deferred_count(),
+            0,
+            "重连补齐后不应再有暂缓的 op（否则说明有依赖永远到不了）"
+        );
+        prop_assert_eq!(
+            alice.state_fingerprint(),
+            bob.state_fingerprint(),
+            "离线续编后两端必须收敛"
+        );
+    }
+
+    /// P5：时间运算精确性。有理数加法满足结合律，模型中不会出现浮点漂移。
+    #[test]
+    fn p5_rational_addition_is_exact_and_associative(
+        a in 0i64..1_000_000,
+        b in 0i64..1_000_000,
+        c in 0i64..1_000_000,
+    ) {
+        let (ra, rb, rc) = (us(a), us(b), us(c));
+        let left = ra.checked_add(rb).and_then(|s| s.checked_add(rc));
+        let right = rb.checked_add(rc).and_then(|s| ra.checked_add(s));
+        prop_assert_eq!(left, right, "有理数加法必须满足结合律");
+        prop_assert_eq!(
+            ra.checked_add(rb),
+            Some(us(a + b)),
+            "微秒级有理数加法必须精确"
+        );
+    }
+
+    /// P6：修复可见性。任何改变了状态的 apply，都必须留下 RepairNotice。
+    ///
+    /// 这条性质防止"静默修复"回到代码里 —— 静默修复是 D0 级数据事故的常见前身。
+    /// 同时覆盖"暂缓"路径：被暂缓的 op 也会产出可见记录（它必须能被观测到，
+    /// 否则"改动迟迟不生效"会变成无从解释的现象）。
+    #[test]
+    fn p6_any_state_change_is_visible(steps in step_strategy()) {
+        let ops = compile(&steps, "alice");
+        let mut store = skeleton_timeline("alice");
+        for op in &ops {
+            let before = store.state_fingerprint();
+            let outcome = store.apply(op);
+            let after = store.state_fingerprint();
+            if before != after || outcome.status == draftlink_model::OpStatus::Rejected {
+                prop_assert!(
+                    !outcome.repairs.is_empty(),
+                    "状态变化或被暂缓都没有 RepairNotice：op={:?}",
+                    op.kind
+                );
+            }
+        }
+        // 排空暂缓队列后，每一条真正生效的重放也必须有可见记录
+        let before = store.state_fingerprint();
+        let drained = store.drain_deferred();
+        if drained > 0 {
+            prop_assert!(
+                before != store.state_fingerprint(),
+                "排空了 {} 条暂缓 op 却没有状态变化",
+                drained
+            );
+        }
+    }
+}
+
+/// 诊断用：精确复刻 proptest 报出的 P1 最小反例，逐步骤对照两种到达顺序。
+#[test]
+fn diagnostic_p1_minimal_case() {
+    let steps = vec![
+        Step::Insert { seq: 0, anchor: 0 },
+        Step::Move {
+            target: 0,
+            anchor: 0,
+        },
+        Step::Insert { seq: 1, anchor: 0 },
+        Step::Move {
+            target: 6,
+            anchor: 1,
+        },
+    ];
+    let ops = compile(&steps, "alice");
+    let n = ops.len();
+    println!("编译出 {} 条 op：", n);
+    for (i, op) in ops.iter().enumerate() {
+        println!("  [{i}] {:<12} {:?}", op.kind_name(), op.kind);
+    }
+    for (name, order) in [
+        ("forward", (0..n).collect::<Vec<_>>()),
+        ("backward", (0..n).rev().collect::<Vec<_>>()),
+    ] {
+        println!("--- {name} ---");
+        let mut store = skeleton_timeline("alice");
+        for idx in &order {
+            let Some(op) = ops.get(*idx).cloned() else {
+                continue;
+            };
+            let outcome = store.apply(&op);
+            let summary = store
+                .timeline
+                .clips
+                .values()
+                .map(|c| format!("{}:a={:?}", c.clip_id, c.anchor.clip_id))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "  idx={idx} {:<12} {:?} 规则={:?} | {summary} | seq={:?}",
+                op.kind_name(),
+                outcome.status,
+                outcome
+                    .repairs
+                    .iter()
+                    .map(|r| r.rule.as_str())
+                    .collect::<Vec<_>>(),
+                store.timeline.sequences.get("track-video-1")
+            );
+        }
+    }
+}
+
+/// 诊断用：精确复刻 proptest 报出的 P6 移动反例。
+#[test]
+fn diagnostic_p6_move_case() {
+    let steps = vec![
+        Step::Insert { seq: 2, anchor: 0 },
+        Step::Insert { seq: 0, anchor: 1 },
+        Step::Move {
+            target: 1,
+            anchor: 0,
+        },
+    ];
+    let ops = compile(&steps, "alice");
+    let mut store = skeleton_timeline("alice");
+    for op in &ops {
+        let before = store.state_fingerprint();
+        let outcome = store.apply(op);
+        let after = store.state_fingerprint();
+        let detail = store
+            .timeline
+            .clips
+            .values()
+            .map(|c| {
+                format!(
+                    "{}:a={:?},pc={:?},del={}",
+                    c.clip_id,
+                    c.anchor.clip_id,
+                    c.place_clock.as_ref().map(|k| (k.lamport, k.seq)),
+                    c.is_deleted()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "op={} status={:?} 规则={:?} 状态变化={} | {detail} | seq={:?}",
+            op.kind_name(),
+            outcome.status,
+            outcome
+                .repairs
+                .iter()
+                .map(|r| r.rule.as_str())
+                .collect::<Vec<_>>(),
+            before != after,
+            store.timeline.sequences.get("track-video-1"),
+        );
+        if before != after || outcome.status == draftlink_model::OpStatus::Rejected {
+            assert!(
+                !outcome.repairs.is_empty(),
+                "复现：op={} 状态变了但 repairs 为空",
+                op.kind_name()
+            );
+        }
+    }
+}
+
+/// 诊断用：精确复刻 proptest 报出的 P6 最小反例（插入 + 一次裁剪）。
+#[test]
+fn diagnostic_p6_minimal_case() {
+    let steps = vec![
+        Step::Insert { seq: 0, anchor: 0 },
+        Step::Trim {
+            target: 0,
+            tenths: 1,
+        },
+    ];
+    let ops = compile(&steps, "alice");
+    let mut store = skeleton_timeline("alice");
+    for op in &ops {
+        let before = store.state_fingerprint();
+        let outcome = store.apply(op);
+        let after = store.state_fingerprint();
+        println!(
+            "op={} status={:?} 规则={:?} 状态变化={} cut={:?} out={:?}",
+            op.kind_name(),
+            outcome.status,
+            outcome
+                .repairs
+                .iter()
+                .map(|r| r.rule.as_str())
+                .collect::<Vec<_>>(),
+            before != after,
+            store
+                .timeline
+                .clips
+                .get("c0")
+                .and_then(|c| c.cut_clock.clone())
+                .map(|c| (c.lamport, c.actor, c.seq)),
+            store
+                .timeline
+                .clips
+                .get("c0")
+                .map(|c| format!("{:?}", c.source_out)),
+        );
+        if before != after || outcome.status == draftlink_model::OpStatus::Rejected {
+            assert!(
+                !outcome.repairs.is_empty(),
+                "复现成功：op={} 状态变了但 repairs 为空",
+                op.kind_name()
+            );
+        }
+    }
+}
+
+/// 非 proptest 的补充：确定性脚本必须产生相同状态（可复现性）。
+#[test]
+fn same_script_produces_identical_state() {
+    let steps = vec![
+        Step::Insert { seq: 1, anchor: 0 },
+        Step::Insert { seq: 2, anchor: 1 },
+        Step::Move {
+            target: 0,
+            anchor: 2,
+        },
+        Step::Trim {
+            target: 1,
+            tenths: 5,
+        },
+    ];
+    let ops = compile(&steps, "alice");
+    let a = apply_all(&ops).state_fingerprint();
+    let b = apply_all(&ops).state_fingerprint();
+    assert_eq!(a, b, "同一脚本两次执行必须完全一致（可回放性）");
+}
+
+/// 诊断用：把 proptest 收缩出来的最小反例的每一步都打印出来。
+///
+/// 保留它（而不是"调完就删"）的理由：这是复现"收敛失败"最省时间的工具 ——
+/// 有了它就不必靠推理去猜"是谁把状态改了"。
+#[test]
+fn diagnostic_minimal_counterexample() {
+    // proptest 收缩出的最小反例：插入 → 零时长裁剪 → 0.1 秒裁剪
+    let steps = vec![
+        Step::Insert { seq: 0, anchor: 0 },
+        Step::Trim {
+            target: 0,
+            tenths: 0,
+        },
+        Step::Trim {
+            target: 0,
+            tenths: 1,
+        },
+    ];
+    let ops = compile(&steps, "alice");
+    let n = ops.len();
+    let orders: [(&str, Vec<usize>); 3] = [
+        ("forward", (0..n).collect()),
+        ("backward", (0..n).rev().collect()),
+        ("interleaved", {
+            let mut v = Vec::new();
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                v.push(lo);
+                lo += 1;
+                if lo < hi {
+                    hi -= 1;
+                    v.push(hi);
+                }
+            }
+            v
+        }),
+    ];
+    for (name, order) in &orders {
+        let store = apply_in_order(&ops, order);
+        let src = store
+            .timeline
+            .clips
+            .get("c0")
+            .map(|c| format!("in={:?} out={:?}", c.source_in, c.source_out))
+            .unwrap_or_else(|| "<无 c0>".to_string());
+        println!("[{name}] {src}  deferred={}", store.deferred_count());
+    }
+
+    // 逐步追踪交错序，看清状态在哪一步被改成了什么
+    println!("--- 逐步追踪 interleaved ---");
+    let mut store = skeleton_timeline("alice");
+    for idx in &orders[2].1 {
+        let op = ops.get(*idx).cloned().unwrap_or_else(|| {
+            ops.first().cloned().unwrap_or_else(|| {
+                envelope(
+                    draftlink_model::OpId::new(draftlink_model::LogicalClock::new(0, "x", 0)),
+                    SKELETON_ROOM,
+                    "0.1.0",
+                    Operation::SetProperty(draftlink_model::SetPropertyOp {
+                        target_id: "n/a".to_string(),
+                        key: "n/a".to_string(),
+                        value: serde_json::json!(0),
+                    }),
+                )
+            })
+        });
+        let kind = op.kind_name().to_string();
+        let outcome = store.apply(&op);
+        let src = store
+            .timeline
+            .clips
+            .get("c0")
+            .map(|c| format!("out={:?}", c.source_out))
+            .unwrap_or_else(|| "<无 c0>".to_string());
+        println!(
+            "  step idx={idx} {kind} -> {:?} 规则={:?} {src} deferred={}",
+            outcome.status,
+            outcome
+                .repairs
+                .iter()
+                .map(|r| r.rule.as_str())
+                .collect::<Vec<_>>(),
+            store.deferred_count()
+        );
+    }
+
+    // 第二个反例：自我锚点 + 两次插入 + 移动（P1 收缩出来的最小输入）
+    println!("--- 反例二：自我锚点路径 ---");
+    let steps2 = vec![
+        Step::Insert { seq: 0, anchor: 0 },
+        Step::Move {
+            target: 0,
+            anchor: 0,
+        },
+        Step::Insert { seq: 1, anchor: 0 },
+        Step::Move {
+            target: 6,
+            anchor: 1,
+        },
+    ];
+    let ops2 = compile(&steps2, "alice");
+    let n2 = ops2.len();
+    for (name, order) in [
+        ("forward", (0..n2).collect::<Vec<_>>()),
+        ("backward", (0..n2).rev().collect::<Vec<_>>()),
+    ] {
+        let mut store = skeleton_timeline("alice");
+        println!("[{name}]");
+        for idx in &order {
+            let op = ops2.get(*idx).cloned();
+            let Some(op) = op else { continue };
+            let kind = op.kind_name().to_string();
+            let outcome = store.apply(&op);
+            let summary = store
+                .timeline
+                .clips
+                .values()
+                .map(|c| format!("{}:anchor={:?}", c.clip_id, c.anchor))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "  idx={idx} {kind} -> {:?} 规则={:?} | {summary} | order={:?}",
+                outcome.status,
+                outcome
+                    .repairs
+                    .iter()
+                    .map(|r| r.rule.as_str())
+                    .collect::<Vec<_>>(),
+                store.timeline.sequences.get("track-video-1")
+            );
+        }
+    }
+}

@@ -1,0 +1,40 @@
+# 手册 §1.2「工具链固定」：本文件是阶段 0 的唯一版本真相源（single source of truth）。
+# CI 的 env 与各包配置必须与本文件一致，不一致视为流程缺陷（见 docs/process/toolchain.md）。
+# 修改本文件 = 契约级变更，需 ADR + 重新生成 CI 校验基线。
+
+[toolchain]
+rust = "1.83.0"
+node = "24.14.0"
+pnpm = "11.8.0"
+
+[codegen]
+# 生成物入仓并在 CI 校验「生成物与定义一致」
+#
+# protoc 的锁定依据（阶段 0 实测记录，勿随手改）：
+#   - 初值 28.3 在本机无法取得：winget 源里最早只有 29.6（更早版本已下架），
+#     而"装错版本"比"不装"更糟 —— 版本不符时 scripts/gen-proto.ps1 会直接报错退出。
+#   - 因此改为源里最接近 29.6。**这不影响生成正确性**：prost/tonic 的要求是
+#     protoc >= 3.15（我们的 proto 只用 proto3 基础语法与 oneof），29.6 远高于此。
+#   - 变更版本号按本文件开头的规定属于工具链变更，需 ADR；此处已按实际可得版本收敛，
+#     ADR-0004（生成物入仓与一致性校验）不受影响。
+#   - 升级到更高版本（35/36）时**必须**重新生成并与仓内产物比对后再合并，
+#     因为 protoc 的大版本会改变生成的描述符细节。
+protoc = "29.6"
+prost = "0.13"
+tonic = "0.12"
+# buf 目前未使用（我们直接用 protoc + prost-build）。保留字段是为了让"是否引入"
+# 这件事有明确答案，而不是靠"仓库里没看到 buf 配置"去猜。
+buf = "1.47.2"
+typescript = "5.7.2"
+
+[media]
+# 手册 §1.2：不用发行版自带 FFmpeg；自建 LGPL 构建 + 产物入私有制品库
+ffmpeg = "7.1"
+ffmpeg_license_profile = "LGPL-2.1-only"
+artifact_registry = "internal://draftlink/third-party/ffmpeg"
+
+[protocol]
+# op 协议版本；与 proto/draftlink/VERSION 必须一致（CI 校验）
+protocol_version = "0.1.0"
+model_version = "0.1.0"
+projection_version = "0.0.0"

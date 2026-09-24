@@ -1,0 +1,64 @@
+{
+  "id": "S1-03",
+  "title": "属性并发写：LWW 按逻辑时钟全序决胜（含乱序到达）",
+  "source": "WS1-06 / §1.2",
+  "schema_version": 1,
+  "notes": "alice 与 bob 并发写同一个属性 opacity，lamport 都是 1，于是按 actor 字典序决胜：(1,\"bob\",1) > (1,\"alice\",1)，bob 的值赢。关键点：**两端到达顺序相反，结果必须相同** —— 若实现成『最后到达者赢』，alice 端会得到 bob 的值、bob 端会得到 alice 的值，两端永久分歧（这正是 §5.2 意义上的静默覆盖）。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "opacity",
+        "value_json": "\"70\""
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "opacity",
+        "value_json": "\"30\""
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.c1.property.opacity", "eq": "30" },
+      { "actor": "alice", "path": "clip.c1.property.opacity", "eq": "30" },
+      { "actor": "bob", "path": "clip.c1.property.opacity", "eq": "30" },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "repair.property_lww_overwrite", "gte": 1 }
+    ]
+  }
+}

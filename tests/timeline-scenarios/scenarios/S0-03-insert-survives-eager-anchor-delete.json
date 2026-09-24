@@ -1,0 +1,89 @@
+{
+  "id": "S0-03",
+  "title": "锚点片段被并发 eager 删除后插入仍不丢：回溯 fallback_anchor",
+  "source": "WS1-02 / §1.2",
+  "schema_version": 1,
+  "notes": "c2 被 eager 删除后锚点不可解析，cNew 沿 fallback_anchor 回溯到 c3、沿用 before=false 偏向，因此落在 c3 之后。插入绝不丢失。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c3",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c2", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "c2",
+        "policy": "eager",
+        "recycle_window_ms": 0
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cNew",
+          "track_id": "v1",
+          "asset_id": "asset-c",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 600, "den": 1 },
+          "anchor": { "clip_id": "c2", "before": false, "fallback_anchor": "c3" }
+        },
+        "on_anchor_deleted": "eager"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "c3", "cNew"] },
+    "assertions": [
+      { "path": "resolved.cNew.via", "eq": "fallback" },
+      { "path": "resolved.cNew.target", "eq": "c3" },
+      { "path": "resolved.cNew.before", "eq": false },
+      { "path": "clip.c2.deleted", "eq": true },
+      { "path": "clip.cNew.deleted", "eq": false },
+      { "path": "order.v1", "eq": ["c1", "c3", "cNew"] },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "applied_ops", "eq": 2 }
+    ]
+  }
+}

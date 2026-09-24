@@ -1,0 +1,81 @@
+# DraftLink · CODEOWNERS（手册 §1.3 仓库治理）
+#
+# ┌────────────────────────────────────────────────────────────────────────┐
+# │ 占位团队名需在仓库创建后替换为真实 team。                              │
+# │ 本文件里的 @draftlink/... 全部是占位名，GitHub 上没有对应 team 时     │
+# │ 分支保护会「静默不请求评审」—— 这是最危险的失效模式（规则看起来存在， │
+# │ 实际没人被要求批准）。仓库创建后必须执行一次替换核对：                 │
+# │   1. 在 GitHub 组织下建同名 team：kernel / protocol / media /          │
+# │      timeline-scenarios / architecture / platform / client / jianying /│
+# │      quality / release / devops，并把成员加进去；                     │
+# │   2. 用 `grep -n "@draftlink/" .github/CODEOWNERS` 逐条核对每个 team   │
+# │      真实存在；                                                       │
+# │   3. 在分支保护里打开「Require review from Code Owners」，否则本文件   │
+# │      只是注释，不产生任何门禁效果。                                   │
+# └────────────────────────────────────────────────────────────────────────┘
+#
+# 规则语义提醒：GitHub 对同一文件取「最后一个匹配的规则」，不是最具体的规则。
+# 因此本文件按「范围由宽到窄」书写，越靠下的规则优先级越高。
+
+# ---------------------------------------------------------------------------
+# 默认兜底：未被下面任何规则命中的路径
+# ---------------------------------------------------------------------------
+*                                   @draftlink/platform
+
+# ---------------------------------------------------------------------------
+# 安全关键路径（放在最上方组，便于审查者一眼看到；真正生效靠下方精确规则）
+# ---------------------------------------------------------------------------
+# 核心数据模型 + CRDT 集成：丢数据与不收敛的高发区（D0 相关，手册 §5.2）
+/crates/model/                      @draftlink/kernel @draftlink/architecture
+/crates/crdt/                       @draftlink/kernel @draftlink/architecture
+
+# 契约定义：任何字段增删改必须先走契约变更单（手册 §3、§10 硬规矩 1）
+/proto/                             @draftlink/protocol @draftlink/kernel
+/docs/contracts/                    @draftlink/protocol @draftlink/kernel
+
+# 媒体管线：FFmpeg 管线、哈希、波形、缩略图；哈希错 = 成片不可复现
+/crates/media/                      @draftlink/media @draftlink/quality
+
+# 确定性时序用例库：线上缺陷的永久用例归宿（手册 §5.1）
+/tests/timeline-scenarios/          @draftlink/timeline-scenarios @draftlink/kernel @draftlink/quality
+
+# 架构决策记录：ADR 一经 accepted 即为约束，需架构 owner 把关
+/docs/adr/                          @draftlink/architecture @draftlink/protocol
+
+# ---------------------------------------------------------------------------
+# 其余子系统
+# ---------------------------------------------------------------------------
+# 剪映投影映射：投影契约与支持矩阵在此（B3 重点）
+/crates/jianying/                   @draftlink/jianying @draftlink/protocol
+
+# 协同运行时：传输、房间、逻辑时钟、离线合并
+/crates/sync/                       @draftlink/kernel @draftlink/protocol
+
+# 服务端：房间、权限、审计、存储
+/crates/server/                     @draftlink/platform @draftlink/kernel
+
+# 客户端外壳与 IPC 边界
+/apps/desktop/                      @draftlink/client @draftlink/kernel
+
+# UI：1 人评审即可（手册 §2 第 7 步）
+/packages/ui/                       @draftlink/client
+
+# SimClient：无头测试机器人，复用 crates/model 与 crates/sync
+/tools/simclient/                   @draftlink/quality @draftlink/kernel
+
+# ---------------------------------------------------------------------------
+# 工具链与流程资产：改这些会改变所有人的构建结果或门禁行为
+# ---------------------------------------------------------------------------
+/versions.lock.toml                 @draftlink/devops @draftlink/architecture
+/rust-toolchain.toml                @draftlink/devops @draftlink/architecture
+/toolchain.versions.json            @draftlink/devops @draftlink/architecture
+/.node-version                      @draftlink/devops
+/.npmrc                             @draftlink/devops
+/pnpm-workspace.yaml                @draftlink/devops
+/Cargo.toml                         @draftlink/devops @draftlink/architecture
+/Cargo.lock                         @draftlink/devops @draftlink/architecture
+/scripts/                           @draftlink/devops @draftlink/quality
+/.github/workflows/                 @draftlink/devops @draftlink/release
+/.github/dependabot.yml             @draftlink/devops
+/.github/CODEOWNERS                 @draftlink/architecture @draftlink/devops
+/docs/process/                      @draftlink/quality @draftlink/release

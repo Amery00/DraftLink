@@ -1,0 +1,52 @@
+{
+  "id": "S1-02",
+  "title": "裁剪夹取：零时长被夹到 1 帧，且夹取必须可见",
+  "source": "§1.2 / WS1-01",
+  "schema_version": 1,
+  "notes": "对 c1 做一次 in==out 的裁剪（零时长）。规则「零/负时长 → 1 帧」必须夹取。工程默认帧率是 29.97（30000/1001 帧/秒），因此 1 帧 = 1e6 ÷ (30000/1001) = 100100/3 微秒 —— 除不尽，这正是时间量必须用有理数而不是整数微秒的原因（ADR-0006）。夹取把 out 设成 in + 1 帧 = 500 + 100100/3 = 101600/3 微秒。夹取**必须**产出可见修复 zero_duration_to_one_frame：静默修好会让用户看到成片时长变了却不知道为什么。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "trim_clip",
+        "clip_id": "c1",
+        "new_source_in": { "num": 500, "den": 1 },
+        "new_source_out": { "num": 500, "den": 1 },
+        "ripple": false
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1"],
+    "bob": ["s1"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.c1.deleted", "eq": false },
+      { "path": "clip.c1.source_in", "eq": { "num": 500, "den": 1 } },
+      { "path": "clip.c1.source_out", "eq": { "num": 101600, "den": 3 } },
+      { "path": "applied_ops", "eq": 1 },
+      { "path": "repair.zero_duration_to_one_frame", "gte": 1 }
+    ]
+  }
+}

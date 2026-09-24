@@ -1,0 +1,404 @@
+# ============================================================================
+# DraftLink · PR 门禁（手册 §4.1 触发矩阵第一行 / §4.2 门禁规则）
+# ============================================================================
+# 触发：pull_request（含推送到已有 PR 分支）
+#
+# 门禁内容（严格对齐 §4.1「PR」行）：
+#   L1 单元 + L2 属性（限时）+ L3 时序回放 + 三端构建 + 生成物一致性校验
+#
+# ⏱ 总预算 **< 15 分钟**（§4.1 时长预算）。
+#   **超时即视为流程缺陷，必须优化** —— 不是"慢"，是缺陷。
+#   原因：门禁变慢会直接诱发"先合并再说"，而带病主干会让后续所有并发测试的
+#   结论失去意义（§10 硬规矩 2）。因此每个 job 都设 timeout-minutes 作为硬顶，
+#   预算被击穿时会**显式失败**而不是无限等待。
+#
+# 📌 与 scripts/ 的对应关系（不要引用不存在的脚本）：
+#   · scripts/check-codegen-consistency.mjs  ← codegen-consistency / pr-policy
+#   · scripts/check-pr-template.mjs          ← pr-policy
+#   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
+#     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
+#
+# ⚠️ 阶段 0 现实（见 docs/process/known-gaps.md，不要把这些红当成"代码写错了"）：
+#   · G-08：Cargo.toml 声明的 crates/proto 与 apps/desktop/src-tauri 目录尚不存在
+#           → Rust 与三端构建 job 会红，直到骨架补齐。这是**登记过的缺口**，不是本文件缺陷。
+#   · G-04：packages/ui 无 node_modules 且本机无网络 → ui-typecheck 首次运行结果未知。
+#   · G-13：tests/timeline-scenarios/scenarios/ 为空 → test-l3 会以"用例库为空"失败。
+#           这是**故意设计**：空用例库不允许被当作通过（§4.2 规则 4 测试必须可复现）。
+#   · G-09：尚无 Cargo.lock → 不使用 --locked；补入仓后应逐步加上以固定依赖版本。
+# ============================================================================
+
+name: PR 门禁
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+# 同一 PR 的新推送取消上一次运行，避免排队击穿 15 分钟预算
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# 最小权限：门禁只需要读代码与读 PR 描述
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  # 工具链版本的真值在 versions.lock.toml（手册 §1.2 唯一版本真相源）；
+  # 此处与它保持一致，不一致会被 codegen-consistency job 抓出来。
+  RUST_VERSION: "1.83.0"
+  NODE_VERSION: "24.14.0"
+  PNPM_VERSION: "11.8.0"
+  PROTOC_VERSION: "28.3"
+  # L2 属性测试在 PR 阶段限时/限例数（§4.1「L2 属性（限时）」）
+  PROPTEST_CASES: "64"
+  CARGO_TERM_COLOR: always
+  # 让 proptest 失败时输出可回放的事件日志（§4.2 规则 4）
+  PROPTEST_MAX_SHRINK_ITERS: "4096"
+
+jobs:
+  # --------------------------------------------------------------------------
+  # 1) lint-rust：fmt --check + clippy -D warnings
+  # --------------------------------------------------------------------------
+  lint-rust:
+    name: lint-rust（fmt + clippy）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-lint-${{ env.RUST_VERSION }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-lint-${{ env.RUST_VERSION }}-
+
+      - name: 检查 workspace 骨架完整性（缺口 G-08 的前置提示）
+        run: |
+          missing=0
+          for d in crates/proto crates/model crates/crdt crates/media crates/jianying crates/sync crates/server apps/desktop/src-tauri tools/simclient; do
+            if [ ! -d "$d" ]; then
+              echo "::error file=Cargo.toml::Cargo.toml 声明的 workspace 成员目录不存在：$d（见 docs/process/known-gaps.md 缺口 G-08）"
+              missing=1
+            fi
+          done
+          if [ "$missing" = "1" ]; then
+            echo "骨架未补齐：cargo 无法运行。请先按 docs/process/known-gaps.md 关闭 G-08。"
+            exit 1
+          fi
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        # clippy 配置在根 Cargo.toml 的 [workspace.lints.clippy]：
+        # unwrap_used / expect_used / panic / todo / unimplemented / float_arithmetic 均为 deny
+        # —— 协同内核里 panic 与浮点进入模型都是潜在数据事故（§5.2 D0）
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  # --------------------------------------------------------------------------
+  # 2) test-l1：L1 单元测试
+  # --------------------------------------------------------------------------
+  test-l1:
+    name: test-l1（L1 单元）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-l1-${{ env.RUST_VERSION }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-l1-${{ env.RUST_VERSION }}-
+
+      - name: L1 单元测试（--workspace --lib --bins）
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            echo "::error::缺少根 Cargo.toml"; exit 1
+          fi
+          cargo test --workspace --lib --bins --all-features
+
+  # --------------------------------------------------------------------------
+  # 3) test-l2：L2 属性测试（限时 / 限例数）
+  # --------------------------------------------------------------------------
+  test-l2:
+    name: test-l2（L2 属性，限时）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-l2-${{ env.RUST_VERSION }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-l2-${{ env.RUST_VERSION }}-
+
+      - name: L2 属性测试（收敛性 / 幂等性 / 合法性）
+        # 覆盖的核心契约不变量（proto/draftlink/op.proto 头部设计约束）：
+        #   1. op 幂等：同一 opId 重复投递只生效一次
+        #   2. op 可乱序：收敛结果与到达顺序无关
+        # PROPTEST_CASES=64 为 PR 阶段限例数；nightly 跑全量。
+        # 任一失败必须能输出可回放的事件日志（§4.2 规则 4），否则视为测试基建缺陷。
+        run: |
+          manifests=$(find . -path ./target -prune -o -name Cargo.toml -print | grep -v node_modules || true)
+          ran=0
+          for m in $manifests; do
+            if grep -q 'proptest' "$m"; then
+              echo "::group::proptest in $m"
+              cargo test --manifest-path "$m" --all-features -- --nocapture
+              echo "::endgroup::"
+              ran=1
+            fi
+          done
+          if [ "$ran" = "0" ]; then
+            echo "::error::未找到任何使用 proptest 的 crate —— L2 属性测试层当前不存在。"
+            echo "L2 是收敛性/幂等性的唯一防线（手册 §4.1、§4.2 规则 4）。"
+            echo "登记位置：docs/process/known-gaps.md"
+            exit 1
+          fi
+
+  # --------------------------------------------------------------------------
+  # 4) test-l3：L3 时序回放（tests/timeline-scenarios）
+  # --------------------------------------------------------------------------
+  test-l3:
+    name: test-l3（L3 时序回放）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-l3-${{ env.RUST_VERSION }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-l3-${{ env.RUST_VERSION }}-
+
+      - name: 确认时序用例库非空（空库不允许被当作通过）
+        run: |
+          n=$(find tests/timeline-scenarios -type f \( -name '*.json' -o -name '*.ndjson' -o -name '*.toml' -o -name '*.yaml' \) 2>/dev/null | wc -l)
+          echo "发现时序用例文件：$n"
+          if [ "$n" -lt 1 ]; then
+            echo "::error::tests/timeline-scenarios 下没有任何时序用例 —— L3 门禁没有内容可跑。"
+            echo "手册 §5.1：每个真实缺陷的修复必须附带一条可回放的时序用例。"
+            echo "手册 §8：B1 的交付物包含 20+ 时序用例。"
+            echo "登记位置：docs/process/known-gaps.md 缺口 G-13 / G-19（时序用例模板）"
+            exit 1
+          fi
+
+      - name: L3 时序回放
+        # 确定性回放：每个场景必须给出固定起始状态 + 事件序列 + 期望结果。
+        # 时序测试失败必须能输出可回放的事件日志；随手重跑才过 = 测试基建缺陷（§4.2 规则 4）。
+        run: |
+          if [ -f tests/timeline-scenarios/Cargo.toml ]; then
+            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml --all-features -- --nocapture
+          else
+            cargo test --workspace --test 'timeline*' --all-features -- --nocapture
+          fi
+
+  # --------------------------------------------------------------------------
+  # 5) ui-typecheck：tsc --noEmit + vitest
+  # --------------------------------------------------------------------------
+  ui-typecheck:
+    name: ui-typecheck（tsc + vitest）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 安装固定版本 pnpm
+        run: |
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          pnpm --version
+
+      - name: 缓存 pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/.pnpm-store
+          key: ${{ runner.os }}-pnpm-${{ env.PNPM_VERSION }}-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-${{ env.PNPM_VERSION }}-
+
+      - name: 安装依赖
+        # pnpm-lock.yaml 尚未入仓时用非 frozen 安装；入仓后应改为 --frozen-lockfile
+        # （手册 §1.2：UI 可复现构建）。.npmrc 已设 engine-strict + save-exact。
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            echo "::warning::pnpm-lock.yaml 尚未入仓，使用非 frozen 安装；依赖不完全可复现（见 docs/process/known-gaps.md）"
+            pnpm install
+          fi
+
+      - name: tsc --noEmit
+        run: pnpm -r --if-present typecheck
+
+      - name: vitest
+        run: pnpm -r --if-present test
+
+  # --------------------------------------------------------------------------
+  # 6) build-three-targets：Windows / macOS / Linux 三端构建
+  # --------------------------------------------------------------------------
+  build-three-targets:
+    name: build-three-targets（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-14, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-build-${{ env.RUST_VERSION }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-${{ env.RUST_VERSION }}-
+
+      - name: cargo build（三端一致）
+        shell: bash
+        run: |
+          # 三端构建必须一致（手册 §1.2）。rust-toolchain.toml 固定 targets：
+          # x86_64-pc-windows-msvc / aarch64-apple-darwin / x86_64-unknown-linux-gnu
+          if [ ! -f Cargo.toml ]; then
+            echo "::error::缺少根 Cargo.toml"; exit 1
+          fi
+          cargo build --workspace --all-features
+
+      - name: 安装固定版本 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 安装固定版本 pnpm
+        run: |
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+
+      - name: pnpm build（UI）
+        shell: bash
+        run: |
+          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi
+          pnpm -r --if-present build
+
+  # --------------------------------------------------------------------------
+  # 7) codegen-consistency：proto 定义 ↔ 生成代码 ↔ 契约文档 三者一致
+  # --------------------------------------------------------------------------
+  codegen-consistency:
+    name: codegen-consistency（生成物一致性）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 安装固定版本 protoc（用于校验 proto 可编译）
+        uses: arduino/setup-protoc@v3
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 校验 proto 定义本身可编译
+        run: |
+          # 只做描述符导出，不落生成物：验证 import 路径与语法正确
+          protoc --proto_path=proto --descriptor_set_out=/tmp/draftlink.pb \
+            proto/draftlink/timeline.proto proto/draftlink/op.proto
+          echo "proto 定义编译通过"
+
+      - name: 生成物与版本一致性校验（调用仓库内脚本）
+        # 校验四项（详见脚本头部注释）：
+        #   [1] proto/draftlink/VERSION ↔ versions.lock.toml:protocol_version
+        #   [2] toolchain.versions.json ↔ versions.lock.toml（6 项逐项）
+        #   [3] proto/gen 存在性（--require-gen：为空即失败）
+        #   [4] docs/contracts/CHG-*.md 全部被 README.md 索引
+        # 退出码：0 一致 / 1 不一致 / 2 基建故障
+        run: node scripts/check-codegen-consistency.mjs --require-gen
+
+  # --------------------------------------------------------------------------
+  # 8) pr-policy：PR 模板必需章节 + 契约变更单链接（§10 硬规矩 1 的自动化）
+  # --------------------------------------------------------------------------
+  pr-policy:
+    name: pr-policy（模板完整性 + 契约变更单）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: PR 模板必需章节校验
+        # 手册 §2 第 5 步：模板不全不进入评审。
+        # 脚本读取 PR 描述，检查必需章节是否有实际内容（非空壳）。
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node scripts/check-pr-template.mjs
+
+      - name: 生成物一致性（不带 --require-gen 的快速档）
+        run: node scripts/check-codegen-consistency.mjs

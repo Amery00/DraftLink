@@ -1,0 +1,26 @@
+[package]
+name = "draftlink-jianying"
+description = "剪映草稿适配层：版本探测（WS4-07）、草稿 Schema 最小子集、模型→明文草稿投影器（WS4-02，字节级确定性）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# 复用唯一一份工程模型（手册 §1.1：任何一端"再写一遍工程模型"的设计一律否决）。
+# 注意：**不依赖** draftlink-sync / draftlink-server（投影器不进同步栈）。
+draftlink-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+pretty_assertions = { workspace = true }
+
+[lints]
+workspace = true

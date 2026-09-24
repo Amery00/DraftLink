@@ -1,0 +1,92 @@
+{
+  "id": "S0-04",
+  "title": "乱序到达：同一组 op 以不同到达顺序重放，收敛结果相同",
+  "source": "L2 / WS2-02",
+  "schema_version": 1,
+  "notes": "三个副本的到达顺序互不相同（alice 顺序、bob 逆序、carol 交叉），收敛结果必须逐字段相同。cA 被 s3 移到 c1 之后进入 middle。cB 锚 {c1, before:true}，且 c1 本身是 at_head，故 cB 经闭包也进 at_head 并产生边 cB→c1 —— 因此 at_head 内 c1 不是自由节点，就绪集只有 cB，结果 cB 在 c1 之前。",
+  "actors": ["alice", "bob", "carol"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cA",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1500, "den": 1 },
+          "anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "eager"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cB",
+          "track_id": "v1",
+          "asset_id": "asset-b",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1500, "den": 1 },
+          "anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "eager"
+      }
+    },
+    {
+      "id": "s3",
+      "actor": "alice",
+      "lamport": 2,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "cA",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2", "s3"],
+    "bob": ["s3", "s2", "s1"],
+    "carol": ["s2", "s3", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["cB", "c1", "cA"] },
+    "assertions": [
+      { "path": "order.v1", "eq": ["cB", "c1", "cA"] },
+      { "path": "applied_ops", "eq": 3 },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.cA.anchor.before", "eq": false },
+      { "path": "clip.cA.anchor.clip_id", "eq": "c1" }
+    ]
+  }
+}

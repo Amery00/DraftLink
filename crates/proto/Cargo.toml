@@ -1,0 +1,27 @@
+[package]
+name = "draftlink-proto"
+description = "op 协议与消息定义的生成产物（版本化，生成物入仓）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+# 生成物入仓，构建脚本只在显式开启 codegen 时才重新生成（手册 §1.2）
+publish = false
+
+[dependencies]
+prost = { workspace = true }
+prost-types = { workspace = true }
+tonic = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+tonic-build = { workspace = true }
+
+[features]
+# 开启后 build.rs 会调用 protoc 重新生成（需要本机装好 protoc，版本见 versions.lock.toml）
+codegen = []
+
+[lints]
+workspace = true

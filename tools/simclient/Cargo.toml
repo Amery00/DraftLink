@@ -1,0 +1,27 @@
+[package]
+name = "draftlink-simclient"
+description = "无头测试机器人：按 seed 生成确定性操作序列、打印派生状态摘要、输出可回放事件日志（VS-02 / VS-03 / §4.2 第 4 条）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "simclient"
+path = "src/main.rs"
+
+[dependencies]
+# 关键纪律：**复用**唯一一份工程模型（手册 §1.1），不重写模型、不重写派生引擎。
+# 阶段 0 不依赖 draftlink-sync：网络交互用本地内存 Transport 占位（B1 / WS2-02）。
+draftlink-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

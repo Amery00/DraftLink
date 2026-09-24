@@ -1,0 +1,45 @@
+[package]
+name = "draftlink-desktop"
+description = "Tauri 外壳与 IPC 边界（手册 §1.1 / WS5）：窗口、宿主能力、把内核能力暴露给 packages/ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "draftlink-desktop"
+path = "src/main.rs"
+
+# 占位图标生成器（`tauri-build` 在 Windows 上必须有 icons/icon.ico）。
+# 单独一个 bin 而不是塞进 build.rs：它产出的是**入仓的资产**，
+# 应该在需要时显式运行一次，而不是每次构建都改仓库里的文件。
+[[bin]]
+name = "gen-icons"
+path = "src/bin/gen_icons.rs"
+
+[dependencies]
+# 外壳同时驱动本地状态与远端 op，因此依赖内核 + 同步层。
+#
+# 关于 `draftlink-jianying`：**允许**依赖，但用途被严格限定为"读版本元数据"
+# （四个版本号里投影版本来自它）。外壳**不得**调用投影器自己算时间 ——
+# 投影必须走 `crates/model` 的派生引擎（ADR-0003）。
+# 这条边界靠评审守，不靠依赖图守（依赖图上两者都合法，只有用途上不合法）。
+draftlink-model = { workspace = true }
+draftlink-sync = { workspace = true }
+draftlink-jianying = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# 窗口与 IPC 管道（G-41）。**已验证本机可构建**：`tauri` v2.11.6 + `webview2-com`
+# 在 VS Build Tools 2022 下 `cargo build` 通过（探针实测 1m12s）。
+# 刻意**只开 `wry`**（webview 后端），不引 `tray-icon` / `protocol-asset` / `native-tls`
+# 等未使用特性：依赖面越窄，三端构建越稳，构建时间越短。
+tauri = { version = "2", default-features = false, features = ["wry"] }
+
+[build-dependencies]
+tauri-build = { version = "2", default-features = false }
+
+[lints]
+workspace = true

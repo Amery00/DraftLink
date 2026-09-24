@@ -1,0 +1,72 @@
+{
+  "id": "S1-01",
+  "title": "时间型轨道重叠：后插入者被确定性推后",
+  "source": "§1.2 / WS1-04",
+  "schema_version": 1,
+  "notes": "a1 与 a2 都落在 track-audio-1（时间型：位置为真相）且起点都是 0。确定性来源是 (start, clip_id) 排序后从左到右扫描，所以 a1 先扫到、a2 被推后到 a1 的结束点。推后必须产出可见修复 overlap_push_back（§1.2 修复可见化）。两端到达顺序不同仍须逐字段一致。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" },
+    { "track_id": "au1", "kind": "timed", "index": 1, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "a1",
+          "track_id": "au1",
+          "asset_id": "asset-audio",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 2000, "den": 1 },
+          "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" },
+          "start": { "num": 0, "den": 1 }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "a2",
+          "track_id": "au1",
+          "asset_id": "asset-audio",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1000, "den": 1 },
+          "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" },
+          "start": { "num": 0, "den": 1 }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.a1.track_id", "eq": "au1" },
+      { "path": "clip.a2.track_id", "eq": "au1" },
+      { "path": "clip.a1.deleted", "eq": false },
+      { "path": "clip.a2.deleted", "eq": false },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "repairs_total", "gte": 1 },
+      { "path": "repair.overlap_push_back", "gte": 1 }
+    ]
+  }
+}

@@ -1,0 +1,754 @@
+//! `draftlink-sync` 的 L1 单元测试（Rust 单元测试随 crate 走，无需 dev-dependencies）。
+//!
+//! 这一组测试守的是**协同语义**，不是"函数返回值对不对"：
+//!
+//! 1. 断线期间的 op **不许丢**（"没送到" ≠ "被拒绝"）；
+//! 2. 重连后离线改动 100% 合并（WS2-02 的判据）；
+//! 3. 重复投递幂等（同一 opId 只生效一次）；
+//! 4. 乱序到达不影响收敛；
+//! 5. 审计流可逐字节回放（§5.3 取证包的基础）；
+//! 6. 乐观意图：合成视图 = 已确认 + 未确认（UI 幽灵态）。
+//!
+//! 每一条都对应手册里的一个判据编号，失败时能直接说清"违反了哪条规矩"。
+
+use draftlink_model::{
+    Anchor, Clip, DeletePolicy, LogicalClock, OpId, Project, Rational, Track, TrackKind,
+};
+
+use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
+use crate::room::{ClientRoom, Role};
+use crate::session::ClientSession;
+use crate::transport::{Backend, FaultyLink, Transport};
+
+fn project() -> Project {
+    Project::empty("proj-sync-test", "sync 单元测试")
+}
+
+fn clip(id: &str, track: &str, in_us: i64, out_us: i64) -> Clip {
+    Clip {
+        clip_id: id.to_string(),
+        track_id: track.to_string(),
+        asset_id: format!("draftlink-asset-v1:sha256:{id}"),
+        source_in: Rational::micros(in_us),
+        source_out: Rational::micros(out_us),
+        anchor: Anchor::tail(),
+        order_clock: None,
+        start: Rational::ZERO,
+        cut_clock: None,
+        place_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    }
+}
+
+/// 建一条视频轨道（用例的起点）。
+fn video_track() -> Track {
+    Track {
+        track_id: "v1".to_string(),
+        kind: TrackKind::Sequence,
+        index: 0,
+        locked: false,
+        owner_hint: None,
+    }
+}
+
+/// 造一个"已加入房间并建好轨道"的会话 + 房间。
+fn session_and_room(actor: &str) -> (ClientSession, ClientRoom) {
+    let mut room = ClientRoom::new("room-1", project());
+    // 建轨：走 op（不绕过"op 是唯一修改入口"）。
+    let mut seed = ClientSession::new("room-1", actor, project());
+    let op = ok(seed.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: actor.to_string(),
+        ops: vec![op.clone()],
+    });
+    let mut session = ClientSession::new("room-1", actor, project());
+    let _ = session.apply_remote(&op);
+    (session, room)
+}
+
+fn join(actor: &str) -> JoinRoomRequest {
+    JoinRoomRequest {
+        room_id: "room-1".to_string(),
+        actor: actor.to_string(),
+        client_version: "test".to_string(),
+        protocol_version: "0.1.0".to_string(),
+        have: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 传输层：故障注入本身要可靠（不然它守不住任何东西）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_edit_never_collides_with_an_already_confirmed_op() {
+    // 这条守的是一个**真实缺陷**（B0 抓到的 B-21）：
+    // 会话可能在收到任何远端 op 之前就构造好了，于是本地时钟从 (1, seq 1) 起，
+    // 而作者自己的第一条 op 也可能是 (1, seq 1) —— 两者撞键，本地编辑会被
+    // 幂等层判 `Duplicate` **静默丢弃**（用户看到"操作了没反应"）。
+    //
+    // 复现方式正是缺陷现场：先确认一条 (lamport 1, actor alice, seq 1)，
+    // 再让会话创建本地编辑。
+    let (mut session, mut room) = session_and_room("alice");
+    let confirmed = ok(session.insert_clip(
+        clip("c-confirmed", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![confirmed.clone()],
+    });
+    let _ = session.apply_remote(&confirmed);
+
+    // 冲突键已被占用，本地编辑必须自动跳到下一个键，**而不是**被吞掉。
+    let local = session.try_local(draftlink_model::Operation::InsertClip(Box::new(
+        draftlink_model::InsertClipOp {
+            clip: clip("c-local", "v1", 0, 1_000_000),
+            anchor: Anchor::tail(),
+            on_anchor_deleted: DeletePolicy::Recycle,
+        },
+    )));
+    let local = local.unwrap_or_else(|| unreachable!("本地编辑必须被创建，不该撞键用尽"));
+    assert_ne!(
+        local.key(),
+        confirmed.key(),
+        "本地编辑的 opId 不得与已确认的 op 撞键（撞了就会被静默丢弃）"
+    );
+    assert!(
+        session.compose().timeline.clips.contains_key("c-local"),
+        "本地编辑必须出现在合成视图里（用户可见），实际不存在说明它被幂等层吞了"
+    );
+    assert_eq!(session.stats().pending, 1);
+}
+
+#[test]
+fn disconnected_push_is_held_not_lost_and_not_an_error() {
+    // "没送到" ≠ "被拒绝"：断线时 push 必须返回 Ok（空 accepted），并把 op 暂存。
+    let mut link = FaultyLink::new(ClientRoom::new("room-1", project()));
+    link.transport.set_connected(false);
+    let session_op = clip("c1", "v1", 0, 1000);
+    let op = draftlink_model::envelope(
+        OpId::new(LogicalClock::new(1, "alice", 1)),
+        "room-1",
+        "0.1.0",
+        draftlink_model::Operation::InsertClip(Box::new(draftlink_model::InsertClipOp {
+            clip: session_op,
+            anchor: Anchor::tail(),
+            on_anchor_deleted: DeletePolicy::Recycle,
+        })),
+    );
+    let response = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![op.clone()],
+    });
+    assert!(response.is_ok(), "断线推送不该是错误，而是暂存");
+    let response = response.unwrap_or_else(|_| unreachable!("上面已断言 Ok"));
+    assert!(response.accepted.is_empty(), "断线期间不该被接受");
+    assert_eq!(link.transport.held_count(), 1, "op 必须被暂存");
+
+    // 房间此刻还没见过它 —— 这是"没送到"的证明。
+    assert_eq!(link.backend.audit_len(), 0);
+}
+
+#[test]
+fn reconnect_releases_held_ops_in_order() {
+    let mut link = FaultyLink::new(ClientRoom::new("room-1", project()));
+    // 先建轨（在线）。
+    let mut seed = ClientSession::new("room-1", "alice", project());
+    let track_op = ok(seed.set_track(video_track()));
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op],
+    });
+    assert_eq!(link.backend.audit_len(), 1);
+
+    // 断线，制造两条插入。
+    link.transport.set_connected(false);
+    let mut ops = Vec::new();
+    for (i, id) in ["c1", "c2"].iter().enumerate() {
+        let clock = LogicalClock::new(
+            u64::try_from(i).unwrap_or(0) + 10,
+            "alice",
+            u64::try_from(i).unwrap_or(0) + 1,
+        );
+        ops.push(draftlink_model::envelope(
+            OpId::new(clock),
+            "room-1",
+            "0.1.0",
+            draftlink_model::Operation::InsertClip(Box::new(draftlink_model::InsertClipOp {
+                clip: clip(id, "v1", 0, 1000),
+                anchor: Anchor::tail(),
+                on_anchor_deleted: DeletePolicy::Recycle,
+            })),
+        ));
+    }
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: ops.clone(),
+    });
+    assert_eq!(link.transport.held_count(), 2);
+
+    // 重连：held 立刻放出，但**仍需一次 push 才会到达服务端**
+    //（`set_connected` 把它们移到在途队列，`advance` 才投递）。
+    link.transport.set_connected(true);
+    assert_eq!(link.transport.held_count(), 0);
+    let ready = link.transport.flush();
+    assert_eq!(ready.len(), 2, "重连后两条 op 都必须被放出");
+    assert_eq!(ready.first().map(|o| o.actor()), Some("alice"));
+    // 顺序必须保持（c1 在 c2 之前）—— 乱序是**注入**出来的，不能是重连的副作用。
+    assert_eq!(
+        ready.first().and_then(|o| match &o.kind {
+            draftlink_model::Operation::InsertClip(i) => Some(i.clip.clip_id.clone()),
+            _ => None,
+        }),
+        Some("c1".to_string())
+    );
+}
+
+#[test]
+fn duplicate_delivery_injection_repeats_the_same_op_id() {
+    let mut link = FaultyLink::new(ClientRoom::new("room-1", project()));
+    let mut seed = ClientSession::new("room-1", "alice", project());
+    let track_op = ok(seed.set_track(video_track()));
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op.clone()],
+    });
+    link.transport.set_duplicate_delivery(3);
+    // 同一条 op 投 3 次：审计流有 3 条，但**只有一条**是 Applied。
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op],
+    });
+    assert_eq!(
+        link.backend.audit_len(),
+        4,
+        "每次投递都进审计（含幂等命中）"
+    );
+    let applied = link
+        .backend
+        .audit()
+        .iter()
+        .filter(|e| e.status == draftlink_model::OpStatus::Applied)
+        .count();
+    assert_eq!(applied, 1, "同一 opId 只允许生效一次");
+}
+
+#[test]
+fn arrival_order_injection_never_drops_an_op() {
+    let mut link = FaultyLink::new(ClientRoom::new("room-1", project()));
+    link.transport.set_arrival_order(Some(vec![2, 1, 0]));
+    let mut seed = ClientSession::new("room-1", "alice", project());
+    let track_op = ok(seed.set_track(video_track()));
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op.clone()],
+    });
+    // 三条插入 + 一个"未覆盖下标"（置换只覆盖 0..3，第 4 条按原序追加）。
+    let mut ops = vec![track_op];
+    for i in 0..3u64 {
+        ops.push(draftlink_model::envelope(
+            OpId::new(LogicalClock::new(i + 1, "bob", i + 1)),
+            "room-1",
+            "0.1.0",
+            draftlink_model::Operation::InsertClip(Box::new(draftlink_model::InsertClipOp {
+                clip: clip(&format!("c{i}"), "v1", 0, 1000),
+                anchor: Anchor::tail(),
+                on_anchor_deleted: DeletePolicy::Recycle,
+            })),
+        ));
+    }
+    let before = link.backend.audit_len();
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "bob".to_string(),
+        ops,
+    });
+    assert_eq!(
+        link.backend.audit_len() - before,
+        4,
+        "顺序注入不得丢掉任何一条 op（丢包是另一种故障，不该被顺带引入）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 房间：权威状态、可回放审计、成员
+// ---------------------------------------------------------------------------
+
+#[test]
+fn room_records_every_push_in_audit_and_replays_to_the_same_state() {
+    let mut room = ClientRoom::new("room-1", project());
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let track_op = ok(session.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op],
+    });
+    for (i, id) in ["c1", "c2", "c3"].iter().enumerate() {
+        let op = ok(session.insert_clip(
+            clip(id, "v1", 0, 1_000_000),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ));
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op],
+        });
+        let _ = i;
+    }
+
+    assert_eq!(room.audit_len(), 4);
+    assert_eq!(
+        room.replay(None),
+        room.store.state_fingerprint(),
+        "审计流必须能逐字节回放出当前状态（§5.3 取证包的基础）"
+    );
+    assert_eq!(
+        room.replayable_prefix(),
+        Some(room.audit_len()),
+        "完整审计流必须可回放"
+    );
+}
+
+#[test]
+fn room_join_backfills_only_what_the_client_lacks() {
+    let mut room = ClientRoom::new("room-1", project());
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let track_op = ok(alice.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op.clone()],
+    });
+    let c1 = ok(alice.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![c1.clone()],
+    });
+
+    // 一个"已经见过 track_op 与 c1"的客户端加入：不该再收到它们（只补发缺失）。
+    let mut have_session = ClientSession::new("room-1", "bob", project());
+    let _ = have_session.apply_remote(&track_op);
+    let _ = have_session.apply_remote(&c1);
+    let response = room
+        .join(&have_session.join_request())
+        .unwrap_or_else(|e| unreachable!("加入必须成功：{e}"));
+    assert!(
+        response.recent_ops.is_empty(),
+        "已见过的 op 不该被重复补发（重连只补缺失），实际 {:?}",
+        response.recent_ops.len()
+    );
+
+    // 一个全新的客户端加入：应该收到全部两条。
+    let fresh = ClientSession::new("room-1", "carol", project());
+    let response = room
+        .join(&fresh.join_request())
+        .unwrap_or_else(|e| unreachable!("加入必须成功：{e}"));
+    assert_eq!(response.recent_ops.len(), 2);
+}
+
+#[test]
+fn room_membership_records_role_and_write_decision_in_audit() {
+    let mut room = ClientRoom::new("room-1", project());
+    let _ = room.join(&join("alice"));
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let op = ok(session.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![op],
+    });
+    let entry = room.audit().first().cloned();
+    let entry = entry.unwrap_or_else(|| unreachable!("审计流必须有这条记录"));
+    assert_eq!(entry.pushed_by, "alice");
+    assert_eq!(entry.role, Role::default());
+    assert!(
+        entry.write_allowed,
+        "默认角色（Editor）应当允许写入；权限矩阵在 B1/WS2-05 落地前不拦截，但必须留痕"
+    );
+    assert!(room.members().contains_key("alice"));
+}
+
+#[test]
+fn room_rejects_ops_from_another_room() {
+    // 房间隔离：把别的房间的 op 推过来必须被显式拒绝（不是静默接受）。
+    let mut room = ClientRoom::new("room-1", project());
+    let mut session = ClientSession::new("room-2", "alice", project());
+    let op = ok(session.set_track(video_track()));
+    let result = room.push(&PushOpsRequest {
+        room_id: "room-2".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![op],
+    });
+    assert!(
+        matches!(result, Err(crate::error::SyncError::RoomMismatch { .. })),
+        "跨房间推送必须报 RoomMismatch，实际 {result:?}"
+    );
+    assert_eq!(room.audit_len(), 0, "被拒绝的推送不得进审计流");
+}
+
+// ---------------------------------------------------------------------------
+// 会话：乐观意图 / 离线续编 / 重连合并
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_edit_is_visible_immediately_but_stays_pending() {
+    // 乐观意图：合成视图立刻可见，已确认状态不变，pending 计数为 1。
+    let (mut session, _room) = session_and_room("alice");
+    let _ = session.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    );
+    assert_eq!(session.stats().pending, 1, "本地编辑必须进待确认队列");
+    assert_eq!(session.stats().acked, 0);
+    assert!(
+        session.compose().timeline.clips.contains_key("c1"),
+        "合成视图必须立刻包含这条编辑（否则用户会看到卡顿）"
+    );
+    assert!(
+        !session.confirmed.timeline.clips.contains_key("c1"),
+        "已确认状态在服务端确认前不该包含它"
+    );
+}
+
+#[test]
+fn server_echo_moves_intent_from_pending_to_acked_and_keeps_the_state() {
+    let (mut session, mut room) = session_and_room("alice");
+    let op = ok(session.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![op.clone()],
+    });
+    let outcome = session.apply_remote(&op);
+    // 注意：`status` 是**已确认内核**的视角 —— 乐观编辑已经本地生效过，
+    // 所以服务端回声在那一侧会看到 `Duplicate`（幂等命中），这是正确行为。
+    // 会话层面的语义看 `confirmed`：这条意图是否已被服务端接受。
+    assert!(
+        outcome.confirmed,
+        "服务端回声必须把这条意图标为已确认（status={:?}）",
+        outcome.status
+    );
+    assert_eq!(session.stats().pending, 0, "确认后待确认数必须归零");
+    assert_eq!(session.stats().acked, 1);
+    assert!(
+        session.confirmed.timeline.clips.contains_key("c1"),
+        "确认必须应用到已确认状态 —— 只从 pending 摘掉会造成『确认后画面回退』"
+    );
+    assert_eq!(
+        session.confirmed_fingerprint(),
+        room.store.state_fingerprint(),
+        "客户端已确认状态必须与服务端逐字节一致"
+    );
+}
+
+#[test]
+fn rejected_op_is_visible_not_silently_dropped() {
+    // 服务端明确拒绝（目标不存在）：必须进 rejected 并带可见说明，绝不静默吞掉。
+    let (mut session, _room) = session_and_room("alice");
+    let mut clock = LogicalClock::new(50, "alice", 50);
+    clock.seq = 50;
+    let op = draftlink_model::envelope(
+        OpId::new(clock),
+        "room-1",
+        "0.1.0",
+        // 目标片段不存在 → 内核会暂缓/拒绝。
+        draftlink_model::Operation::TrimClip(draftlink_model::TrimClipOp {
+            clip_id: "does-not-exist".to_string(),
+            new_source_in: Rational::micros(0),
+            new_source_out: Rational::micros(1000),
+            ripple: false,
+        }),
+    );
+    session.queue(op.clone());
+    assert_eq!(session.stats().pending, 1);
+    let outcome = session.apply_remote(&op);
+    assert_eq!(
+        outcome.status,
+        draftlink_model::OpStatus::Rejected,
+        "目标不存在的裁剪必须被拒绝"
+    );
+    assert_eq!(
+        session.stats().pending,
+        0,
+        "被拒绝的 op 不该永远挂在 pending"
+    );
+    assert_eq!(session.stats().rejected, 1);
+    let notice = session.rejected.first().map(|(_, n)| n.rule.clone());
+    assert!(
+        notice.is_some(),
+        "被拒绝的意图必须带一条可见说明（§1.2 修复可见化）"
+    );
+}
+
+#[test]
+fn offline_edits_are_all_merged_after_reconnect() {
+    // WS2-02 的判据：断网期间的改动 100% 合并。
+    let (mut session, mut room) = session_and_room("alice");
+    let mut link = FaultyLink::new(room.clone());
+
+    // 先在线建两条，让"已确认"里有点东西。
+    let base = ok(session.insert_clip(
+        clip("c0", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let _ = link.push_ops(PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![base.clone()],
+    });
+    let _ = session.apply_remote(&base);
+
+    // 断网：**两端都要断** —— 会话知道"我离线了"（决定 op 的来源标记），
+    // 链路知道"消息送不出去"（决定暂存）。只断一边就测不到真实的离线语义。
+    session.set_connected(false);
+    link.transport.set_connected(false);
+
+    let mut offline = Vec::new();
+    for i in 0..20u64 {
+        let op = ok(session.set_property(
+            "c0",
+            format!("take-{}", i + 1),
+            serde_json::Value::String(format!("take-{}", i + 1)),
+        ));
+        offline.push(op);
+    }
+    assert_eq!(
+        session.stats().offline_ops_created,
+        20,
+        "离线期创建的 op 必须被记为 offline（判据 offline_ops_created）"
+    );
+    assert_eq!(session.stats().pending, 20);
+
+    // 断网期间"推送"：链路暂存、不报错、pending 不变。
+    let pushed = session
+        .flush_to(&mut link)
+        .unwrap_or_else(|e| unreachable!("断线推送不该失败：{e}"));
+    assert_eq!(pushed, 0, "断线期间不该有任何 op 被接受");
+    assert_eq!(
+        session.stats().pending,
+        20,
+        "断线期间的 op 必须留在待确认队列（『没送到』≠『被拒绝』）"
+    );
+    assert_eq!(link.transport.held_count(), 20);
+
+    // 重连：**两边都恢复**，放行暂存 + 重新加入 + 补发 + 再拉一次。
+    session.set_connected(true);
+    link.transport.set_connected(true);
+    let released = link.transport.flush();
+    assert_eq!(released.len(), 20);
+    let response = link
+        .backend
+        .handle_push(PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: released,
+        })
+        .unwrap_or_else(|e| unreachable!("重连补发必须成功：{e}"));
+    assert_eq!(response.accepted.len(), 20, "20 条离线改动必须全部被接受");
+    session.acknowledge(&response.accepted);
+    // 补发的 op 也要进"已确认状态"，否则客户端会一直看不到它们。
+    for op in &offline {
+        let _ = session.apply_remote(op);
+    }
+
+    assert_eq!(session.stats().pending, 0, "重连后不该有 pending 残留");
+    assert_eq!(
+        session.stats().offline_ops_merged,
+        20,
+        "离线改动必须 100% 合并"
+    );
+    assert_eq!(
+        session
+            .confirmed
+            .timeline
+            .clips
+            .get("c0")
+            .and_then(|c| c.properties.iter().find(|p| p.key == "take-20"))
+            .map(|p| p.value.clone()),
+        Some(serde_json::Value::String("take-20".to_string())),
+        "最后一次离线写必须生效（LWW）"
+    );
+    assert_eq!(
+        session.confirmed_fingerprint(),
+        link.backend.store.state_fingerprint(),
+        "重连合并后客户端已确认状态必须与服务端逐字节一致（零丢失的强判据）"
+    );
+
+    room = link.backend;
+    let _ = room;
+}
+
+#[test]
+fn two_replicas_converge_under_injected_reordering() {
+    // 乱序 + 重复投递下，两个副本的**已确认状态**必须逐字节一致。
+    let mut room = ClientRoom::new("room-1", project());
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let mut bob = ClientSession::new("room-1", "bob", project());
+
+    let track_op = ok(alice.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op.clone()],
+    });
+
+    // alice 插 c1 锚尾；bob 插 c2 锚尾（并发）。
+    let a1 = ok(alice.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let b1 = ok(bob.insert_clip(
+        clip("c2", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![a1.clone()],
+    });
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "bob".to_string(),
+        ops: vec![b1.clone()],
+    });
+
+    // alice 以 [track, a1, b1] 到达；bob 以 [b1, track, a1] 到达（乱序）。
+    let _ = alice.apply_remote(&track_op);
+    let _ = alice.apply_remote(&a1);
+    let _ = alice.apply_remote(&b1);
+    let _ = bob.apply_remote(&b1);
+    let _ = bob.apply_remote(&track_op);
+    let _ = bob.apply_remote(&a1);
+
+    assert_eq!(
+        alice.confirmed_fingerprint(),
+        bob.confirmed_fingerprint(),
+        "乱序到达下两端必须收敛"
+    );
+    assert_eq!(
+        alice.confirmed_fingerprint(),
+        room.store.state_fingerprint(),
+        "客户端已确认状态必须与服务端一致"
+    );
+    assert_eq!(alice.stats().pending, 0);
+    assert_eq!(bob.stats().pending, 0);
+}
+
+#[test]
+fn pull_returns_only_missing_ops_and_confirms_them() {
+    let mut room = ClientRoom::new("room-1", project());
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let track_op = ok(alice.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![track_op.clone()],
+    });
+    let c1 = ok(alice.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![c1.clone()],
+    });
+
+    let mut bob = ClientSession::new("room-1", "bob", project());
+    let _ = bob.apply_remote(&track_op);
+    let response = room
+        .pull(&PullOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "bob".to_string(),
+            have: bob.have(),
+        })
+        .unwrap_or_else(|e| unreachable!("拉取必须成功：{e}"));
+    assert_eq!(response.ops.len(), 1, "只该补回缺失的那一条");
+    for op in &response.ops {
+        let _ = bob.apply_remote(op);
+    }
+    assert_eq!(
+        bob.confirmed_fingerprint(),
+        room.store.state_fingerprint(),
+        "补回之后必须与服务端一致"
+    );
+}
+
+#[test]
+fn in_memory_transport_latency_is_step_based_and_deterministic() {
+    // 延迟用逻辑步数表达：同一份输入跑两次，投递时机逐字节相同。
+    let build = || {
+        let mut link = FaultyLink::new(ClientRoom::new("room-1", project()));
+        link.transport.set_latency_steps(2);
+        let mut seed = ClientSession::new("room-1", "alice", project());
+        let track_op = ok(seed.set_track(video_track()));
+        let _ = link.push_ops(PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![track_op],
+        });
+        link
+    };
+    let mut a = build();
+    let mut b = build();
+    assert_eq!(a.transport.in_flight_count(), 1);
+    assert!(a.transport.advance().is_empty(), "延迟 2 步：第 1 步不投递");
+    assert!(a.transport.advance().is_empty(), "延迟 2 步：第 2 步不投递");
+    assert_eq!(a.transport.advance().len(), 1, "第 3 步才投递");
+    // 同一脚本两次结果一致（确定性）。
+    let _ = b.transport.advance();
+    let _ = b.transport.advance();
+    assert_eq!(b.transport.advance().len(), 1);
+}
+
+#[test]
+fn dedup_set_never_drops_a_legitimate_op_out_of_order() {
+    // 这条守的是"用 max(seq) 去重"那个经典错误：seq=3 先到不能导致 seq=2 被误判为重复。
+    let mut dedup = crate::dedup::DedupSet::new();
+    let three = draftlink_model::OpKey {
+        actor: "alice".to_string(),
+        seq: 3,
+    };
+    let two = draftlink_model::OpKey {
+        actor: "alice".to_string(),
+        seq: 2,
+    };
+    assert!(dedup.insert(&three), "第一次见到 seq=3");
+    assert!(
+        dedup.insert(&two),
+        "seq=2 后到仍是**首次见到**，必须被接受（用 max(seq) 判定会在这里丢 op）"
+    );
+    assert!(!dedup.insert(&three), "重复投递 seq=3");
+}
+
+/// 解开会话编辑的 `SyncResult`：测试里失败就该立刻炸，且要带上原因。
+fn ok(op: crate::error::SyncResult<draftlink_model::Op>) -> draftlink_model::Op {
+    op.unwrap_or_else(|e| unreachable!("会话编辑不该失败：{e}"))
+}

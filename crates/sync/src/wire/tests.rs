@@ -1,0 +1,697 @@
+//! 线格式适配层的测试。
+//!
+//! # 这些测试在守什么
+//!
+//! 线格式适配的失效方式**不是崩溃**，而是"两端对同一个 op 理解不同"：
+//! 空串被当成 `Some("")`、未知枚举被当成默认值、`derived` 被当成状态写进去。
+//! 这些都会让**用户看到的位置悄悄变化**，而且没有任何提示（§5.2 的 D0 温床）。
+//!
+//! 因此这里测试的重点是：
+//! 1. **往返保真**：语义 → wire → 语义，必须逐字段相等（对每种 op 变体都测）；
+//! 2. **不变量**：wire 上不存在的东西（`derived`、三个决胜时钟）**不被凭空造出来**；
+//! 3. **未知/缺失必须报错**，绝不取默认值或静默重置；
+//! 4. **字节确定性**：同一条 op 编两次必须逐字节相同（收敛与取证包都依赖它）。
+
+use draftlink_model::{
+    Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp, LogicalClock, MoveClipOp, Op, OpId,
+    Operation, Project, PropertyOverride, Rational, RepairNotice, SetPropertyOp, SetTrackOp,
+    Timeline, TimelineStore, Track, TrackKind, TrimClipOp, UndoOp,
+};
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// 夹具
+// ---------------------------------------------------------------------------
+
+fn clock(lamport: u64, actor: &str, seq: u64) -> LogicalClock {
+    LogicalClock::new(lamport, actor, seq)
+}
+
+fn op_id(lamport: u64, actor: &str, seq: u64) -> OpId {
+    OpId::new(clock(lamport, actor, seq))
+}
+
+fn envelope(kind: Operation) -> Op {
+    Op {
+        id: op_id(7, "alice", 3),
+        room_id: "room-1".to_string(),
+        deps: vec![op_id(6, "bob", 1)],
+        model_version: "0.1.0".to_string(),
+        kind,
+    }
+}
+
+/// 往返测试用的片段：**只带"用户意图"字段**，三个决胜时钟与 `start` 都为空。
+///
+/// # 为什么夹具必须这样写（这不是为了迁就实现）
+///
+/// `order_clock` / `place_clock` / `cut_clock` / `start` 是模型**内部**状态，
+/// wire 契约里没有它们（它们只在 `apply_*` 时写入，且能由 op 流重建）。
+/// 因此"往返保真"这条性质**只在内部字段为空时才对 `Clip` 整体成立** ——
+/// 拿一个内部时钟已填充的片段去做整体比较，测的是一条**错的**性质。
+///
+/// 这正是一个值得写下来的教训：**夹具必须是契约允许的输入形态**。
+/// 早先这个夹具填满了内部时钟，于是 4 条测试红了 —— 红的是夹具，不是实现。
+/// 内部字段另有一条专门的测试（`decision_clocks_are_internal_and_rebuilt_from_the_op_stream`）
+/// 单独钉住它们"不被传输"这件事。
+fn sample_clip(clip_id: &str) -> Clip {
+    Clip {
+        clip_id: clip_id.to_string(),
+        track_id: "track-v".to_string(),
+        asset_id: "sha256:deadbeef".to_string(),
+        source_in: Rational::micros(1_000_000),
+        source_out: Rational::micros(4_000_000),
+        anchor: Anchor {
+            clip_id: Some("c0".to_string()),
+            before: true,
+            fallback_anchor: Some("c9".to_string()),
+        },
+        order_clock: None,
+        place_clock: None,
+        start: Rational::ZERO,
+        cut_clock: None,
+        properties: vec![PropertyOverride {
+            key: "opacity".to_string(),
+            value: serde_json::json!(0.5_f64),
+            last_write: clock(6, "carol", 1),
+        }],
+        tombstone: None,
+    }
+}
+
+/// 一个**内部时钟已填充**的片段，用来单独验证"这些字段不由 wire 传输"。
+fn clip_with_internal_state(clip_id: &str) -> Clip {
+    let mut clip = sample_clip(clip_id);
+    clip.order_clock = Some(clock(3, "alice", 1));
+    clip.place_clock = Some(clock(5, "bob", 2));
+    clip.cut_clock = Some(clock(4, "alice", 2));
+    clip.start = Rational::micros(250_000);
+    clip
+}
+
+/// 全部七种 op 变体各一条（往返测试必须**覆盖每一个变体**，
+/// 因为漏掉的那个变体正是会在生产里第一次被用到时才炸的那个）。
+fn every_operation_variant() -> Vec<Operation> {
+    vec![
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "c1".to_string(),
+            to_track_id: "track-a".to_string(),
+            to_anchor: Anchor::before_clip("c0"),
+            to_start: Rational::micros(333_666),
+            keep_linkage: true,
+        })),
+        Operation::InsertClip(Box::new(InsertClipOp {
+            clip: sample_clip("c-new"),
+            anchor: Anchor::tail(),
+            on_anchor_deleted: DeletePolicy::Recycle,
+        })),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "c1".to_string(),
+            new_source_in: Rational::micros(2_000_000),
+            new_source_out: Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367)),
+            ripple: true,
+        }),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "c1".to_string(),
+            policy: DeletePolicy::Eager,
+            recycle_window_ms: 30_000,
+        }),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "volume".to_string(),
+            value: serde_json::json!({"db": -6}),
+        }),
+        Operation::SetTrack(SetTrackOp {
+            track: Track {
+                track_id: "track-a".to_string(),
+                kind: TrackKind::Timed,
+                index: 3,
+                locked: true,
+                owner_hint: Some("bob".to_string()),
+            },
+        }),
+        Operation::Undo(UndoOp {
+            actor: "alice".to_string(),
+            undone_op_ids: vec![op_id(1, "alice", 1), op_id(2, "alice", 2)],
+            redo: false,
+        }),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 1) 往返保真
+// ---------------------------------------------------------------------------
+
+/// 每种 op 变体都必须**逐字段**往返（`round_trip` 允许声明的丢失项除外）。
+#[test]
+fn every_operation_variant_round_trips() {
+    for operation in every_operation_variant() {
+        let original = envelope(operation.clone());
+        let wire = op_to_wire(&original);
+        let restored = op_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
+
+        // 信封字段全部保真（`deps` 尤其重要：它是回放要用的因果提示）。
+        assert_eq!(restored.id, original.id, "opId 必须保真");
+        assert_eq!(restored.room_id, original.room_id);
+        assert_eq!(restored.deps, original.deps, "deps 必须照传");
+        assert_eq!(restored.model_version, original.model_version);
+        assert_eq!(
+            restored.kind,
+            original.kind,
+            "op 本体必须逐字段保真（变体 {}）",
+            original.kind_name()
+        );
+    }
+}
+
+/// **字节级**往返：`encode → decode` 必须还原同一条 op。
+///
+/// 这条比结构往返更强：它顺带验证了 `prost` 的编码路径被真的用上了
+/// （只测结构的话，一个"什么都没编码"的空实现也能通过）。
+#[test]
+fn op_round_trips_through_actual_bytes() {
+    for operation in every_operation_variant() {
+        let original = envelope(operation);
+        let bytes = encode_op(&original);
+        assert!(!bytes.is_empty(), "编码结果不能是空字节");
+
+        let restored = decode_op(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(restored, original, "字节往返必须完全还原");
+    }
+}
+
+/// 同一条 op 编两次必须**逐字节相同**。
+///
+/// 收敛判定与取证包的可比性都建立在这条上：如果同样的状态编出不同字节，
+/// "两端是否一致"就无法用字节回答。
+#[test]
+fn encoding_is_deterministic() {
+    for operation in every_operation_variant() {
+        let op = envelope(operation);
+        let a = encode_op(&op);
+        let b = encode_op(&op);
+        assert_eq!(a, b, "同一条 op 两次编码必须逐字节相同");
+    }
+}
+
+/// 帧率 29.97 这类**非整数有理数**必须精确往返（不许被折成整数或浮点）。
+#[test]
+fn non_integer_frame_rate_round_trips_exactly() {
+    // 一帧 = 100100/3 ≈ 33366.67 微秒
+    let one_frame = Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367));
+    let project = Project::empty("p1", "测试工程");
+
+    let wire = rational_to_wire(one_frame);
+    let back = rational_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back, one_frame, "非整数有理数必须精确往返");
+
+    // 工程的帧率是「帧/秒」，同样必须精确。
+    let project_wire = project_to_wire(&project);
+    let back = project_from_wire(&project_wire).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back.frame_rate, project.frame_rate, "帧率必须精确往返");
+    assert_eq!(
+        back.frame_rate,
+        Rational::frames_per_second(30_000, 1001).unwrap_or(Rational::micros(1)),
+        "29.97fps 必须仍是 30000/1001（不是 29、不是 29.97 浮点）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2) 不变量：wire 上不存在的东西不被凭空造出来
+// ---------------------------------------------------------------------------
+
+/// `derived` 是**传输载体**，不是状态（ADR-0003）。
+/// 语义 → wire 时必须留空，绝不由状态转换填入派生值。
+///
+/// 若这里填了值，就等于把"缓存"写进状态 —— 而缓存进状态正是 ADR-0003 否决的事，
+/// 症状是两端"看起来不同、其实相同"（协同产品最贵的 bug 类型）。
+#[test]
+fn derived_is_never_filled_from_state() {
+    let clip = clip_with_internal_state("c1");
+    let wire = clip_to_wire(&clip);
+    assert!(
+        wire.derived.is_none(),
+        "derived 必须留空：它是投影/UI 侧的传输载体，不是状态的一部分（ADR-0003）"
+    );
+    assert!(
+        wire.duration.is_none(),
+        "duration 是派生量（source_out - source_in），不落库、不传输"
+    );
+
+    // 反向：wire 上就算带了 derived，解出来的语义 Clip 也不该受它影响
+    // （语义 `Clip` 类型根本没有这个字段 —— 这是类型级的保证）。
+    // 比较基准是**内部字段为空**的片段：解码必然清空内部字段，见
+    // `decision_clocks_are_internal_and_rebuilt_from_the_op_stream`。
+    let mut with_derived = wire.clone();
+    with_derived.derived = Some(v1::DerivedSpan {
+        start: Some(v1::Rational { num: 5, den: 1 }),
+        duration: Some(v1::Rational { num: 9, den: 1 }),
+        revision: 42,
+    });
+    let restored = clip_from_wire(&with_derived).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        restored,
+        sample_clip("c1"),
+        "wire 上多出来的 derived 不得影响语义状态（它是渲染缓存，不是真相）"
+    );
+}
+
+/// 三个决胜时钟（`order_clock` / `place_clock` / `cut_clock`）是模型内部状态，
+/// wire 上没有它们，因此解码后为 `None` —— **但这不是丢数据**：
+/// 它们都能由 op 流重新算出来（只在 `apply_*` 时写入）。
+///
+/// 这条测试把这个"看起来像丢失、其实不是"的性质**写下来**，
+/// 免得后来的人以为解码器漏了字段。
+#[test]
+fn decision_clocks_are_internal_and_rebuilt_from_the_op_stream() {
+    let clip = clip_with_internal_state("c1");
+    assert!(clip.order_clock.is_some() && clip.place_clock.is_some() && clip.cut_clock.is_some());
+
+    let restored = clip_from_wire(&clip_to_wire(&clip)).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(restored.order_clock, None, "order_clock 不由 wire 传输");
+    assert_eq!(restored.place_clock, None, "place_clock 不由 wire 传输");
+    assert_eq!(restored.cut_clock, None, "cut_clock 不由 wire 传输");
+    assert_eq!(
+        restored.start,
+        Rational::ZERO,
+        "时间型位置也由 apply_move 重建（wire 上只在 op 载荷里传 to_start）"
+    );
+
+    // 其余"用户意图"字段必须完全保真。
+    assert_eq!(restored.clip_id, clip.clip_id);
+    assert_eq!(restored.track_id, clip.track_id);
+    assert_eq!(restored.asset_id, clip.asset_id);
+    assert_eq!(restored.source_in, clip.source_in);
+    assert_eq!(restored.source_out, clip.source_out);
+    assert_eq!(restored.anchor, clip.anchor);
+    assert_eq!(restored.properties, clip.properties);
+}
+
+/// 空串 ⇄ `None`（K-02 规范）：四个方向都要对。
+#[test]
+fn anchor_empty_string_maps_to_none_in_both_directions() {
+    // 轨道头部：clip_id = None, before = true
+    let head = Anchor::head();
+    let wire = anchor_to_wire(&head);
+    assert_eq!(
+        wire.clip_id, "",
+        "None 必须编成空串（proto3 没有可空字符串）"
+    );
+    assert_eq!(anchor_from_wire(&wire), head, "轨道头部必须往返一致");
+
+    // 轨道尾部：clip_id = None, before = false
+    let tail = Anchor::tail();
+    let wire = anchor_to_wire(&tail);
+    assert_eq!(wire.clip_id, "");
+    assert!(!wire.before, "before = false 才是尾部");
+    assert_eq!(anchor_from_wire(&wire), tail, "轨道尾部必须往返一致");
+
+    // 锚定到片段之前
+    let before = Anchor::before_clip("c1");
+    assert_eq!(anchor_from_wire(&anchor_to_wire(&before)), before);
+
+    // 锚定到片段之后
+    let after = Anchor::after_clip("c1");
+    assert_eq!(anchor_from_wire(&anchor_to_wire(&after)), after);
+
+    // 头与尾**必须可区分**（只差 `before` 一位，混了就会把片段放到轨道另一端）。
+    assert_ne!(
+        anchor_from_wire(&anchor_to_wire(&head)),
+        anchor_from_wire(&anchor_to_wire(&tail))
+    );
+}
+
+/// 墓碑：wire 上只有 `deleted_by`，有值即表示已删除。
+#[test]
+fn tombstone_presence_survives_as_deleted_by() {
+    let mut clip = sample_clip("c1");
+    clip.tombstone = Some(draftlink_model::Tombstone {
+        deleted_by: "bob".to_string(),
+        deleted_at: clock(9, "bob", 4),
+        recycle_window_ms: 12_345,
+        policy: DeletePolicy::Recycle,
+    });
+
+    let wire = clip_to_wire(&clip);
+    assert_eq!(wire.deleted_by, "bob");
+
+    let restored = clip_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
+    // 用 `as_ref` 借出墓碑，而不是把它移出 `restored` —— 后面还要用整个 `Clip`。
+    let tombstone = restored
+        .tombstone
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("有 deleted_by 就必须解出墓碑"));
+    assert_eq!(tombstone.deleted_by, "bob");
+    assert!(restored.is_deleted(), "解出来的片段必须被判为已删除");
+
+    // 活着的片段反过来不该有墓碑。
+    let alive =
+        clip_from_wire(&clip_to_wire(&sample_clip("c2"))).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(alive.tombstone.is_none(), "空 deleted_by 必须是『未删除』");
+    assert!(!alive.is_deleted());
+}
+
+// ---------------------------------------------------------------------------
+// 3) 未知 / 缺失必须响亮失败，绝不取默认值
+// ---------------------------------------------------------------------------
+
+/// 未知 `TrackKind` 必须报错。
+///
+/// 取默认值（`Sequence`）的后果：一条**时间型**轨道上的片段被按"顺序为真相"
+/// 重新定序 —— 用户看到的位置整个改变，且没有任何提示。
+#[test]
+fn unknown_track_kind_is_refused_not_defaulted() {
+    // 0 = TRACK_KIND_UNSPECIFIED，99 = 不认识的值，-1 = 负数
+    for raw in [0, 99, -1, i32::MAX] {
+        let err = track_kind_from_wire(raw);
+        assert!(
+            err.is_err(),
+            "未知 TrackKind({raw}) 必须报错，而不是取默认值"
+        );
+    }
+    // 已知值必须照常通过（否则上面的断言可能是"永远报错"的假阳性）。
+    assert_eq!(
+        track_kind_from_wire(v1::TrackKind::Sequence as i32).unwrap_or(TrackKind::Timed),
+        TrackKind::Sequence
+    );
+    assert_eq!(
+        track_kind_from_wire(v1::TrackKind::Timed as i32).unwrap_or(TrackKind::Sequence),
+        TrackKind::Timed
+    );
+}
+
+/// 未知 `DeletePolicy` 必须报错。
+///
+/// 猜成 `Eager` 会让回收区里的片段**提前退出定序** ⇒ 并发插入因此丢失（D0）。
+#[test]
+fn unknown_delete_policy_is_refused_not_defaulted() {
+    for raw in [0, 77, -5] {
+        assert!(
+            delete_policy_from_wire(raw).is_err(),
+            "未知 DeletePolicy({raw}) 必须报错 —— 猜成 Eager 会丢并发插入"
+        );
+    }
+    assert_eq!(
+        delete_policy_from_wire(v1::DeletePolicy::Recycle as i32).unwrap_or(DeletePolicy::Eager),
+        DeletePolicy::Recycle
+    );
+    assert_eq!(
+        delete_policy_from_wire(v1::DeletePolicy::Eager as i32).unwrap_or(DeletePolicy::Recycle),
+        DeletePolicy::Eager
+    );
+}
+
+/// 缺失的必填嵌套消息必须报错，不能静默用默认值。
+#[test]
+fn missing_required_nested_messages_are_refused() {
+    // Clip 缺 source_in / source_out / anchor
+    let base = clip_to_wire(&sample_clip("c1"));
+
+    let mut no_in = base.clone();
+    no_in.source_in = None;
+    assert!(
+        clip_from_wire(&no_in).is_err(),
+        "缺 source_in 必须报错（静默当 0 会造出零时长片段）"
+    );
+
+    let mut no_out = base.clone();
+    no_out.source_out = None;
+    assert!(clip_from_wire(&no_out).is_err(), "缺 source_out 必须报错");
+
+    let mut no_anchor = base.clone();
+    no_anchor.anchor = None;
+    assert!(
+        clip_from_wire(&no_anchor).is_err(),
+        "缺 anchor 必须报错（静默当轨道头部会把片段搬到最前面）"
+    );
+
+    // Op 缺 id
+    let mut op_no_id = op_to_wire(&envelope(Operation::DeleteClip(DeleteClipOp {
+        clip_id: "c1".to_string(),
+        policy: DeletePolicy::Eager,
+        recycle_window_ms: 0,
+    })));
+    op_no_id.id = None;
+    assert!(
+        op_from_wire(&op_no_id).is_err(),
+        "缺 OpId 必须报错（幂等没有键）"
+    );
+
+    // Op 缺 kind（oneof 未设置）
+    let mut op_no_kind = op_to_wire(&envelope(Operation::DeleteClip(DeleteClipOp {
+        clip_id: "c1".to_string(),
+        policy: DeletePolicy::Eager,
+        recycle_window_ms: 0,
+    })));
+    op_no_kind.kind = None;
+    assert!(
+        op_from_wire(&op_no_kind).is_err(),
+        "缺 op 本体必须报错（静默默认会凭空产生用户没做过的编辑）"
+    );
+}
+
+/// `actor` 为空的逻辑时钟必须被拒绝。
+///
+/// actor 是设备级身份；允许空 actor 会让两条不同的 op 在幂等层互相顶掉
+/// （`(actor, seq)` 是去重键）。
+#[test]
+fn empty_actor_is_refused_because_it_breaks_dedup() {
+    assert!(clock_from_wire(&v1::LogicalClock {
+        lamport: 1,
+        actor: String::new(),
+        seq: 1,
+    })
+    .is_err());
+    assert!(clock_from_wire(&v1::LogicalClock {
+        lamport: 1,
+        actor: "alice".to_string(),
+        seq: 1,
+    })
+    .is_ok());
+}
+
+/// `den <= 0` 的有理数必须被拒绝（模型不变量：分母恒正）。
+///
+/// wire 上的字节可能来自任何一个（甚至敌意的）对端，因此这一步不能省。
+#[test]
+fn invalid_rational_from_wire_is_refused() {
+    for (num, den) in [(1_i64, 0_i64), (1, -3), (0, 0)] {
+        assert!(
+            rational_from_wire(&v1::Rational { num, den }).is_err(),
+            "非法有理数 {num}/{den} 必须被拒绝"
+        );
+    }
+    assert!(rational_from_wire(&v1::Rational { num: 3, den: 1 }).is_ok());
+}
+
+/// 属性值不是合法 JSON 时必须报错，不能静默当 `null`。
+///
+/// LWW 已经把这个值当成"最后写入"传播出去了；静默变 `null` 等于用空值覆盖真实值。
+#[test]
+fn malformed_property_json_is_refused() {
+    let bad = v1::PropertyOverrides {
+        key: "opacity".to_string(),
+        value_json: "{不是 JSON".to_string(),
+        last_write: Some(v1::LogicalClock {
+            lamport: 1,
+            actor: "alice".to_string(),
+            seq: 1,
+        }),
+    };
+    assert!(property_from_wire(&bad).is_err(), "坏 JSON 必须报错");
+
+    // 缺 last_write 同样必须报错（LWW 没有决胜依据）。
+    let no_clock = v1::PropertyOverrides {
+        key: "opacity".to_string(),
+        value_json: "1".to_string(),
+        last_write: None,
+    };
+    assert!(
+        property_from_wire(&no_clock).is_err(),
+        "缺 last_write 必须报错"
+    );
+}
+
+/// 随机字节不得被解成一条 op（解析失败必须是错误，不能是"空 op"）。
+#[test]
+fn garbage_bytes_are_refused() {
+    for garbage in [
+        vec![0xFF_u8; 16],
+        vec![0x08],             // 截断的 varint 头
+        vec![0x0A, 0xFF, 0x01], // 长度前缀声明 255 字节但没有数据
+    ] {
+        let result = decode_op(&garbage);
+        // 允许"解析成功但语义校验失败"（例如缺 id/kind），
+        // 但**不允许**解出一个能用的 op。
+        if let Ok(op) = result {
+            unreachable!("垃圾字节被解成了 op：{op:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4) RepairNotice 的字段名以 proto 为准（K-07）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn repair_notice_uses_proto_field_names() {
+    let notice = RepairNotice::with_diff(
+        op_id(3, "alice", 1),
+        "zero_duration_to_one_frame",
+        "片段时长为 0，已恢复为一帧",
+        "0µs",
+        "33367µs",
+    );
+
+    // 编码侧必须写进 proto 的 `before_json` / `after_json` 两个字段。
+    let wire = repair_to_wire(&notice);
+    assert_eq!(wire.before_json, "0µs", "必须写 proto 的 before_json");
+    assert_eq!(wire.after_json, "33367µs", "必须写 proto 的 after_json");
+    assert_eq!(wire.rule, "zero_duration_to_one_frame");
+
+    // 往返必须一致（字段名映射错了这里就会露）。
+    let back = repair_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back, notice, "RepairNotice 必须往返一致");
+
+    // 缺失 op_id 必须报错。
+    let mut no_op = wire;
+    no_op.op_id = None;
+    assert!(repair_from_wire(&no_op).is_err(), "缺 op_id 必须报错");
+}
+
+// ---------------------------------------------------------------------------
+// 5) 快照往返（JoinRoomResponse.snapshot）
+// ---------------------------------------------------------------------------
+
+/// 快照必须能完整往返：工程的元数据 + 全部轨道 + 全部片段。
+///
+/// 这是 `JoinRoomResponse.snapshot` 的载荷，也是新客户端"第一次看到工程"的唯一来源 ——
+/// 它丢一个字段，新客户端就会拿着一个错的工程开始编辑。
+#[test]
+fn snapshot_round_trips_project_tracks_and_clips() {
+    // 骨架给的是**两条轨道**（一条序列型、一条时间型），但**没有片段** ——
+    // 片段要靠 insert op 插进去。因此这里真的插一条，让快照带上真实的片段。
+    let mut store = draftlink_model::skeleton_timeline("alice");
+    insert_one_clip(&mut store, "c-snap");
+
+    let timeline: &Timeline = &store.timeline;
+    let tracks: Vec<Track> = timeline.tracks.values().cloned().collect();
+    let clips: Vec<Clip> = timeline.clips.values().cloned().collect();
+    assert!(!tracks.is_empty(), "骨架必须带轨道，否则这条测试等于没测");
+    assert!(
+        !clips.is_empty(),
+        "插入之后必须真有片段，否则这条测试等于没测"
+    );
+
+    let wire = snapshot_to_wire(&timeline.project, &tracks, &clips);
+    let (project, restored_tracks, restored_clips) =
+        snapshot_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
+
+    assert_eq!(project, timeline.project, "工程元数据必须保真");
+    assert_eq!(restored_tracks.len(), tracks.len(), "轨道数必须一致");
+    assert_eq!(restored_clips.len(), clips.len(), "片段数必须一致");
+
+    // 轨道逐字段相等（顺序按 id 排序后比较）。
+    let mut expected_tracks = tracks.clone();
+    expected_tracks.sort_by(|a, b| a.track_id.cmp(&b.track_id));
+    assert_eq!(restored_tracks, expected_tracks, "轨道必须逐字段保真");
+
+    // 片段：用户意图字段必须相等（决胜时钟不由 wire 传，见上面的专门测试）。
+    let mut expected_clips = clips.clone();
+    expected_clips.sort_by(|a, b| a.clip_id.cmp(&b.clip_id));
+    for (restored, expected) in restored_clips.iter().zip(&expected_clips) {
+        assert_eq!(restored.clip_id, expected.clip_id);
+        assert_eq!(restored.track_id, expected.track_id);
+        assert_eq!(restored.asset_id, expected.asset_id);
+        assert_eq!(restored.source_in, expected.source_in);
+        assert_eq!(restored.source_out, expected.source_out);
+        assert_eq!(restored.anchor, expected.anchor);
+    }
+}
+
+/// 往骨架里插一条片段（走真实的 op 通路，不是手改状态）。
+///
+/// 用 op 而不是直接改 `timeline.clips`：手改会绕过 `apply_insert` 建立的
+/// `order_clock` 等状态，那样测出来的片段形状**不是生产里会出现的形状**。
+fn insert_one_clip(store: &mut TimelineStore, clip_id: &str) {
+    let clip = Clip {
+        clip_id: clip_id.to_string(),
+        track_id: "track-video-1".to_string(),
+        asset_id: "sha256:feedface".to_string(),
+        source_in: Rational::ZERO,
+        source_out: Rational::micros(3_000_000),
+        anchor: Anchor::tail(),
+        order_clock: None,
+        place_clock: None,
+        start: Rational::ZERO,
+        cut_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    };
+    let op = Op {
+        // opId 必须由持有逻辑时钟的 `TimelineStore` 分配，不能自己拼
+        // （自己拼会与既有 op 撞 `(actor, seq)`，被幂等层静默丢弃）。
+        id: store.next_op_id(),
+        room_id: "room-1".to_string(),
+        deps: Vec::new(),
+        model_version: store.timeline.project.model_version.clone(),
+        kind: Operation::InsertClip(Box::new(InsertClipOp {
+            clip,
+            anchor: Anchor::tail(),
+            on_anchor_deleted: DeletePolicy::Recycle,
+        })),
+    };
+    let _ = store.apply(&op);
+    assert!(
+        store.timeline.clips.contains_key(clip_id),
+        "插入之后片段必须在时间线里（否则测试等于没测）"
+    );
+}
+
+/// 快照编码必须**逐字节确定**（同输入两次相同）。
+///
+/// 两端的 `BTreeMap` 迭代序本来就相同，但"本来就相同"不是不变量 ——
+/// 一旦有人换成 `HashMap`，这条测试会立刻发现。
+#[test]
+fn snapshot_encoding_is_byte_deterministic() {
+    let store = draftlink_model::skeleton_timeline("alice");
+    let tracks: Vec<Track> = store.timeline.tracks.values().cloned().collect();
+    let clips: Vec<Clip> = store.timeline.clips.values().cloned().collect();
+
+    let a = snapshot_to_wire(&store.timeline.project, &tracks, &clips).encode_to_vec();
+    let b = snapshot_to_wire(&store.timeline.project, &tracks, &clips).encode_to_vec();
+    assert_eq!(a, b, "同一份快照两次编码必须逐字节相同");
+
+    // 传入顺序被打乱也必须编出同样的字节（内部先排序）。
+    let mut shuffled_tracks = tracks.clone();
+    shuffled_tracks.reverse();
+    let mut shuffled_clips = clips.clone();
+    shuffled_clips.reverse();
+    let c = snapshot_to_wire(&store.timeline.project, &shuffled_tracks, &shuffled_clips)
+        .encode_to_vec();
+    assert_eq!(
+        a, c,
+        "传入顺序不得影响字节 —— 否则两端各自的迭代序会让快照不可比"
+    );
+}
+
+/// 泛型编解码通路（`encode` / `decode`）在真实消息上可用。
+#[test]
+fn generic_encode_decode_works_on_real_messages() {
+    let request = v1::PullOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        have: vec![v1::LogicalClock {
+            lamport: 4,
+            actor: "bob".to_string(),
+            seq: 2,
+        }],
+    };
+    let bytes = encode(&request);
+    let back: v1::PullOpsRequest = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back, request, "通用编解码必须往返一致");
+
+    // 垃圾字节必须报传输错误，而不是给一个默认消息。
+    assert!(decode::<v1::PullOpsRequest>(&[0xFF; 8]).is_err());
+}

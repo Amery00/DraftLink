@@ -1,0 +1,98 @@
+{
+  "id": "S0-06",
+  "title": "断线 30 分钟后重连合并：离线改动 100% 保留",
+  "source": "WS2-02",
+  "schema_version": 1,
+  "notes": "alice 断线期间产生 100 次离线写（repeat:100，lamport/seq 由驱动按该 actor 本地计数器自动分配，值形如 \"take-1\"..\"take-100\"）；bob 在线做了 1 次属性写与 1 次插入。重连后 held_steps 全部 merged，alice 的 pending 归零、离线改动 100% 保留，最终 take 为最后一次写入 \"take-100\"。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "connection": "offline",
+      "repeat": 100,
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "take",
+        "value_json": "\"take-${i}\""
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "reviewer",
+        "value_json": "\"bob\""
+      }
+    },
+    {
+      "id": "s3",
+      "actor": "bob",
+      "lamport": 2,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cB",
+          "track_id": "v1",
+          "asset_id": "asset-d",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 900, "den": 1 },
+          "anchor": { "clip_id": "c2", "before": false, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "eager"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1#*", "s2", "s3"],
+    "bob": ["s2", "s3", "s1#*"]
+  },
+  "reconnect": {
+    "actor": "alice",
+    "held_steps": ["s1#*"],
+    "merged_steps": ["s1#*"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "c2", "cB"] },
+    "assertions": [
+      { "path": "clip.c1.property.take", "eq": "take-100" },
+      { "path": "clip.c1.property.reviewer", "eq": "bob" },
+      { "actor": "alice", "path": "offline_ops_created", "eq": 100 },
+      { "actor": "alice", "path": "offline_ops_merged", "eq": 100 },
+      { "actor": "alice", "path": "pending_intents", "eq": 0 },
+      { "path": "applied_ops", "eq": 102 },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "order.v1", "eq": ["c1", "c2", "cB"] }
+    ]
+  }
+}

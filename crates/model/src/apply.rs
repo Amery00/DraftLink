@@ -1,0 +1,1373 @@
+//! op 应用与约束修复器。
+//!
+//! 这一层是"协同语义"真正落地的地方，所以它的每一条规则都必须满足：
+//! **任意到达顺序 → 相同结果**。任何依赖 wall clock、依赖 HashMap 迭代顺序、
+//! 依赖"谁是先到的"的写法都是 bug（即便它在单机测试里看起来对）。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::operations::{
+    DeleteClipOp, InsertClipOp, MoveClipOp, Op, Operation, SetPropertyOp, SetTrackOp, TrimClipOp,
+    UndoOp,
+};
+use crate::time::{LogicalClock, OpId, Rational};
+use crate::timeline::{OpStatus, RepairNotice, Timeline};
+use crate::types::{
+    Anchor, AnnotatedAnchor, Clip, DeletePolicy, PropertyOverride, ResolutionVia, Tombstone, Track,
+    TrackKind,
+};
+
+/// 某个 actor 自己的操作栈（用于按人独立撤销，WS1-05）。
+///
+/// 撤销只允许回滚**本人**的操作，所以栈按 actor 分开存；这是"每人 50 次撤销、
+/// 他人成果零损失"这条判据的结构性保证，而不是靠调用方自觉。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActorStack {
+    /// 本人已生效、且未被撤销的操作，按 (lamport, seq) 升序。
+    pub applied: Vec<OpId>,
+    /// 已撤销、可重做的操作。
+    pub undone: Vec<OpId>,
+}
+
+/// 操作历史：`OpId -> Op`，外加按人的撤销/重做栈。
+///
+/// **为什么必须有它**：撤销的语义是"应用逆操作"，而不是"回到某个快照"。
+/// 快照回滚在多人场景下等于把别人的改动一起吞掉 —— 那是 D0 级数据事故。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct History {
+    /// 全部已生效 op。
+    pub ops: BTreeMap<OpId, Op>,
+    /// 按 actor 的撤销栈。
+    pub stacks: BTreeMap<String, ActorStack>,
+}
+
+impl History {
+    /// 空历史。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&mut self, op: &Op) {
+        let actor = op.actor().to_string();
+        let stack = self.stacks.entry(actor).or_default();
+        stack.applied.push(op.id.clone());
+        stack.undone.clear();
+        self.ops.insert(op.id.clone(), op.clone());
+    }
+
+    /// 取某 actor 最近一条尚未被撤销的操作。
+    #[must_use]
+    pub fn latest_live_op(&self, actor: &str) -> Option<&Op> {
+        let stack = self.stacks.get(actor)?;
+        let id = stack.applied.last()?;
+        self.ops.get(id)
+    }
+
+    fn mark_undone(&mut self, actor: &str, count: usize) -> Vec<OpId> {
+        let Some(stack) = self.stacks.get_mut(actor) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for _ in 0..count {
+            if let Some(id) = stack.applied.pop() {
+                stack.undone.push(id.clone());
+                out.push(id);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn mark_redone(&mut self, actor: &str, count: usize) -> Vec<OpId> {
+        let Some(stack) = self.stacks.get_mut(actor) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for _ in 0..count {
+            if let Some(id) = stack.undone.pop() {
+                stack.applied.push(id.clone());
+                out.push(id);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// 应用一个 op 到时间线，并把所有修复记录写进 `repairs`。
+///
+/// 返回 `OpStatus::Rejected` 时，时间线必须**保持原样**（要么全生效，要么不变），
+/// 否则重放会因"部分生效"而产生不可复现的状态。
+pub fn apply_operation(
+    timeline: &mut Timeline,
+    op: &Op,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    match &op.kind {
+        Operation::MoveClip(o) => apply_move(timeline, op, o.as_ref(), repairs),
+        Operation::InsertClip(o) => apply_insert(timeline, op, o.as_ref(), repairs),
+        Operation::TrimClip(o) => apply_trim(timeline, op, o, repairs),
+        Operation::DeleteClip(o) => apply_delete(timeline, op, o, repairs),
+        Operation::SetProperty(o) => apply_set_property(timeline, op, o, repairs),
+        Operation::SetTrack(o) => apply_set_track(timeline, op, o, repairs),
+        Operation::Undo(_) => OpStatus::Rejected,
+    }
+}
+
+/// 与 [`apply_operation`] 相同，但同时维护 [`History`]（撤销/重做需要它）。
+///
+/// 纵切骨架与 SimClient 都应该走这个入口，避免出现"有的地方记历史、有的地方不记"
+/// 的裂缝 —— 那会让撤销在离线重连后行为不一致。
+pub fn apply_with_history(
+    timeline: &mut Timeline,
+    history: &mut History,
+    op: &Op,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    if let Operation::Undo(undo) = &op.kind {
+        return apply_undo(timeline, history, op, undo, repairs);
+    }
+    let status = apply_operation(timeline, op, repairs);
+    if status == OpStatus::Applied {
+        history.record(op);
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// 单条 op 的应用
+// ---------------------------------------------------------------------------
+
+fn apply_move(
+    timeline: &mut Timeline,
+    op: &Op,
+    mv: &MoveClipOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    if !timeline.clips.contains_key(&mv.clip_id) {
+        return OpStatus::Rejected;
+    }
+    let Some(kind) = track_kind(timeline, &mv.to_track_id) else {
+        return OpStatus::Rejected;
+    };
+
+    // 位置/锚点走 **LWW**：只有比现有写入更新的移动才能生效。
+    //
+    // 为什么必须有它：一条移动可能因为"目标片段还没到"而被暂缓，稍后才排空重放；
+    // 若不做 LWW 判定，这条**迟到的旧移动**会覆盖掉更新的移动。
+    // 实测症状：正序收敛到 `c0.anchor = Some("c1")`，逆序收敛到 `None`（真正的状态分歧）。
+    // 顺序与 `apply_trim` 一致：先判存在性（否则暂缓），再判 LWW（否则是败者，丢弃）。
+    let existing_place = timeline
+        .clips
+        .get(&mv.clip_id)
+        .and_then(|c| c.place_clock.clone());
+    if let Some(existing) = &existing_place {
+        if op.id.clock <= *existing {
+            return OpStatus::Duplicate;
+        }
+    }
+    // 先记下旧值（既用于判断"到底动没动"，也用于修复项的 before 文案）
+    let (before_track, before_anchor, before_start, before_place) = timeline
+        .clips
+        .get(&mv.clip_id)
+        .map(|c| {
+            (
+                c.track_id.clone(),
+                c.anchor.clone(),
+                c.start,
+                c.place_clock.clone(),
+            )
+        })
+        .unwrap_or_else(|| (String::new(), Anchor::tail(), Rational::ZERO, None));
+
+    // 自锚点归一化：在改写处**直接返回**"是否发生了归一化"这个事实。
+    //
+    // 不要事后用 `stored_anchor != mv.to_anchor` 去推断：当用户就是锚到"自己之前"
+    // 而 before=true 时，归一化结果 `Anchor::head()` 与输入**恰好相等**，
+    // 事后判据会得出"没归一化"的错误结论，于是这次状态变化没有任何可见记录
+    // （P6 属性抓到过这个）。事实要在发生的那一刻记下来，而不是事后反推。
+    let mut anchor_normalized = false;
+    if let Some(clip) = timeline.clips.get_mut(&mv.clip_id) {
+        clip.track_id.clone_from(&mv.to_track_id);
+        // 把片段锚到"它自己之前/之后"是没有意义的输入（"我排在我前面"不是顺序，
+        // 是数据错误）。若不归一化，这个自锚点会被存进状态并参与收敛比较 ——
+        // 实测中它导致一端是 `Some("c0")`、另一端是 `None`，即真正的状态分歧。
+        clip.anchor = if mv.to_anchor.clip_id.as_deref() == Some(mv.clip_id.as_str()) {
+            anchor_normalized = true;
+            if mv.to_anchor.before {
+                Anchor::head()
+            } else {
+                Anchor::tail()
+            }
+        } else {
+            mv.to_anchor.clone()
+        };
+        clip.start = mv.to_start;
+        // 记下这次写入的时钟：后续移动的 LWW 判定以它为基准。
+        clip.place_clock = Some(op.id.clock.clone());
+    }
+
+    // 顺序表是**由锚点推导的缓存**（见 `reconcile_sequences`），所以这里只需在
+    // 片段归属轨道变化后重建；不要在移动时手工插入某个位置 ——
+    // 手工插入就是"把到达顺序写进状态"，那是并发插入发散的根因。
+    reconcile_sequences(timeline, repairs, op);
+
+    if kind == TrackKind::Timed {
+        // 时间型轨道：位置为真相。移动到新位置后立刻做一次确定性重叠修复，
+        // 保证"任何一次 apply 之后时间线都是合法的"这条不变量成立。
+        push_back_from(timeline, &mv.to_track_id, &mv.clip_id, op, repairs);
+    }
+
+    // 正常移动（锚点/位置真的变了）也必须留下可见记录。
+    // P6 属性要求"任何状态变化都可被观测"：缺了它，片段会悄悄换位置而没有记录，
+    // 事后无法回答"这个片段为什么在这"。注意只在真正改动时才报，避免提示噪音。
+    //
+    // 判据用**改动前快照**（before_*）与归一化事实，不要拿当前值去比 op 的意图值 ——
+    // 后者在正常路径上恒等，会让判据永远为 false 从而静默生效（trim 那边踩过同一个坑）。
+    //
+    // 注意 `place_clock` 也是状态的一部分：即便锚点与位置都没变（例如"把已在头部的
+    // 片段再移到头部"），记下这次写入时钟本身就是一次状态变化 —— 它会影响后续
+    // 移动的 LWW 判定。漏掉它就会出现"指纹变了但没有 RepairNotice"（P6 抓到过）。
+    let clip_moved = timeline
+        .clips
+        .get(&mv.clip_id)
+        .map(|c| {
+            c.track_id != before_track
+                || c.anchor != before_anchor
+                || c.start != before_start
+                || c.place_clock != before_place
+        })
+        .unwrap_or(false);
+    if (clip_moved || anchor_normalized) && repairs.is_empty() {
+        repairs.push(RepairNotice::with_diff(
+            op.id.clone(),
+            if anchor_normalized {
+                "anchor_self_reference_normalized"
+            } else {
+                "move_applied"
+            },
+            if anchor_normalized {
+                format!(
+                    "片段 {} 的锚点指向它自己（无意义），已归一化为轨道端点；顺序未按原意改变",
+                    mv.clip_id
+                )
+            } else {
+                format!("片段 {} 已移动（用户意图被原样采用）", mv.clip_id)
+            },
+            format!("track={before_track} anchor={before_anchor:?} start={before_start:?}"),
+            timeline
+                .clips
+                .get(&mv.clip_id)
+                .map(|c| {
+                    format!(
+                        "track={} anchor={:?} start={:?}",
+                        c.track_id, c.anchor, c.start
+                    )
+                })
+                .unwrap_or_default(),
+        ));
+    }
+
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
+fn apply_insert(
+    timeline: &mut Timeline,
+    op: &Op,
+    ins: &InsertClipOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let Some(kind) = track_kind(timeline, &ins.clip.track_id) else {
+        return OpStatus::Rejected;
+    };
+    if timeline.clips.contains_key(&ins.clip.clip_id) {
+        // 同 id 片段已存在 = 该 op 已被处理过（去重层的兜底）。
+        return OpStatus::Duplicate;
+    }
+
+    let mut clip = ins.clip.clone();
+    clip.anchor = ins.anchor.clone();
+    // 定序身份 = 本片段 OpId 的时钟，**只在这里写一次**，之后任何移动都不改它。
+    // 为什么不让调用方在载荷里自带：那会变成"外部可伪造的排序权重"，
+    // 而排序身份必须由"谁在什么时候插入了它"唯一决定（见 `Clip::order_clock`）。
+    clip.order_clock = Some(op.id.clock.clone());
+    let track_id = clip.track_id.clone();
+    let clip_id = clip.clip_id.clone();
+    timeline.clips.insert(clip_id.clone(), clip);
+
+    // 无论哪种轨道，顺序表都按锚点重建（它是缓存，不是状态真相）。
+    let mut order_repairs = Vec::new();
+    reconcile_sequences(timeline, &mut order_repairs, op);
+    repairs.extend(order_repairs);
+
+    if kind == TrackKind::Timed {
+        // 时间型轨道：位置为真相，插入可能造成重叠。立即跑一次**确定性**的重叠
+        // 修复，让"插入后状态必须合法"在每条 op 上都成立。
+        // 关键：这次修复的结果与到达顺序无关（见 `push_back_from` 的排序依据）。
+        push_back_from(timeline, &track_id, &clip_id, op, repairs);
+    }
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
+fn apply_trim(
+    timeline: &mut Timeline,
+    op: &Op,
+    trim: &TrimClipOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let frame = timeline.project.frame_duration();
+
+    // ⚠️ 顺序很重要：**先判存在性，再判 LWW**。
+    //
+    // 反过来的话，一条"目标片段还没到达"的裁剪会走进 LWW 分支：此时没有
+    // `cut_clock` 可比，判定结果与"这条 op 是迟到的旧写入"无法区分，于是它被
+    // 当成 Duplicate 永久丢弃 —— 收敛就此失败（实测：P6 报"状态变了却没有修复项"，
+    // 根因正是某条裁剪悄悄消失了）。
+    //
+    // 正确顺序：目标不存在 ⇒ 暂缓（可重试）；目标存在 ⇒ 再按 LWW 决胜。
+    if !timeline.clips.contains_key(&trim.clip_id) {
+        return OpStatus::Rejected;
+    }
+
+    // 切点走 **LWW**：只有"比现有写入更新的"裁剪才能生效，否则说明这条 op
+    // 是迟到的旧写入（并发裁剪的败者），必须丢弃 —— 这正是 LWW 的定义。
+    //
+    // 少了这一步，并行裁剪会变成"最后到达者赢"，两端因到达顺序不同而收敛到
+    // 不同时长（实测差异恰好是一帧）。
+    let existing_clock = timeline
+        .clips
+        .get(&trim.clip_id)
+        .and_then(|c| c.cut_clock.clone());
+    if let Some(existing) = &existing_clock {
+        if op.id.clock <= *existing {
+            return OpStatus::Duplicate;
+        }
+    }
+
+    // 在改写之前捕获旧切点。
+    //
+    // ⚠️ 这里必须"先存后改"：先前版本的判据是拿改完后的 `c.source_out` 去比
+    // `trim.new_source_out` —— 而那个值已经被改成新值了，判据恒为 false，
+    // 于是正常裁剪**静默生效**（P6 抓到的正是这个）。比较的基准必须是改动前的状态。
+    let (prev_in, prev_out) = timeline
+        .clips
+        .get(&trim.clip_id)
+        .map(|c| (c.source_in, c.source_out))
+        .unwrap_or((Rational::ZERO, Rational::ZERO));
+
+    // 先取出需要的信息，再释放对 clips 的可变借用：
+    // 下面要调用会读整条时间线的修复函数，借用必须已经结束。
+    let track_id = {
+        let Some(clip) = timeline.clips.get_mut(&trim.clip_id) else {
+            return OpStatus::Rejected;
+        };
+
+        let mut new_in = trim.new_source_in;
+        let mut new_out = trim.new_source_out;
+
+        // 修复规则 1：零/负时长 → 1 帧（§1.2）。先修 out，再修 in，保证确定性。
+        // 用 `is_none_or` 而不是 `map_or(true, ...)`：语义相同，但前者是 clippy 推荐写法
+        // （`None` 分支不可能是 `false` 时，`map_or` 的默认值容易读成"另一种情况"）。
+        if new_out
+            .checked_sub(new_in)
+            .is_none_or(Rational::is_non_positive)
+        {
+            let clamped = new_in.checked_add(frame);
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "zero_duration_to_one_frame".to_string(),
+                message: format!(
+                    "裁剪后时长不足一帧，已夹取为 1 帧（{:?} → {:?}）",
+                    trim.new_source_out, clamped
+                ),
+                before: format!("in={:?} out={:?}", new_in, new_out),
+                after: format!("in={:?} out={:?}", new_in, clamped),
+            });
+            new_out = clamped.unwrap_or(new_in);
+        }
+
+        // 修复规则 2：入点不得为负（素材从 0 开始）。
+        if new_in < Rational::ZERO {
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "source_in_negative_clamped".to_string(),
+                message: "入点早于素材起点，已夹取到 0".to_string(),
+                before: format!("{new_in:?}"),
+                after: format!("{:?}", Rational::ZERO),
+            });
+            new_in = Rational::ZERO;
+        }
+
+        // 修复规则 3：出点不得早于入点（上面已保证），且保留至少一帧。
+        if let Some(d) = new_out.checked_sub(new_in) {
+            if d.is_non_positive() || d < frame {
+                let clamped = new_in.checked_add(frame);
+                repairs.push(RepairNotice {
+                    op_id: op.id.clone(),
+                    rule: "min_one_frame_enforced".to_string(),
+                    message: "裁剪结果短于一帧，已恢复为 1 帧".to_string(),
+                    before: format!("dur={d:?}"),
+                    after: format!("in={new_in:?} out={clamped:?}"),
+                });
+                new_out = clamped.unwrap_or(new_in);
+            }
+        }
+
+        clip.source_in = new_in;
+        clip.source_out = new_out;
+        // 记下这次写入的时钟：它是后续 LWW 判定的基准。
+        clip.cut_clock = Some(op.id.clock.clone());
+        clip.track_id.clone()
+    };
+
+    // 正常裁剪（没有触发任何夹取规则）也必须留下可见记录。
+    //
+    // 为什么"正常生效"也要报：P6 属性要求**任何状态变化都可被观测**。缺了这条，
+    // 时间线会悄悄变长/变短而没有任何记录，事后审计与"为什么这版草稿和上次不同"
+    // 就无法回答。注意不要与上面三条夹取规则重复：只有真正改动了切点时才报。
+    {
+        let now = timeline
+            .clips
+            .get(&trim.clip_id)
+            .map(|c| (c.source_in, c.source_out));
+        let changed = matches!(now, Some((i, o)) if i != prev_in || o != prev_out);
+        if changed && repairs.is_empty() {
+            repairs.push(RepairNotice::with_diff(
+                op.id.clone(),
+                "trim_applied",
+                format!(
+                    "片段 {} 的切点已更新（用户意图被原样采用，未触发夹取）",
+                    trim.clip_id
+                ),
+                format!("in={prev_in:?} out={prev_out:?}"),
+                now.map(|(i, o)| format!("in={i:?} out={o:?}"))
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+
+    if trim.ripple {
+        // 波纹裁剪：序列型轨道上，顺序本身决定了后续片段顺移，无需改别人的字段。
+        // 时间型轨道上才需要推后后续片段的 start。
+        if let Some(kind) = track_kind(timeline, &track_id) {
+            if kind == TrackKind::Timed {
+                push_back_from(timeline, &track_id, &trim.clip_id, op, repairs);
+            }
+        }
+    }
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
+fn apply_delete(
+    timeline: &mut Timeline,
+    op: &Op,
+    del: &DeleteClipOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    if !timeline.clips.contains_key(&del.clip_id) {
+        return OpStatus::Rejected;
+    }
+    let Some(clip) = timeline.clips.get_mut(&del.clip_id) else {
+        return OpStatus::Rejected;
+    };
+    let already = clip.tombstone.clone();
+    match already {
+        // 已删除：幂等。语义一致地重复删除不报"新修复"，避免制造收敛噪声。
+        Some(_) => return OpStatus::Duplicate,
+        None => {
+            clip.tombstone = Some(Tombstone {
+                deleted_by: op.actor().to_string(),
+                deleted_at: op.id.clock.clone(),
+                recycle_window_ms: match del.policy {
+                    DeletePolicy::Eager => 0,
+                    DeletePolicy::Recycle => del.recycle_window_ms,
+                },
+                // 策略显式记录（不要靠 recycle_window_ms 反推意图，见 types.rs 的说明）。
+                policy: del.policy,
+            });
+        }
+    }
+    repairs.push(RepairNotice {
+        op_id: op.id.clone(),
+        rule: "delete_tombstoned".to_string(),
+        message: match del.policy {
+            DeletePolicy::Eager => "片段已删除".to_string(),
+            DeletePolicy::Recycle => format!(
+                "片段已移入回收区（{} 毫秒内协作者的插入仍可找回）",
+                del.recycle_window_ms
+            ),
+        },
+        before: format!("clip={}", del.clip_id),
+        after: "deleted".to_string(),
+    });
+
+    // 顺序表是锚点的纯函数（见 `reconcile_sequences`），删除改变了成员集合与锚点可达性，
+    // 因此必须重建。这里不手工删条目 —— 手工维护就是"把到达顺序写进状态"的老问题。
+    reconcile_sequences(timeline, repairs, op);
+
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
+fn apply_set_property(
+    timeline: &mut Timeline,
+    op: &Op,
+    set: &SetPropertyOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    // 先把 project_id 取出来：后面要可变借用 clips，不能再同时读 timeline.project。
+    let project_id = timeline.project.project_id.clone();
+    let Some(clip) = timeline.clips.get_mut(&set.target_id) else {
+        // 工程级属性（target_id == project_id）：阶段 0 **不改工程设置**（那属于契约级变更，
+        // 必须走变更单，§3），但也不能静默吞掉 —— 否则用户改了帧率却什么都没发生，
+        // 他会以为已经改好了。所以落一条明确的"未生效"记录。
+        return if set.target_id == project_id {
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "project_property_not_applied".to_string(),
+                message: format!(
+                    "工程级属性 {} 未生效：工程设置（帧率/分辨率/色彩空间）的变更属于契约级变更，需走变更单",
+                    set.key
+                ),
+                before: String::new(),
+                after: set.value.to_string(),
+            });
+            OpStatus::Rejected
+        } else {
+            OpStatus::Rejected
+        };
+    };
+
+    // 属性 LWW：按逻辑时钟全序决胜。写入时钟 ≥ 现值时钟才生效，
+    // 否则说明这条 op 是"迟到的旧写入"，必须被丢弃 —— 这正是 LWW 的定义。
+    let write = &op.id.clock;
+    match clip.properties.iter_mut().find(|p| p.key == set.key) {
+        Some(existing) => {
+            if write > &existing.last_write {
+                repairs.push(RepairNotice {
+                    op_id: op.id.clone(),
+                    rule: "property_lww_overwrite".to_string(),
+                    message: format!("属性 {} 被更新的写入覆盖", set.key),
+                    before: format!("{}", existing.value),
+                    after: format!("{}", set.value),
+                });
+                existing.value = set.value.clone();
+                existing.last_write = write.clone();
+                timeline.bump_revision();
+                OpStatus::Applied
+            } else {
+                OpStatus::Duplicate
+            }
+        }
+        None => {
+            clip.properties.push(PropertyOverride {
+                key: set.key.clone(),
+                value: set.value.clone(),
+                last_write: write.clone(),
+            });
+            clip.properties.sort_by(|a, b| a.key.cmp(&b.key));
+            timeline.bump_revision();
+            OpStatus::Applied
+        }
+    }
+}
+
+fn apply_set_track(
+    timeline: &mut Timeline,
+    op: &Op,
+    set: &SetTrackOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    // 不需要 mut：整条轨道是整体替换进 tracks 的，没有逐字段改写。
+    let track = set.track.clone();
+    // 轨道 id 与 index 的一致性由 op 载荷保证；这里只做类型变更的可见化。
+    if let Some(old) = timeline.tracks.get(&track.index) {
+        if old.track_id != track.track_id {
+            // 同一层序换了轨道 = 结构性变更，必须可见。
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "track_index_replaced".to_string(),
+                message: format!(
+                    "层序 {} 上的轨道由 {} 替换为 {}",
+                    track.index, old.track_id, track.track_id
+                ),
+                before: old.track_id.clone(),
+                after: track.track_id.clone(),
+            });
+        }
+        if old.kind != track.kind {
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "track_kind_changed".to_string(),
+                message: format!(
+                    "轨道 {} 的语义由 {:?} 改为 {:?}（顺序真相 vs 位置真相的切换，影响存量工程）",
+                    track.track_id, old.kind, track.kind
+                ),
+                before: format!("{:?}", old.kind),
+                after: format!("{:?}", track.kind),
+            });
+        }
+    }
+    if track.locked {
+        // 明确：locked 不是互斥锁，只是所有权提醒（WS2-04）。
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "track_lock_is_hint_only".to_string(),
+            message: format!(
+                "轨道 {} 标记为「{} 负责」：这是提醒，不会阻止任何人编辑",
+                track.track_id,
+                track
+                    .owner_hint
+                    .clone()
+                    .unwrap_or_else(|| "未指定".to_string())
+            ),
+            before: String::new(),
+            after: "hint".to_string(),
+        });
+    }
+    // 新建轨道本身也是一次状态变化，必须可见（否则"轨道哪来的"无法追溯）。
+    if !timeline.tracks.contains_key(&track.index) {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "track_created".to_string(),
+            message: format!(
+                "新建轨道 {}（层序 {}，语义 {:?}）",
+                track.track_id, track.index, track.kind
+            ),
+            before: String::new(),
+            after: track.track_id.clone(),
+        });
+    }
+    timeline.tracks.insert(track.index, track);
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
+fn apply_undo(
+    timeline: &mut Timeline,
+    history: &mut History,
+    op: &Op,
+    undo: &UndoOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let actor = op.actor().to_string();
+    if undo.actor != actor {
+        // 按人独立：不能替别人撤销。
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "undo_actor_mismatch".to_string(),
+            message: "撤销只能作用于本人的操作，已忽略".to_string(),
+            before: undo.actor.clone(),
+            after: actor,
+        });
+        return OpStatus::Rejected;
+    }
+    let count = undo.undone_op_ids.len().max(1);
+    let targets: Vec<OpId> = if undo.undone_op_ids.is_empty() {
+        history
+            .latest_live_op(&undo.actor)
+            .map(|o| vec![o.id.clone()])
+            .unwrap_or_default()
+    } else {
+        undo.undone_op_ids.clone()
+    };
+    if targets.is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "undo_nothing_to_undo".to_string(),
+            message: "没有可撤销的操作".to_string(),
+            before: String::new(),
+            after: String::new(),
+        });
+        return OpStatus::Rejected;
+    }
+
+    // 逆操作栈：从最近一条开始逐条反向应用。
+    let mut applied_any = false;
+    for target in &targets {
+        let Some(original) = history.ops.get(target).cloned() else {
+            continue;
+        };
+        let inverse = invert(&original);
+        let Some(inverse) = inverse else {
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "undo_not_invertible".to_string(),
+                message: format!("操作 {:?} 无法构建逆操作，未撤销", target.clock),
+                before: format!("{:?}", original.kind),
+                after: String::new(),
+            });
+            continue;
+        };
+        // 逆操作以**撤销者本人**的身份与新的 opId 应用，因此在 CRDT 层它是一条新 op，
+        // 不会把别人的并发改动一起吞掉。
+        let inverse_op = Op {
+            id: op.id.clone(),
+            room_id: op.room_id.clone(),
+            deps: vec![target.clone()],
+            model_version: op.model_version.clone(),
+            kind: inverse,
+        };
+        let status = apply_operation(timeline, &inverse_op, repairs);
+        if status == OpStatus::Applied {
+            applied_any = true;
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "undo_inverse_applied".to_string(),
+                message: format!("已按逆操作撤销 {:?}", target.clock),
+                before: String::new(),
+                after: String::new(),
+            });
+        }
+    }
+
+    if applied_any {
+        if undo.redo {
+            let _ = history.mark_redone(&undo.actor, count);
+        } else {
+            let _ = history.mark_undone(&undo.actor, count);
+        }
+        timeline.bump_revision();
+        OpStatus::Applied
+    } else {
+        OpStatus::Rejected
+    }
+}
+
+/// 构造逆操作。
+///
+/// **注意**：撤销不是"恢复快照"。快照回滚会连带吞掉别人的并发改动，属于 D0 级数据事故。
+///
+/// **阶段 0 的能力边界（明确登记，不假装支持）**：
+/// - `InsertClip` 的逆 = 进回收区的删除：这是安全方向（删错可找回），B1 再做可逆的精确逆。
+/// - `MoveClip` / `TrimClip` / `DeleteClip` / `SetProperty` / `SetTrack` 的逆**需要 op 载荷里
+///   保存 before 值**，而阶段 0 的 op 载荷没有这些字段（proto 也一样）。加字段属于契约变更，
+///   必须走 `docs/contracts/` 变更单 + 三方评审（§3、§10 硬规矩 1）。
+///   所以这里一律返回 `None`，让 UI 得到"该操作暂不可撤销"的**可见**结果，
+///   而不是做一个会丢数据的假撤销。
+fn invert(op: &Op) -> Option<Operation> {
+    match &op.kind {
+        Operation::InsertClip(ins) => Some(Operation::DeleteClip(DeleteClipOp {
+            clip_id: ins.clip.clip_id.clone(),
+            // 插入的逆 = 删除，且必须进回收区：并发插入可能已经锚定到它。
+            policy: DeletePolicy::Recycle,
+            recycle_window_ms: 30_000,
+        })),
+        Operation::MoveClip(_)
+        | Operation::TrimClip(_)
+        | Operation::DeleteClip(_)
+        | Operation::SetProperty(_)
+        | Operation::SetTrack(_)
+        | Operation::Undo(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 顺序与重叠修复
+// ---------------------------------------------------------------------------
+
+fn track_kind(timeline: &Timeline, track_id: &str) -> Option<TrackKind> {
+    timeline
+        .tracks
+        .values()
+        .find(|t| t.track_id == track_id)
+        .map(|t| t.kind)
+}
+
+/// 计算一条轨道上的确定性顺序（顺序表的唯一生成处）。
+///
+/// 定序规则见 `tests/timeline-scenarios/README.md` §2.2–§2.4，这里逐条对应：
+/// 1. 成员 = 本轨道上存活 + `Recycle` 墓碑的片段（`Eager` 墓碑**退出定序**）；
+/// 2. 逐个解析锚点（[`Timeline::resolve_anchor`]，唯一实现），建"before 在前"的边；
+/// 3. 组内 Kahn 拓扑排序，**同时就绪者取 OpId 最小者先输出**（`Clip::order_clock` 决胜）；
+/// 4. 成环时按同一全序打破，并产出可见修复。
+///
+/// 关于"组"：`at_head` / `middle` / `at_tail` 的分组与组优先级在**拓扑排序里是冗余的**
+/// —— `before/after` 的边加上"端点不引边"已经蕴含了组间的大方向，显式分组只会多一份
+/// 可能与边不一致的状态。因此这里只做一次全局 Kahn，结果与按组拼接等价，且少一处真相。
+/// 计算一条轨道上的确定性顺序（顺序表的唯一生成处）。
+///
+/// 实现**逐条对应** `tests/timeline-scenarios/README.md` §2.1–§2.4：
+///
+/// 1. **成员**：本轨道上存活 + `Recycle` 墓碑的片段（`Eager` 墓碑退出定序）；
+/// 2. **解析**：每个片段解析锚点（[`Timeline::resolve_anchor`]，唯一实现）；
+/// 3. **分组**（§2.2）：`at_head` / `at_tail` 各自带**闭包**，其余进 `middle`；
+/// 4. **组内定序**（§2.3）：Kahn，就绪集合取决胜键最小者（见 `sort_key`）；
+///    成环按同一决胜键打破并产出可见修复；
+/// 5. **拼接**（§2.4）：`at_head ++ middle ++ at_tail`，输出时过滤墓碑。
+///
+/// # 为什么必须分组，而不能只做一次全局拓扑排序
+///
+/// "锚到轨道端点"**不引边**（它只约束"在别人前面/后面"，不指定具体邻居）。
+/// 于是"锚到头部的片段"与"某个没有前驱的片段"在全局 Kahn 里都是就绪节点，
+/// 谁先被弹出就看决胜键 —— 但语义上前者**必须**排在后者之前。
+/// 实测（用例 S0-08）：carol 把 `c3` 移到轨道头部，全局 Kahn 排出
+/// `[c1, c2, c3]`，而规范要求 `[c3, c1, c2]`。分组正是为了把这个方向说清楚。
+fn recompute_track_order(
+    timeline: &Timeline,
+    track_id: &str,
+    op: &Op,
+) -> (Vec<String>, Vec<RepairNotice>) {
+    let mut repairs = Vec::new();
+
+    // --- 1. 成员 -----------------------------------------------------------
+    let members: Vec<String> = timeline
+        .clips
+        .values()
+        .filter(|c| c.track_id == track_id)
+        .filter(|c| match &c.tombstone {
+            None => true,
+            Some(t) => t.policy == DeletePolicy::Recycle,
+        })
+        .map(|c| c.clip_id.clone())
+        .collect();
+    if members.is_empty() {
+        return (Vec::new(), repairs);
+    }
+    // 成员集合用 owned String 而不是 &str：下面循环里的 target 是临时 String，
+    // 用 `set.contains(target.as_str())` 去查一个 `BTreeSet<&str>` 会因 Ord 的
+    // 借用形式不匹配而编译失败。用 owned String 最直白，也没有额外成本
+    // ——成员数量是"一条轨道上的片段数"，不是全局规模。
+    let member_set: BTreeSet<String> = members.iter().cloned().collect();
+
+    // --- 2. 定序决胜键 -----------------------------------------------------
+    // `place_clock`（最后一次写入锚点/位置）优先，缺失时退回到 `order_clock`
+    // （进入定序时的时钟 = 插入 op 的时钟）。
+    //
+    // 并发插入同一锚点时两者**相同**，所以 README §2.3 的"取 OpId 最小者先出"成立；
+    // 移动之后只有 `place_clock` 更新 —— 用插入时钟决胜会让"被移到最前面"的片段
+    // 排到最后（实测 S0-08 的原始症状）。
+    let sort_key = |clip_id: &String| -> (Option<LogicalClock>, String) {
+        let clock = timeline
+            .clips
+            .get(clip_id)
+            .and_then(|c| c.place_clock.clone().or_else(|| c.order_clock.clone()));
+        (clock, clip_id.clone())
+    };
+
+    // --- 3. 解析 + 分组 ----------------------------------------------------
+    let mut at_head: BTreeSet<String> = BTreeSet::new();
+    let mut at_tail: BTreeSet<String> = BTreeSet::new();
+    let mut middle: BTreeSet<String> = BTreeSet::new();
+    // 每个片段"解析到了谁、偏向哪边"。只对**解析到具体邻居**的片段有值。
+    let mut resolved_edges: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut fallback_events: Vec<(String, String, String)> = Vec::new();
+
+    for clip_id in &members {
+        let Some(clip) = timeline.clips.get(clip_id) else {
+            continue;
+        };
+        let resolved = timeline.resolve_anchor(&clip.anchor, Some(clip_id.as_str()), &member_set);
+        match resolved.target.clone() {
+            Some(target) => {
+                if resolved.via == ResolutionVia::Fallback {
+                    // 降级必须可见：用户的原锚点失效了，得让他知道插入被挪到了哪里。
+                    fallback_events.push((
+                        clip_id.clone(),
+                        target.clone(),
+                        format!("{:?}", clip.anchor),
+                    ));
+                }
+                resolved_edges.insert(clip_id.clone(), (target, resolved.before));
+            }
+            None => {
+                if resolved.via == ResolutionVia::FallbackBoundary {
+                    // fallback 链断裂，落回轨道端点 —— 插入没丢，但原锚点失效了，必须可见。
+                    fallback_events.push((
+                        clip_id.clone(),
+                        resolved.target_name().to_string(),
+                        "fallback 链断裂，回退到轨道端点（插入未丢失）".to_string(),
+                    ));
+                }
+                if resolved.before {
+                    at_head.insert(clip_id.clone());
+                } else {
+                    at_tail.insert(clip_id.clone());
+                }
+            }
+        }
+    }
+    for clip_id in &members {
+        if !at_head.contains(clip_id) && !at_tail.contains(clip_id) {
+            middle.insert(clip_id.clone());
+        }
+    }
+
+    // **闭包**（README §2.2）：把"跟着头部/尾部一起走"的片段吸进对应组。
+    //
+    // ⚠️ 这里的规则比 README §2.2 的原文**更强**，而且是**必需的**：
+    // 原文只说"若某片段的 target 是 at_head 里的片段且 before == true，该片段也进 at_head"。
+    // 但"锚在 X 之前"意味着**本片段要排在 X 前面**，所以 X 在头部时它必然也在头部；
+    // 同理"锚在 X 之后"且 X 在尾部时本片段必然也在尾部。原文漏掉了这两个方向，
+    // 实现若照抄，就会出现"片段被移到头部、它前面的片段却还留在 middle（排在它后面）"
+    // 这种与用户意图相反的顺序 —— 实测（用例 S0-08）正是这个症状。
+    //
+    // 正确规则（两组的**成员谓词**，取不动点）：
+    // - `at_head`：自身锚到轨道头部，**或**它锚在某个 `at_head` 片段之前；
+    // - `at_tail`：自身锚到轨道尾部，**或**它锚在某个 `at_tail` 片段之后。
+    //
+    // 迭代是单调的（集合只增不减），所以必然收敛；上限是成员数。
+    for _round in 0..members.len().saturating_add(1) {
+        let mut changed = false;
+        for (clip_id, (target, before)) in &resolved_edges {
+            if *before && at_head.contains(target) && !at_head.contains(clip_id) {
+                at_head.insert(clip_id.clone());
+                changed = true;
+            }
+            if !*before && at_tail.contains(target) && !at_tail.contains(clip_id) {
+                at_tail.insert(clip_id.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // 分组是划分：先头部、再尾部，剩下的进 middle。
+    //
+    // ⚠️ `middle` 必须在**闭包之后**才能算准：闭包会把成员从 middle 挪进 head/tail，
+    // 若提前算一次又不删，同一个片段就会同时出现在两个组里，拼接后顺序里出现**重复条目**
+    // （实测：`[cA, cB, c1, cA, cB]`）。所以这里重建而不是增量维护 —— 重建是 3 行，
+    // 增量维护要记得每一处删除，而"记得"正是会漏的东西。
+    middle.clear();
+    for clip_id in &members {
+        if at_head.contains(clip_id) || at_tail.contains(clip_id) {
+            continue;
+        }
+        middle.insert(clip_id.clone());
+    }
+
+    // --- 4. 组内定序 + 拼接 ------------------------------------------------
+    // 迭代顺序（at_head → middle → at_tail）就是组优先级。
+    let mut order: Vec<String> = Vec::with_capacity(members.len());
+    for group in [&at_head, &middle, &at_tail] {
+        let (group_order, group_repairs) =
+            order_within_group(timeline, group, &resolved_edges, &sort_key, track_id, op);
+        repairs.extend(group_repairs);
+        order.extend(group_order);
+    }
+    // 理论上三组恰好覆盖全部成员；防御性地补上漏网者（并按决胜键排序，保持确定）。
+    if order.len() < members.len() {
+        let placed: BTreeSet<&String> = order.iter().collect();
+        let mut rest: Vec<String> = members
+            .iter()
+            .filter(|id| !placed.contains(id))
+            .cloned()
+            .collect();
+        rest.sort_by_key(&sort_key);
+        order.extend(rest);
+    }
+
+    // --- 5. 降级事件可见化 -------------------------------------------------
+    for (clip_id, target, detail) in fallback_events {
+        repairs.push(RepairNotice::with_diff(
+            op.id.clone(),
+            "anchor_fallback_applied",
+            format!("片段 {clip_id} 的锚点不可用，已回退到 {target}（插入未丢失）"),
+            detail,
+            format!("target={target}"),
+        ));
+    }
+
+    (order, repairs)
+}
+
+/// 一组内部的确定性拓扑排序（README §2.3）。
+///
+/// 边的方向 = "before 在前"；**只有落在本组内的边才参与**（跨组方向由组优先级保证）。
+/// 就绪集合取决胜键最小者；成环时按同一决胜键打破并产出可见修复。
+fn order_within_group(
+    timeline: &Timeline,
+    group: &BTreeSet<String>,
+    resolved_edges: &BTreeMap<String, (String, bool)>,
+    sort_key: &impl Fn(&String) -> (Option<LogicalClock>, String),
+    track_id: &str,
+    op: &Op,
+) -> (Vec<String>, Vec<RepairNotice>) {
+    let mut repairs = Vec::new();
+    if group.is_empty() {
+        return (Vec::new(), repairs);
+    }
+    let _ = timeline;
+
+    let mut in_degree: BTreeMap<String, usize> = group.iter().map(|id| (id.clone(), 0)).collect();
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for clip_id in group {
+        let Some((target, before)) = resolved_edges.get(clip_id) else {
+            continue;
+        };
+        if !group.contains(target) {
+            continue;
+        }
+        let (from, to) = if *before {
+            (clip_id.clone(), target.clone())
+        } else {
+            (target.clone(), clip_id.clone())
+        };
+        out.entry(from).or_default().push(to.clone());
+        *in_degree.entry(to).or_insert(0) += 1;
+    }
+
+    let mut order: Vec<String> = Vec::with_capacity(group.len());
+    let mut ready: BTreeSet<(Option<LogicalClock>, String)> = in_degree
+        .iter()
+        .filter(|(_, d)| **d == 0)
+        .map(|(id, _)| sort_key(id))
+        .collect();
+
+    while let Some(key) = ready.iter().next().cloned() {
+        ready.remove(&key);
+        let id = key.1;
+        order.push(id.clone());
+        if let Some(targets) = out.get(&id) {
+            for to in targets.clone() {
+                if let Some(d) = in_degree.get_mut(&to) {
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        ready.insert(sort_key(&to));
+                    }
+                }
+            }
+        }
+    }
+
+    // 环处理（锚点互指）：按决胜键顺序打破，**绝不静默**。
+    if order.len() < group.len() {
+        let placed: BTreeSet<&String> = order.iter().collect();
+        let mut unresolved: Vec<String> = group
+            .iter()
+            .filter(|id| !placed.contains(id))
+            .cloned()
+            .collect();
+        unresolved.sort_by_key(sort_key);
+        repairs.push(RepairNotice::with_diff(
+            op.id.clone(),
+            // 规则名是契约（UI 文案与断言依赖它），因此**不改名**即使实现细节变了。
+            "anchor_cycle_broken_by_clip_id",
+            format!(
+                "轨道 {} 上的锚点互相指向（成环），已按片段放置时钟顺序打破；受影响的片段：{}",
+                track_id,
+                unresolved.join(",")
+            ),
+            "cycle",
+            unresolved.join(","),
+        ));
+        order.extend(unresolved);
+    }
+
+    (order, repairs)
+}
+
+/// 按锚点重建**所有**轨道的顺序表。
+///
+/// 这是本文件最重要的一处设计决定，值得写清楚。
+///
+/// 第一版实现是在插入/移动时**把片段插到顺序表的某个下标**。它在单副本上完全正确，
+/// 却有一个致命性质：**顺序表是"到达顺序"的函数，而不是"锚点状态"的函数**。
+/// 于是：
+///
+/// ```text
+/// 初始      顺序表 = [c1]
+/// alice 插 cA 在 c1 之前  →  [cA, c1]
+/// bob   插 cB 在 c1 之前  →  [cB, c1]
+/// 合并后 alice 若先收 cB：[cB, cA, c1]；bob 若先收 cA：[cA, cB, c1]
+/// ```
+///
+/// 两端**永久发散**，而且发散的只是"顺序"这一件事 —— 用户看到的是"我的片段位置
+/// 和协作者不一样"，这正是协同产品最贵的一类缺陷（见 §5.2 对数据事故的定义）。
+/// 更糟的是：它不会崩溃、不会报错，只会在某个时刻表现为"工程内容不一致"。
+///
+/// # 修法：顺序 = 锚点的纯函数
+///
+/// 每个片段的锚点本身就是状态（存在 `Clip.anchor` 里，参与 CRDT 收敛）。
+/// 因此顺序**只能是锚点的纯函数**：
+///
+/// - 建立"相邻约束"图：锚定 `X` 之前 ⇒ 本片段 → `X`；锚定 `X` 之后 ⇒ `X` → 本片段；
+///   锚点为轨道端点 ⇒ 不加边（它只约束"在别人前面/后面"，不引入具体邻居）。
+/// - 对图做**确定性拓扑排序**：就绪集合内一律按**定序身份**（`Clip::order_clock`，
+///   即插入时的 OpId）取最小者 —— 这保证并发插入同一锚点时，两端给出**同一个**
+///   顺序，与到达顺序无关，而且"谁先写下谁在前"是可解释的。
+/// - 发现环（锚点互相指）时按同一全序打破，并**产出可见修复**（绝不静默）。
+///
+/// 顺序表仍然存在，但它的定位从"状态"降级为**缓存**：它每次都由锚点重算，
+/// 没有任何操作可以直接写它。
+fn reconcile_sequences(timeline: &mut Timeline, repairs: &mut Vec<RepairNotice>, op: &Op) {
+    let kinds: Vec<(String, TrackKind)> = timeline
+        .tracks
+        .values()
+        .map(|t| (t.track_id.clone(), t.kind))
+        .collect();
+
+    let mut next: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (track_id, _kind) in kinds {
+        let (order, order_repairs) = recompute_track_order(timeline, &track_id, op);
+        repairs.extend(order_repairs);
+        next.insert(track_id, order);
+    }
+
+    // 顺序真的变了就必须可见（P6 属性：状态变了不能没有 RepairNotice）。
+    // 反过来，"把片段移到它本来就在的位置"不产生任何提示 ——
+    // 噪声会让用户对真正的提示失去敏感。
+    for (track_id, new_order) in &next {
+        let old_order = timeline.sequences.get(track_id);
+        if old_order != Some(new_order) {
+            let before = old_order.cloned().unwrap_or_default().join(",");
+            repairs.push(RepairNotice::with_diff(
+                op.id.clone(),
+                "sequence_order_changed",
+                format!("轨道 {track_id} 的片段顺序已调整（位置随之派生）"),
+                before,
+                new_order.join(","),
+            ));
+        }
+    }
+
+    timeline.sequences = next;
+}
+
+/// 时间型轨道的重叠修复：把重叠片段按**确定顺序**推后（§1.2 重叠推后）。
+///
+/// 确定性来源：先按 (start, clip_id) 排序，再从左到右扫描。clip_id 决胜保证
+/// 两端在同一组重叠片段上得到同一个顺序，而不是"谁先扫到谁在前"。
+fn push_back_from(
+    timeline: &mut Timeline,
+    track_id: &str,
+    pivot: &str,
+    op: &Op,
+    repairs: &mut Vec<RepairNotice>,
+) {
+    let Some(kind) = track_kind(timeline, track_id) else {
+        return;
+    };
+    if kind != TrackKind::Timed {
+        return;
+    }
+    let mut order: Vec<(Rational, String)> = timeline
+        .clips
+        .values()
+        .filter(|c| c.track_id == track_id && !c.is_deleted())
+        .map(|c| (c.start, c.clip_id.clone()))
+        .collect();
+    order.sort();
+    let frame = timeline.project.frame_duration();
+
+    let mut cursor: Option<Rational> = None;
+    for (start, clip_id) in order {
+        // 先把这段需要的信息取完、释放对 clips 的借用，再写回与推入修复项。
+        let duration = match timeline.clips.get(&clip_id).map(Clip::duration) {
+            Some(Some(d)) if !d.is_non_positive() => d,
+            _ => frame,
+        };
+        if let Some(limit) = cursor {
+            if start < limit {
+                let before = start;
+                if let Some(clip) = timeline.clips.get_mut(&clip_id) {
+                    clip.start = limit;
+                }
+                repairs.push(RepairNotice {
+                    op_id: op.id.clone(),
+                    rule: "overlap_push_back".to_string(),
+                    message: format!(
+                        "片段 {} 与前一片段重叠（含由 {} 触发的顺移），已推后到不重叠位置",
+                        clip_id, pivot
+                    ),
+                    before: format!("{before:?}"),
+                    after: format!("{limit:?}"),
+                });
+                cursor = limit.checked_add(duration);
+                continue;
+            }
+        }
+        cursor = start.checked_add(duration);
+    }
+}
+
+/// 对整条时间线跑一次重叠修复。日构建与长跑用它做"状态合法性体检"。
+pub fn repair_overlaps(timeline: &mut Timeline, op_id: &OpId) -> Vec<RepairNotice> {
+    let mut repairs = Vec::new();
+    let timed: Vec<String> = timeline
+        .tracks
+        .values()
+        .filter(|t| t.kind == TrackKind::Timed)
+        .map(|t| t.track_id.clone())
+        .collect();
+    let synthetic = Op {
+        id: op_id.clone(),
+        room_id: String::new(),
+        deps: Vec::new(),
+        model_version: timeline.project.model_version.clone(),
+        kind: Operation::SetTrack(SetTrackOp {
+            track: Track {
+                track_id: String::new(),
+                kind: TrackKind::Timed,
+                index: 0,
+                locked: false,
+                owner_hint: None,
+            },
+        }),
+    };
+    for track_id in timed {
+        push_back_from(timeline, &track_id, "", &synthetic, &mut repairs);
+    }
+    repairs
+}
+
+/// 幂等与收敛自检：对同一组 op 以给定顺序重放，返回最终状态指纹。
+///
+/// 这是 L2/L3 门禁的最小工具：把同一组 op 用**不同顺序**喂进来，指纹必须相同。
+#[must_use]
+pub fn replay_fingerprint(project: crate::timeline::Project, ops: &[Op]) -> String {
+    let mut store = crate::timeline::TimelineStore::new(project, "replayer");
+    for op in ops {
+        let _ = store.apply(op);
+    }
+    store.state_fingerprint()
+}
+
+/// 解析某轨道上全部片段的锚点（**只读**，不改状态）。
+///
+/// 这是"锚点解析"对外的唯一入口：场景驱动的 `resolved.*` 断言、UI 的布局诊断、
+/// 审计的事后解释都走它，而不是各自重算一遍（§1.1 规则唯一定义处）。
+/// 返回按 `clip_id` 有序的结果，保证输出确定。
+#[must_use]
+pub fn resolve_track_anchors(
+    timeline: &Timeline,
+    track_id: &str,
+) -> Vec<(String, AnnotatedAnchor)> {
+    let members: BTreeSet<String> = timeline
+        .clips
+        .values()
+        .filter(|c| c.track_id == track_id)
+        .filter(|c| match &c.tombstone {
+            None => true,
+            Some(t) => t.policy == DeletePolicy::Recycle,
+        })
+        .map(|c| c.clip_id.clone())
+        .collect();
+
+    members
+        .iter()
+        .filter_map(|clip_id| {
+            let clip = timeline.clips.get(clip_id)?;
+            Some((
+                clip_id.clone(),
+                timeline.resolve_anchor(&clip.anchor, Some(clip_id.as_str()), &members),
+            ))
+        })
+        .collect()
+}
+
+/// 未被任何 op 引用、也没被删除的"孤儿"片段 id 集合（配合投影前体检用）。
+#[must_use]
+pub fn orphan_clips(timeline: &Timeline) -> BTreeSet<String> {
+    let mut referenced: BTreeSet<String> = BTreeSet::new();
+    for ids in timeline.sequences.values() {
+        for id in ids {
+            referenced.insert(id.clone());
+        }
+    }
+    timeline
+        .clips
+        .keys()
+        .filter(|id| !referenced.contains(*id))
+        .cloned()
+        .collect()
+}
+
+/// 构造一个最小的可收敛时间线（纵切骨架与测试共用）。
+///
+/// # 为什么初始化用固定的 `lamport = 1`
+///
+/// 骨架的两条建轨 op 是**每端都会独立生成**的引导操作，它们不该占用 lamport 空间。
+/// 早先这里用 `store.next_op_id()`，于是骨架耗费了 lamport 1 与 2 —— 而测试自己
+/// 构造的 op 也从 lamport 1 起，两个 opId 的 `(actor, seq)` 撞在一起，
+/// 后半条被幂等层判成 `Duplicate` 静默丢掉。那是测试在骗自己：断言"插入成功"，
+/// 其实压根没插进去。
+///
+/// 现在：引导 op 用 `(lamport=1, seq=0..1)`，seed 让后续 `next_op_id()` 从 lamport 1 之上
+/// 继续；测试自造的 op 通常从 lamport 1 起，但它们的 `seq` 从 1 起，且**内容不同**，
+/// 因此不会与引导 op 冲突。真正的纪律是：**引导操作必须与业务操作在时钟上可区分**。
+#[must_use]
+pub fn skeleton_timeline(actor: &str) -> crate::timeline::TimelineStore {
+    use crate::operations::{Operation, SetTrackOp};
+
+    let project = crate::timeline::Project::empty("proj-skeleton", "纵切骨架");
+    let mut store = crate::timeline::TimelineStore::new(project, actor);
+    let model_version = store.timeline.project.model_version.clone();
+
+    let mut track = Track {
+        track_id: "track-video-1".to_string(),
+        kind: TrackKind::Sequence,
+        index: 1,
+        locked: false,
+        owner_hint: None,
+    };
+    // 引导 op 走 `bootstrap_op`：不消耗本地时钟序列，避免与业务 op 的 seq 冲突。
+    let op = bootstrap_op(
+        &store,
+        1,
+        0,
+        model_version.clone(),
+        Operation::SetTrack(SetTrackOp {
+            track: track.clone(),
+        }),
+    );
+    let _ = store.apply(&op);
+
+    track.track_id = "track-audio-1".to_string();
+    track.kind = TrackKind::Timed;
+    track.index = 2;
+    let op = bootstrap_op(
+        &store,
+        1,
+        1,
+        model_version,
+        Operation::SetTrack(SetTrackOp { track }),
+    );
+    let _ = store.apply(&op);
+    store
+}
+
+/// 生成一条"引导 op"：带固定时钟与**固定的引导 actor**，不推进本地时钟序列。
+///
+/// 用途仅限"每端都需要的初始结构"（建轨、建默认工程）。业务 op 必须走
+/// [`crate::TimelineStore::next_op_id`]，否则会破坏"本地 seq 单调且唯一"的语义。
+///
+/// 为什么 actor 也要固定成 [`BOOTSTRAP_ACTOR`]：引导 op 是"每端都会独立生成、
+/// 内容相同"的操作，两端之间不会互相传输它们。若它们占用真实 actor 的 `(actor, seq)`
+/// 空间，就会与业务 op 的幂等键冲突（实测中表现为业务 op 被判 `Duplicate` 静默丢弃）。
+/// 幂等键的作用域必须是**真实参与者**，引导操作不属于任何参与者。
+fn bootstrap_op(
+    store: &crate::timeline::TimelineStore,
+    lamport: u64,
+    seq: u64,
+    model_version: String,
+    kind: Operation,
+) -> Op {
+    let _ = store; // 引导 op 不读 store，保留参数是为了调用点对称，便于将来加"引导阶段"标记
+    Op {
+        id: OpId::new(LogicalClock::new(lamport, BOOTSTRAP_ACTOR, seq)),
+        room_id: SKELETON_ROOM.to_string(),
+        deps: Vec::new(),
+        model_version,
+        kind,
+    }
+}
+
+/// 引导操作的 actor 标识。见 [`bootstrap_op`] 的说明。
+pub const BOOTSTRAP_ACTOR: &str = "__bootstrap__";
+
+/// 逻辑时钟全序比较（供同步层与测试共用）。
+#[must_use]
+pub fn clock_total_order(a: &LogicalClock, b: &LogicalClock) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+/// 房间号常量：纵切骨架只有一个房间。
+pub const SKELETON_ROOM: &str = "room-skeleton";

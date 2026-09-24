@@ -1,0 +1,62 @@
+{
+  "id": "S1-04",
+  "title": "自锚点归一化：锚到自己被归一化为轨道端点，且必须可见",
+  "source": "§1.2 / WS1-03",
+  "schema_version": 1,
+  "notes": "alice 把 c1 移动到『c1 自己之前』。这不是顺序，是数据错误 —— 若原样写进状态，它会参与收敛比较并造成两端分歧（实测过的一端 Some(\"c1\")、另一端 None）。内核把它归一化成轨道头部，并产出可见修复 anchor_self_reference_normalized。归一化方向：before=true → 头部；before=false → 尾部。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "move_clip",
+        "clip_id": "c1",
+        "to_track_id": "v1",
+        "to_anchor": { "clip_id": "c1", "before": true, "fallback_anchor": "" },
+        "to_start": { "num": 0, "den": 1 },
+        "keep_linkage": true
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1"],
+    "bob": ["s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "c2"] },
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.c1.anchor.clip_id", "eq": "" },
+      { "path": "clip.c1.anchor.before", "eq": true },
+      { "path": "order.v1", "eq": ["c1", "c2"] },
+      { "path": "applied_ops", "eq": 1 },
+      { "path": "repair.anchor_self_reference_normalized", "gte": 1 }
+    ]
+  }
+}

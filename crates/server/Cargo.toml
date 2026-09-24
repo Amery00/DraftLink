@@ -1,0 +1,29 @@
+[package]
+name = "draftlink-server"
+description = "协同服务端（阶段 0 内存实现）：房间/成员、权限占位、可回放审计流、存储抽象（WS2-05 占位，持久化属 B1）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+draftlink-crdt = { workspace = true }
+draftlink-sync = { workspace = true }
+# 服务端要**直接**用内核类型：持久化的对象是权威 op 流（`Op`），
+# 落盘格式由 `draftlink_sync::op_json` 统一提供，因此这里只需要 model 的类型。
+# 注意这不是"服务端重写了一份工程模型"—— op 与工程模型的唯一定义处仍是 model。
+draftlink-model = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# L3 时序回放门禁（tests/timeline_scenarios.rs）要用内核与用例数据。
+# `set_property` 的 `value_json` 是任意 JSON 字面量，必须真的按 JSON 解析
+# （而不是当字符串处理）：属性值的类型由 key 的契约决定，猜错就是静默改语义。
+serde_json = { workspace = true }
+
+# 注：lint 表不会自动生效，必须显式声明（根 Cargo.toml 注释）。
+[lints]
+workspace = true

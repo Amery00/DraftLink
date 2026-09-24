@@ -1,0 +1,109 @@
+{
+  "id": "S0-07",
+  "title": "回收窗口内并发插入仍可找回锚点；窗口关闭后回溯 fallback_anchor",
+  "source": "WS1-02 / §1.2",
+  "schema_version": 1,
+  "notes": "s1 以 recycle 删除 c2，窗口上界 = 删除 op 的 lamport + recycle_window_ms = 1 + 2 = 3（逻辑 tick，1 tick/ms）。s2 观测到的最大 lamport 为 1 ≤ 3，窗口仍开，锚点解析到 c2（via recycle）；s3 观测到的最大 lamport 为 4 > 3，窗口已关，回到 fallback_anchor c3 且沿用 before=true。c2 是回收墓碑，参与定序但输出时被过滤。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c2",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c1", "before": false, "fallback_anchor": "" }
+    },
+    {
+      "clip_id": "c3",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "c2", "before": false, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "c2",
+        "policy": "recycle",
+        "recycle_window_ms": 2
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cNew",
+          "track_id": "v1",
+          "asset_id": "asset-e",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 300, "den": 1 },
+          "anchor": { "clip_id": "c2", "before": true, "fallback_anchor": "c3" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s3",
+      "actor": "alice",
+      "lamport": 4,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cLate",
+          "track_id": "v1",
+          "asset_id": "asset-f",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 300, "den": 1 },
+          "anchor": { "clip_id": "c2", "before": true, "fallback_anchor": "c3" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2", "s3"],
+    "bob": ["s3", "s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1", "cNew", "cLate", "c3"] },
+    "assertions": [
+      { "path": "resolved.cNew.via", "eq": "recycle" },
+      { "path": "resolved.cNew.target", "eq": "c2" },
+      { "path": "resolved.cLate.via", "eq": "fallback" },
+      { "path": "resolved.cLate.target", "eq": "c3" },
+      { "path": "resolved.cLate.before", "eq": true },
+      { "path": "clip.c2.deleted", "eq": true },
+      { "path": "order.v1", "eq": ["c1", "cNew", "cLate", "c3"] },
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "applied_ops", "eq": 3 }
+    ]
+  }
+}

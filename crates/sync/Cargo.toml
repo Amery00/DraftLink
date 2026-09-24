@@ -1,0 +1,28 @@
+[package]
+name = "draftlink-sync"
+description = "协同传输层：房间/成员、Transport 抽象与内存实现（乱序/重复/延迟/断线重连）、幂等去重、乐观意图、Presence 通道（WS2-02/03）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+draftlink-crdt = { workspace = true }
+draftlink-model = { workspace = true }
+# 协议版本的唯一真相源是 `draftlink-proto`（`PROTOCOL_VERSION`）。
+# 这里**不**复制版本号常量：本 crate 的 `JoinRoomRequest` 要填它，
+# 复制一份就会出现两个会各自漂移的版本来源（手册 §4.2 规则 3）。
+draftlink-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+# 注：dev-dependencies 故意留空：场景驱动放在 crates/server/tests/，
+# 以免出现 sync ↔ server 的 dev-dependency 环。
+# 但 sync 自己的 L1 单元测试就在 src/ 里（`#[cfg(test)]`），不额外引包。
+
+# 注：lint 表不会自动生效，必须显式声明（根 Cargo.toml 注释）。
+[lints]
+workspace = true

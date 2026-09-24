@@ -1,0 +1,66 @@
+// 未编译验证：本机无 Rust 工具链（见 docs/process/known-gaps.md）
+//! DraftLink 协同传输层（`draftlink-sync`）。
+//!
+//! ## 职责边界（重要）
+//!
+//! sync **只管 op 的收发 / 去重 / 顺序对齐**：
+//!
+//! - 房间与成员（`room_id`、actor、加入/离开）—— 见 [`room`]；
+//! - 传输抽象 [`Transport`] 与内存实现（可注入乱序、重复投递、
+//!   逻辑延迟、断线重连）—— 这是 L3 时序回放与 L5 长跑的基础设施；
+//! - 幂等去重（[`DedupSet`]，同一 `(actor, seq)` 只生效一次）；
+//! - 离线续编与重连合并（WS2-02「断网 30 分钟改动 100% 合并」）；
+//! - 乐观本地意图与「已确认状态 + 未确认意图」的合成查询（UI 幽灵态的基础）；
+//! - `PresenceFrame` 广播通道（20fps 预算，可丢帧且不影响正确性）。
+//!
+//! sync **不做**派生与合法性修复 —— 那是 `crates/model` 的职责；
+//! 修复回执走 `draftlink_model::RepairNotice` 原样透传。
+//!
+//! ## 三个易错点的书面记录（都是实测踩过的）
+//!
+//! 1. **"没送到" ≠ "被拒绝"**：断线时 `push_ops` 返回空 `accepted`（不是错误），
+//!    于是 op 留在待确认队列；服务端明确拒绝才进 `rejected`。三态分开记，
+//!    见 [`session`] 的模块注释。
+//! 2. **确认必须应用到已确认状态**：只把 op 从 pending 摘掉会让"确认后画面回退"。
+//! 3. **延迟用逻辑步数、不用真实 sleep**：真实等待会让门禁变慢且不确定，
+//!    而我们要验证的语义（到达时机不影响收敛）用逻辑步表达得更精确（WS2-01）。
+//!
+//! ## 与 `draftlink-crdt` 的关系（裁决 C1 的落地）
+//!
+//! 顺序 CRDT / LWW 写入集 / 回收窗口**归 `draftlink_model`**（它们是模型语义）。
+//! 本 crate 只消费它们；`VersionVector` 之类"传输层需要的时钟工具"仍在
+//! `draftlink-crdt`，由本 crate re-export。若最终确认那部分只服务本 crate，
+//! 正确做法是并入本 crate（需 ADR，见 known-gaps 的 G-34）。
+
+pub mod dedup;
+pub mod error;
+pub mod json;
+pub mod message;
+pub mod op_json;
+pub mod room;
+pub mod session;
+pub mod transport;
+pub mod wire;
+pub mod wire_link;
+
+#[cfg(test)]
+mod tests;
+
+pub use dedup::DedupSet;
+pub use error::{SyncError, SyncResult};
+pub use message::{
+    Cursor, JoinRoomRequest, JoinRoomResponse, PresenceFrame, PullOpsRequest, PullOpsResponse,
+    PushOpsRequest, PushOpsResponse,
+};
+pub use room::{backend_error, AuditEntry, ClientRoom, Member, PushOutcome, Role, SERVER_ACTOR};
+pub use session::{
+    confirmed_ops_of, ClientSession, Origin, PendingIntent, RemoteOutcome, SessionStats,
+};
+pub use transport::{Backend, Delivered, FaultyLink, InMemoryTransport, Transport, TransportHub};
+pub use wire_link::WireLink;
+
+// 传输层需要的时钟工具（唯一定义处在 `draftlink-crdt`，本 crate 不重新实现）。
+pub use draftlink_crdt::{compare_clock, join, observe, tick_local, VersionVector};
+
+/// 协议版本（`draftlink-proto` 是唯一真相源）。
+pub use draftlink_proto::PROTOCOL_VERSION;

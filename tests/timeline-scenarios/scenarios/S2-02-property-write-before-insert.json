@@ -1,0 +1,62 @@
+{
+  "id": "S2-02",
+  "title": "属性写入先于插入到达：暂缓后重放，属性最终生效",
+  "source": "§5.2 / WS2-02",
+  "schema_version": 1,
+  "notes": "opacity 的写入（s2）比它作用的插入（s1）**先到**。这是乱序到达里最常见的一种：跨端广播 + 本地回环会让『子操作』偶发地跑在『父操作』前面。属性写入必须暂缓（可见记录 op_deferred_missing_target），插入到达后自动重放。若把它当非法丢弃，用户会看到『我调了透明度，看着有效，重开就没了』—— 静默丢改动（§5.2 的 P0 温床）。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "c1",
+          "track_id": "v1",
+          "asset_id": "asset-a",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 900, "den": 1 },
+          "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "c1",
+        "key": "opacity",
+        "value_json": "\"42\""
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s2", "s1"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": ["c1"] },
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.c1.property.opacity", "eq": "42" },
+      { "path": "clip.c1.deleted", "eq": false },
+      { "path": "order.v1", "eq": ["c1"] },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "repair.delete_tombstoned", "eq": 0 }
+    ]
+  }
+}

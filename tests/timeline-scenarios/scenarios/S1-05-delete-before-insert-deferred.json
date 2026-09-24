@@ -1,0 +1,62 @@
+{
+  "id": "S1-05",
+  "title": "删除先于插入到达：先暂缓、后重放，绝不丢改动",
+  "source": "§5.2 / WS2-02",
+  "schema_version": 1,
+  "notes": "bob 的删除（s2）比 alice 的插入（s1）**先到**。删除的作用目标此刻还不存在 —— 若把它当成非法操作丢弃，用户会看到『我删了但片段还在』（静默丢改动，§5.2 的 P0 温床）。正确行为是**暂缓**，等插入到达后自动重放，最终仍然删掉。最后一条断言是这条用例的核心：**暂缓队列必须在一批投递落定后被排空**，否则删除会永远停在队列里。\n\n关于断言里的两个规则名（驱动实测校正）：`op_deferred_missing_target` 只在**暂缓那一刻**产出（挂在 op 上）；而 `drain_deferred` 一轮推不动时会产出 `op_pending_missing_target`，表示『这批 op 至今仍在等』。本用例里插入最终到达、删除被重放成功，因此**不该**留下 `op_pending_missing_target`；但删除被暂缓那一刻的记录会留在审计里。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "cNew",
+          "track_id": "v1",
+          "asset_id": "asset-a",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 600, "den": 1 },
+          "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "cNew",
+        "policy": "eager",
+        "recycle_window_ms": 0
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s2", "s1"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": [] },
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.cNew.deleted", "eq": true },
+      { "path": "clip.cNew.track_id", "eq": "v1" },
+      { "path": "order.v1", "eq": [] },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "repair.delete_tombstoned", "gte": 1 }
+    ]
+  }
+}

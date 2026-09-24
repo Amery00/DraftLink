@@ -1,0 +1,24 @@
+[package]
+name = "draftlink-media"
+description = "媒体管线：内容寻址哈希（WS3-01）、ffprobe 探测、代理转码计划（WS3-02）、波形与缩略图（B2 桩）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# 只借用 model 的时间值类型（Rational），不依赖 Project 结构：媒体层不该跟着模型版本漂移。
+draftlink-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

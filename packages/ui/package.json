@@ -1,0 +1,24 @@
+{
+  "name": "@draftlink/ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DraftLink 时间线 UI（阶段 0 纵切骨架：契约 → 内核 → 传输 → UI 渲染 的最薄一层）",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@vitejs/plugin-react": "4.3.4",
+    "typescript": "5.7.2",
+    "vite": "6.3.5",
+    "vitest": "3.2.4"
+  }
+}

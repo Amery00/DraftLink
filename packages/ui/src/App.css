@@ -1,0 +1,438 @@
+/**
+ * DraftLink · 最小样式（深色剪映式配色，不花哨）
+ *
+ * 设计约束（阶段 0）：
+ * - 只用系统字体与纯色/半透明色，不引第三方 UI 库、不引图标字体（手册 §1.2：依赖越少越好锁）；
+ * - **幽灵态必须一眼可辨**：半透明 + 虚线轮廓（.dl-clip--ghost），这是产品语义不是装饰；
+ * - **软占用必须看得出「不是锁」**：只加一条提示色边框 + 文案，不加遮罩、不加 pointer-events 拦截；
+ * - **presence 层整体 pointer-events: none**：这是「不阻塞编辑」在实现层的保证（WS2-03 / §7）。
+ *
+ * 追踪条目：WS5、§2 WS2-02、§7、§1.2。
+ */
+
+:root {
+  --dl-bg: #16181d;
+  --dl-bg-elevated: #1e2128;
+  --dl-bg-track: #22252c;
+  --dl-bg-track-alt: #1b1e24;
+  --dl-border: #33373f;
+  --dl-text: #e6e8ec;
+  --dl-text-dim: #9aa1ad;
+  --dl-accent: #4c8dff;
+  --dl-ghost: #ffd166;
+  --dl-warn: #ff8f3f;
+  --dl-danger: #ff5d5d;
+  --dl-soft-lock: #7ad1c4;
+  --dl-ruler-height: 28px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--dl-bg);
+  color: var(--dl-text);
+  font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+}
+
+.dl-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+/* ------------------------------------------------------------------ 顶栏 */
+
+.dl-app__bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 12px;
+  background: var(--dl-bg-elevated);
+  border-bottom: 1px solid var(--dl-border);
+}
+
+.dl-app__title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dl-app__badge {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--dl-accent);
+  border: 1px solid var(--dl-accent);
+  border-radius: 3px;
+  padding: 1px 5px;
+}
+
+.dl-app__meta {
+  display: flex;
+  gap: 12px;
+  color: var(--dl-text-dim);
+  font-size: 12px;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.dl-app__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.dl-app__actions button {
+  background: var(--dl-bg-track);
+  color: var(--dl-text);
+  border: 1px solid var(--dl-border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.dl-app__actions button:hover:not(:disabled) {
+  border-color: var(--dl-accent);
+}
+
+.dl-app__actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* -------------------------------------------------------- 修复可见化提示条 */
+
+.dl-repair-banner {
+  background: rgba(255, 143, 63, 0.12);
+  border-bottom: 1px solid var(--dl-warn);
+  padding: 8px 12px;
+  max-height: 30vh;
+  overflow: auto;
+}
+
+.dl-repair-banner__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dl-repair-banner__title {
+  color: var(--dl-warn);
+  font-weight: 600;
+}
+
+.dl-repair-banner__dismiss {
+  background: transparent;
+  color: var(--dl-warn);
+  border: 1px solid var(--dl-warn);
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.dl-repair-banner__list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.dl-repair-banner__item {
+  margin-bottom: 4px;
+  line-height: 1.5;
+}
+
+.dl-repair-banner__rule {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(255, 143, 63, 0.2);
+  font-size: 11px;
+}
+
+.dl-repair-banner__message {
+  color: var(--dl-text);
+}
+
+.dl-repair-banner__diff {
+  display: block;
+  color: var(--dl-text-dim);
+  font-size: 11px;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+/* -------------------------------------------------------------- 时间线主体 */
+
+.dl-app__stage {
+  position: relative; /* 双重保险：presence 层是 absolute inset:0，必须有定位祖先 */
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dl-ruler {
+  position: relative;
+  background: var(--dl-bg-elevated);
+  border-bottom: 1px solid var(--dl-border);
+  overflow: hidden;
+  flex: none;
+}
+
+.dl-ruler__mark {
+  position: absolute;
+  top: 4px;
+  color: var(--dl-text-dim);
+  font-size: 11px;
+  padding-left: 4px;
+  border-left: 1px solid var(--dl-border);
+  height: 100%;
+}
+
+.dl-ruler__playhead {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  height: 100%;
+  background: var(--dl-danger);
+}
+
+.dl-timeline {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dl-timeline__scroller {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--dl-bg);
+}
+
+/* 内容画布：所有轨道与片段的定位基准（left/top 都相对它）。 */
+.dl-timeline__canvas {
+  position: relative;
+  min-width: 100%;
+}
+
+.dl-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-bottom: 1px solid var(--dl-border);
+}
+
+.dl-track--sequence {
+  background: var(--dl-bg-track);
+}
+
+.dl-track--timed {
+  background: var(--dl-bg-track-alt);
+}
+
+.dl-track__label {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding: 0 8px;
+  max-width: 220px;
+  color: var(--dl-text-dim);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.dl-track__name {
+  color: var(--dl-text);
+}
+
+.dl-track__locked {
+  color: var(--dl-warn);
+  border: 1px dashed var(--dl-warn);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+/* ------------------------------------------------------------------- 片段 */
+
+.dl-clip {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--dl-accent);
+  background: linear-gradient(180deg, #2b4a80 0%, #233c69 100%);
+  color: var(--dl-text);
+  font-size: 11px;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  touch-action: none; /* pointer 拖动必需：否则触控/触控板会被浏览器手势抢走 */
+}
+
+.dl-clip__id {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dl-clip__time {
+  color: var(--dl-text-dim);
+  white-space: nowrap;
+}
+
+.dl-clip--selected {
+  border-color: var(--dl-text);
+  box-shadow: 0 0 0 1px var(--dl-text);
+}
+
+/* 拖动中的「原位置」：留一个虚影，明确「还没确认」。 */
+.dl-clip--dragging {
+  opacity: 0.55;
+}
+
+/* 幽灵态（未确认意图）：半透明 + 虚线轮廓 —— §2 WS2-02 的可见化要求。 */
+.dl-clip--ghost {
+  border: 1px dashed var(--dl-ghost);
+  background: rgba(255, 209, 102, 0.16);
+  color: var(--dl-ghost);
+  cursor: default;
+  pointer-events: none; /* 幽灵不是真片段：点它不应该被当成点击片段 */
+}
+
+.dl-clip__ghost-tag {
+  color: var(--dl-ghost);
+  font-size: 10px;
+}
+
+/* 软占用：只加一条提示色边框与文字，**不加遮罩、不拦 pointer events**（§7：不是锁）。 */
+.dl-clip--soft-locked {
+  border-color: var(--dl-soft-lock);
+}
+
+.dl-clip__soft-lock {
+  color: var(--dl-soft-lock);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------------------- presence 层 */
+
+/* 整层不接收指针事件：Presence 只提示，绝不阻塞编辑（WS2-03 / §7）。 */
+.dl-presence {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.dl-presence__range {
+  position: absolute;
+  background: rgba(122, 209, 196, 0.14);
+  border-left: 1px solid var(--dl-soft-lock);
+  border-right: 1px solid var(--dl-soft-lock);
+}
+
+.dl-presence__range-label {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  color: var(--dl-soft-lock);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.dl-presence__cursor {
+  position: absolute;
+  width: 1px;
+  background: var(--dl-soft-lock);
+}
+
+.dl-presence__cursor-badge {
+  position: absolute;
+  top: 0;
+  left: 2px;
+  background: var(--dl-soft-lock);
+  color: #10201e;
+  border-radius: 3px;
+  padding: 0 4px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.dl-presence__soft-lock {
+  position: absolute;
+  transform: translateX(-50%);
+  background: rgba(122, 209, 196, 0.9);
+  color: #10201e;
+  border-radius: 3px;
+  padding: 0 5px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.dl-presence__soft-lock--floating {
+  position: static;
+  display: inline-block;
+  margin: 4px;
+}
+
+/* ------------------------------------------------------------- 诊断与状态栏 */
+
+.dl-timeline__issues {
+  margin: 0;
+  padding: 6px 12px;
+  list-style: none;
+  background: rgba(255, 93, 93, 0.12);
+  border-top: 1px solid var(--dl-danger);
+  max-height: 20vh;
+  overflow: auto;
+}
+
+.dl-timeline__issue {
+  color: var(--dl-danger);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.dl-app__status {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 6px 12px;
+  background: var(--dl-bg-elevated);
+  border-top: 1px solid var(--dl-border);
+  color: var(--dl-text-dim);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+
+.dl-app__hint {
+  color: var(--dl-text-dim);
+}
