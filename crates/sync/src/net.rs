@@ -160,10 +160,56 @@ pub fn read_frame<R: Read>(reader: &mut R) -> SyncResult<(MessageTag, Vec<u8>)> 
     Ok((tag, payload))
 }
 
+/// 从一帧请求里取出 `room_id`（**不解码整个请求**，只解出路由需要的那一个字段）。
+///
+/// # 为什么值得单独一个函数
+///
+/// 三对请求**本来就带 `room_id`**（它从阶段 0 起就在契约里），而早先的实现
+/// 拿到了它却**忽略** —— 整条连接默认就是那一个房间。多房间调度的第一件事
+/// 就是把它用起来；而这个"用起来"的动作必须**只有一处**，
+/// 否则迟早会有一个分支忘了取、于是请求被送到错误的房间（那是最难查的一类
+/// 缺陷：数据没丢，只是**进了别人的项目**）。
+///
+/// 返回 `None` 表示这一帧没有房间概念 —— 调用方必须显式处理，
+/// **不能**退回"默认房间"（那等于把"路由失败"伪装成"路由到 0 号房间"）。
+pub fn frame_room_id(tag: MessageTag, payload: &[u8]) -> SyncResult<Option<String>> {
+    match tag {
+        MessageTag::Join => {
+            let decoded: draftlink_proto::v1::JoinRoomRequest = crate::wire::decode(payload)
+                .map_err(|e| SyncError::Transport {
+                    message: format!("JoinRoomRequest 解码失败：{e}"),
+                })?;
+            Ok(Some(crate::wire::join_request_from_wire(&decoded)?.room_id))
+        }
+        MessageTag::Push => {
+            let decoded: draftlink_proto::v1::PushOpsRequest = crate::wire::decode(payload)
+                .map_err(|e| SyncError::Transport {
+                    message: format!("PushOpsRequest 解码失败：{e}"),
+                })?;
+            Ok(Some(crate::wire::push_request_from_wire(&decoded)?.room_id))
+        }
+        MessageTag::Pull => {
+            let decoded: draftlink_proto::v1::PullOpsRequest = crate::wire::decode(payload)
+                .map_err(|e| SyncError::Transport {
+                    message: format!("PullOpsRequest 解码失败：{e}"),
+                })?;
+            Ok(Some(crate::wire::pull_request_from_wire(&decoded)?.room_id))
+        }
+    }
+}
+
 /// 处理**一帧**请求：解码 → 交给后端 → 编码响应 → 写回。
 ///
 /// 抽成独立函数是为了让**后端的借用范围恰好等于一次请求**。
-/// 见 [`serve_shared`] 的说明：把后端的锁持有一整条连接的生命周期会造成死锁。
+/// 见 [`serve_connection_shared`] 的说明：把后端的锁持有一整条连接的生命周期
+/// 会造成死锁。
+///
+/// # 这里是"单房间"形态
+///
+/// `backend` 由调用方给定，因此"这一帧该去哪"由调用方决定。多房间形态见
+/// [`serve_connection_multi`]：它先按帧里的 `room_id`（[`frame_room_id`]）
+/// 找到房间，再把那个房间作为 `backend` 传进来 —— 也就是说
+/// **本函数完全不需要知道多房间的存在**。
 pub fn handle_one_frame<B: Backend>(
     stream: &mut TcpStream,
     backend: &mut B,
@@ -285,10 +331,102 @@ pub fn serve_connection_shared<B: Backend>(
     }
 }
 
-/// 监听一个 TCP 端口并把连接交给后端处理。
+/// 多房间的连接处理：**每帧按 `room_id` 路由到对应房间**。
 ///
-/// **每条连接一个线程**，共享一个后端（[`Mutex`] 串行化裁决）。返回监听地址
-/// （端口传 0 时由内核分配，测试靠它拿到实际端口）。
+/// # 与 [`serve_connection_shared`] 的关系
+///
+/// 两者都是"读帧（不持锁）→ 拿锁处理一帧 → 放锁 → 写帧（不持锁）"，
+/// 区别只在**拿哪把锁**：
+///
+/// - `serve_connection_shared`：进程里只有一个房间，拿那一个；
+/// - 本函数：先用 [`frame_room_id`] 解出房间 id，再拿**那个房间**的锁。
+///
+/// 因此**不同房间之间的请求不互相阻塞** —— 这正是多房间相对于"一把大锁"
+/// 的全部意义。一个房间里的三人协同不该被另一个房间的重放卡住。
+///
+/// # 锁的层次（与 B-38 同一课）
+///
+/// 注册处的锁只在 [`crate::multi_room::MultiRoom::room`] 内部短暂持有
+/// （解析出房间就放），**绝不在持有注册处锁的时候去等房间锁**。
+/// 否则"两个连接各自持有一个房间锁、又都想要注册处锁"就会互相等 ——
+/// 那是 B-38 那类死锁在多房间下的新形态。
+pub fn serve_connection_multi(
+    stream: &mut TcpStream,
+    rooms: &crate::multi_room::MultiRoom,
+) -> SyncResult<usize> {
+    let mut served = 0usize;
+    loop {
+        // 1) 读帧：不持任何锁。
+        let frame = match read_frame(stream) {
+            Ok(frame) => frame,
+            Err(SyncError::Transport { ref message }) if message.contains("读帧头失败") => {
+                return Ok(served);
+            }
+            Err(e) => return Err(e),
+        };
+        let (tag, payload) = frame;
+
+        // 2) 路由：按帧里的 room_id 找到（或创建）房间。
+        //    `None` 表示这一帧没有房间概念 —— **报错而不是退回默认房间**
+        //    （退回默认房间等于把请求送进别人的项目）。
+        let room_id = frame_room_id(tag, &payload)?.ok_or_else(|| SyncError::Backend {
+            message: format!("{tag:?} 帧没有 room_id，无法路由 —— 不退回默认房间"),
+        })?;
+        let room = rooms.room(&room_id)?;
+
+        // 3) 拿**那个房间**的锁、处理这一帧、立刻放掉。
+        {
+            let mut backend = crate::multi_room::lock_room(&room);
+            handle_one_frame(stream, &mut *backend, tag, &payload)?;
+        }
+
+        served = served.saturating_add(1);
+    }
+}
+
+/// 监听一个 TCP 端口，**用一个进程服务多个房间**。
+///
+/// 每条连接一个线程；每个请求按它自带的 `room_id` 路由到对应房间，
+/// 且只锁那个房间。房间的创建与上限由 [`crate::multi_room::RoomPolicy`] 决定。
+///
+/// # 为什么这条路上没有契约变更
+///
+/// `room_id` **本来就在**三对请求/响应里（阶段 0 起就在契约里）。
+/// 因此"按房间分表"不需要改 `.proto`、不需要变更单 ——
+/// 它只是把契约里已有的字段用起来。缺口从来不在契约，在实现。
+///
+/// # 仍然没有鉴权
+///
+/// `room_id` 与 `actor` 都由客户端自报（见模块文档与 G-52）。
+/// 纪律不变：**只允许绑定回环地址**。多房间让"谁能进哪个房间"这个问题
+/// 变得更尖锐（一个房间的 op 流里可能有另一个项目的素材引用），
+/// 因此 G-52 的优先级随本函数一起上升。
+pub fn serve_multi(
+    listener: TcpListener,
+    rooms: crate::multi_room::MultiRoom,
+) -> SyncResult<std::net::SocketAddr> {
+    let addr = listener.local_addr().map_err(|e| SyncError::Transport {
+        message: format!("拿不到监听地址：{e}"),
+    })?;
+
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(mut stream) => {
+                    let _ = stream.set_nodelay(true);
+                    let rooms = rooms.share();
+                    std::thread::spawn(move || {
+                        let _ = serve_connection_multi(&mut stream, &rooms);
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(addr)
+}
+
+/// 监听一个 TCP 端口并把连接交给后端处理。
 ///
 /// # ⚠️ 这里踩过两个坑，都是"多人协同时第二个人卡住"而**不报错**
 ///

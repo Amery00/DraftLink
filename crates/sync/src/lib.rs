@@ -36,6 +36,7 @@ pub mod dedup;
 pub mod error;
 pub mod json;
 pub mod message;
+pub mod multi_room;
 pub mod net;
 pub mod op_json;
 pub mod room;
@@ -55,6 +56,7 @@ pub use message::{
     Cursor, JoinRoomRequest, JoinRoomResponse, PresenceFrame, PullOpsRequest, PullOpsResponse,
     PushOpsRequest, PushOpsResponse,
 };
+pub use multi_room::{MultiRoom, RoomPolicy, RoomRegistry};
 pub use room::{backend_error, AuditEntry, ClientRoom, Member, PushOutcome, Role, SERVER_ACTOR};
 pub use session::{
     confirmed_ops_of, ClientSession, Origin, PendingIntent, RemoteOutcome, SessionStats,
