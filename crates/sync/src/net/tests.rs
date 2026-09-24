@@ -1,0 +1,512 @@
+//! `net` 的测试：**真的过 socket**。
+//!
+//! # 这组测试与 `wire_link` 的区别（这正是它存在的理由）
+//!
+//! `wire_link` 证明"结构体 ⇄ 字节"无损，但那些字节始终在**同一个进程**里
+//! 被结构体替代传递 —— 严格说，**没有一次测试真的把字节从一个 socket
+//! 送到另一个 socket**。本文件的测试两者都做：
+//!
+//! - 服务端跑在**另一个线程**上，绑定一个真实端口（`127.0.0.1:0` 让内核分配）；
+//! - 客户端通过 `TcpTransport` 真的连上去、发帧、收帧；
+//! - 断言仍然是协同语义（op 被接受、能拉回来、两/三端收敛）。
+//!
+//! # 帧格式本身也要单独测
+//!
+//! 帧是**无边界**的（边界完全由长度前缀决定），因此解析层的失败模式
+//! 不是"报错"而是"错位" —— 错位之后会解出看似合法、实际错位的东西。
+//! 所以长度上限、标签未知、连接中途断开都要有判据。
+
+// 本模块按**字节偏移**读帧结构（那是帧格式的形状），无法避免下标。
+// 越界在这里正是我们想要的失败：那说明帧写错了。放行范围仅限本测试模块。
+#![allow(clippy::indexing_slicing)]
+
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+
+use draftlink_model::{Anchor, Clip, DeletePolicy, Project, Rational};
+
+use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
+use crate::net::{
+    read_frame, serve, serve_connection, write_frame, MessageTag, TcpTransport, MAX_FRAME_BYTES,
+};
+use crate::room::ClientRoom;
+use crate::session::ClientSession;
+use crate::transport::Transport;
+
+/// 造一条片段（时间量用除不尽的一帧，任何浮点化都会露出来）。
+fn clip(clip_id: &str) -> Clip {
+    Clip {
+        clip_id: clip_id.to_string(),
+        track_id: "track-video-1".to_string(),
+        asset_id: format!("sha256:{clip_id}"),
+        source_in: Rational::ZERO,
+        source_out: Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367)),
+        anchor: Anchor::tail(),
+        order_clock: None,
+        place_clock: None,
+        start: Rational::ZERO,
+        cut_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    }
+}
+
+/// 起一个真实服务端（另一线程 + 真实端口），返回监听地址。
+///
+/// 房间先用骨架的引导 op 建轨：空工程里插入会因为"目标轨道不存在"被暂缓。
+fn start_server() -> std::net::SocketAddr {
+    let project = Project::empty("proj-net", "网络测试");
+    let mut room = ClientRoom::new("room-net", project);
+    let bootstrap = draftlink_model::skeleton_timeline("bootstrap");
+    for op in crate::confirmed_ops_of(&bootstrap, "room-net") {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "bootstrap".to_string(),
+            ops: vec![op],
+        });
+    }
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("绑定失败：{e}"));
+    serve(listener, room).unwrap_or_else(|e| unreachable!("启动服务端失败：{e}"))
+}
+
+fn join_request(actor: &str) -> JoinRoomRequest {
+    JoinRoomRequest {
+        room_id: "room-net".to_string(),
+        actor: actor.to_string(),
+        client_version: "0.1.0".to_string(),
+        protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
+        have: Vec::new(),
+    }
+}
+
+/// 一条已加入房间的 TCP 连接 + 对应的会话。
+///
+/// 把"加入 → 把补回的 op 应用进会话"收成一处：三端测试里这段逻辑要用三次，
+/// 散着写迟早会有一处漏掉（而漏掉的后果是"客户端在空工程上编辑"）。
+fn connected_client(
+    addr: std::net::SocketAddr,
+    actor: &str,
+) -> (TcpTransport, ClientSession, usize) {
+    let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let project = Project::empty("proj-net", "网络测试");
+    let mut session = ClientSession::new("room-net", actor, project);
+    let joined = transport
+        .join(join_request(actor))
+        .unwrap_or_else(|e| unreachable!("{actor} 加入失败：{e}"));
+    for op in &joined.recent_ops {
+        let _ = session.apply_remote(op);
+    }
+    let backfilled = joined.recent_ops.len();
+    (transport, session, backfilled)
+}
+
+// ---------------------------------------------------------------------------
+// 1) 主判据：跨进程真实协同
+// ---------------------------------------------------------------------------
+
+/// **一条 op 真的过了 socket**：推上去被接受，再拉回来逐字段相同。
+///
+/// # 这条测试为什么必须存在
+///
+/// 它是"跨机器可用"的最小证据。在此之前，所有"过线格式"的结论都建立在
+/// 同一进程内的字节缓冲上 —— 那种测试无法发现"帧头字节序写反""flush 忘了"
+/// "长度前缀与实际载荷不一致"这类问题，因为对端就是自己。
+#[test]
+fn an_op_travels_over_a_real_socket_and_comes_back() {
+    let addr = start_server();
+    let (mut transport, mut session, backfilled) = connected_client(addr, "alice");
+    assert!(
+        backfilled > 0,
+        "加入时必须补回建轨 op（否则客户端会在一个没有轨道的工程上编辑）"
+    );
+
+    let op = session
+        .insert_clip(clip("clip-net"), Anchor::tail(), DeletePolicy::Recycle)
+        .unwrap_or_else(|e| unreachable!("插入失败：{e}"));
+
+    let accepted = transport
+        .push_ops(PushOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送失败：{e}"));
+    assert_eq!(
+        accepted.accepted,
+        vec![op.id.clone()],
+        "op 必须被服务端接受（过 socket 之后仍然如此）"
+    );
+
+    // 再拉回来：必须逐字段相同（含那个除不尽的时间量）。
+    let pulled = transport
+        .pull_ops(PullOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "alice".to_string(),
+            have: Vec::new(),
+        })
+        .unwrap_or_else(|e| unreachable!("拉取失败：{e}"));
+    let restored = pulled
+        .ops
+        .iter()
+        .find(|candidate| candidate.id == op.id)
+        .unwrap_or_else(|| unreachable!("拉回来的 op 里必须有刚推上去的那条"));
+    assert_eq!(restored, &op, "过一遍真实 socket 之后 op 必须逐字段不变");
+
+    // 帧计数证明字节真的在 socket 上走了。
+    assert!(transport.frames_sent() >= 3, "至少 join + push + pull 三帧");
+    assert_eq!(transport.frames_received(), transport.frames_sent());
+}
+
+/// **两个客户端连同一个服务端**：alice 推的 op，bob 在**另一条连接**上拉到。
+///
+/// 这是"跨进程协同"的真正判据：两条独立的 TCP 连接、两份独立的进程内状态，
+/// 靠服务端这一份权威副本交换改动。
+#[test]
+fn two_clients_over_separate_connections_share_one_room() {
+    let addr = start_server();
+    let (mut alice, mut alice_session, _) = connected_client(addr, "alice");
+    let (mut bob, _bob_session, _) = connected_client(addr, "bob");
+
+    let op = alice_session
+        .insert_clip(clip("clip-alice"), Anchor::tail(), DeletePolicy::Recycle)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let _ = alice.push_ops(PushOpsRequest {
+        room_id: "room-net".to_string(),
+        actor: "alice".to_string(),
+        ops: vec![op.clone()],
+    });
+
+    let pulled = bob
+        .pull_ops(PullOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "bob".to_string(),
+            have: Vec::new(),
+        })
+        .unwrap_or_else(|e| unreachable!("bob 拉取失败：{e}"));
+    assert!(
+        pulled.ops.iter().any(|candidate| candidate.id == op.id),
+        "bob 必须能在自己的连接上拉到 alice 的 op —— \
+         拉不到说明两条连接没有共享同一个房间"
+    );
+
+    assert!(alice.frames_received() > 0 && bob.frames_received() > 0);
+}
+
+/// **端到端的三端协同**：三个 `TcpTransport` 连同一个服务端，并发插入后全部收敛。
+///
+/// 这条把 `wire_link::cluster` 的三端判据搬到**真实 socket** 上：
+/// 那边证明了"共享一个后端 + 过字节"的语义，这边补上"字节真的经 TCP 往返"。
+///
+/// 三条断言仍逐词对应 B1 判据：**收敛**（指纹相同）、**零丢失**（都看得到
+/// 彼此的片段）、**零阻塞**（pending 归零）。
+#[test]
+fn three_clients_over_tcp_converge() {
+    const ACTORS: [&str; 3] = ["alice", "bob", "carol"];
+    let addr = start_server();
+
+    // 三条独立连接 + 三个会话。
+    let mut clients: Vec<(&str, TcpTransport, ClientSession)> = ACTORS
+        .iter()
+        .map(|actor| {
+            let (transport, session, backfilled) = connected_client(addr, actor);
+            assert!(backfilled > 0, "{actor} 必须补回建轨 op");
+            (*actor, transport, session)
+        })
+        .collect();
+
+    // 三人**并发**插入（互相不知情）。
+    let mut ops = Vec::new();
+    for (index, (actor, _transport, session)) in clients.iter_mut().enumerate() {
+        let op = session
+            .insert_clip(
+                clip(&format!("clip-{actor}")),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            )
+            .unwrap_or_else(|e| unreachable!("{actor} 插入失败：{e}"));
+        ops.push((*actor, op, i64::try_from(index).unwrap_or(0)));
+    }
+
+    // 三批编辑按**乱序**到达服务端（carol → alice → bob）。
+    for target in ["carol", "alice", "bob"] {
+        let (actor, transport, session) = clients
+            .iter_mut()
+            .find(|(candidate, _, _)| *candidate == target)
+            .unwrap_or_else(|| unreachable!("没有 {target}"));
+        let pending = session.pending_ops();
+        assert_eq!(pending.len(), 1, "{actor} 应当恰有一条待确认编辑");
+        let response = transport
+            .push_ops(PushOpsRequest {
+                room_id: "room-net".to_string(),
+                actor: actor.to_string(),
+                ops: pending,
+            })
+            .unwrap_or_else(|e| unreachable!("{actor} 推送失败：{e}"));
+        assert_eq!(response.accepted.len(), 1, "{actor} 的编辑应当被接受");
+        session.acknowledge(&response.accepted);
+    }
+
+    // 三端各拉一次。
+    for (actor, transport, session) in clients.iter_mut() {
+        let have = session.have();
+        let pulled = transport
+            .pull_ops(PullOpsRequest {
+                room_id: "room-net".to_string(),
+                actor: actor.to_string(),
+                have,
+            })
+            .unwrap_or_else(|e| unreachable!("{actor} 拉取失败：{e}"));
+        for op in &pulled.ops {
+            let _ = session.apply_remote(op);
+        }
+    }
+
+    // --- 断言 1：收敛 ---
+    let fingerprints: Vec<(&str, String)> = clients
+        .iter()
+        .map(|(actor, _, session)| (*actor, session.confirmed_fingerprint()))
+        .collect();
+    let first = fingerprints
+        .first()
+        .map(|(_, fingerprint)| fingerprint.clone())
+        .unwrap_or_default();
+    for (actor, fingerprint) in &fingerprints {
+        assert_eq!(
+            fingerprint, &first,
+            "{actor} 的指纹与其他人不同 —— 三端过 TCP 之后没有收敛（VS-02）"
+        );
+    }
+
+    // --- 断言 2：零丢失（三端都看得到彼此的片段）---
+    for (actor, _, session) in &clients {
+        let timeline = session.compose();
+        for (other, _, _) in &ops {
+            let clip_id = format!("clip-{other}");
+            assert!(
+                timeline.timeline.clips.contains_key(&clip_id),
+                "{actor} 看不到「{clip_id}」—— 过 TCP 之后丢改动（P0）"
+            );
+        }
+    }
+
+    // --- 断言 3：零阻塞 ---
+    for (actor, _, session) in &clients {
+        assert_eq!(
+            session.stats().pending,
+            0,
+            "{actor} 还有未确认意图 —— 用户会看到「改了没生效」"
+        );
+        assert_eq!(session.stats().rejected, 0, "{actor} 有被拒绝的意图");
+    }
+
+    // 三条连接都真的收发过帧。
+    for (actor, transport, _) in &clients {
+        assert!(
+            transport.frames_sent() > 0 && transport.frames_received() > 0,
+            "{actor} 的连接没有收发过帧 —— 这组测试没有真的过 socket"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2) 帧格式本身：解析层的失败模式是"错位"，不是"报错"
+// ---------------------------------------------------------------------------
+
+/// 帧往返：写出去读回来必须一致，且**标签与载荷都要对**。
+#[test]
+fn frame_round_trips_through_a_byte_buffer() {
+    let mut buffer: Vec<u8> = Vec::new();
+    write_frame(&mut buffer, MessageTag::Push, b"hello").unwrap_or_else(|e| unreachable!("{e}"));
+    write_frame(&mut buffer, MessageTag::Pull, b"world").unwrap_or_else(|e| unreachable!("{e}"));
+
+    // 帧头是 tag(1) + 大端长度(4)。
+    assert_eq!(buffer[0], MessageTag::Push.as_byte());
+    assert_eq!(&buffer[1..5], &5u32.to_be_bytes(), "长度必须是大端 u32");
+
+    let mut cursor = std::io::Cursor::new(buffer);
+    let (tag, payload) = read_frame(&mut cursor).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(tag, MessageTag::Push);
+    assert_eq!(payload, b"hello");
+    let (tag, payload) = read_frame(&mut cursor).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(tag, MessageTag::Pull);
+    assert_eq!(payload, b"world");
+}
+
+/// **长度前缀超过上限必须被拒绝**（不设上限 = 一个坏前缀就能让对端 OOM）。
+#[test]
+fn oversized_frame_is_refused_before_allocating() {
+    let mut header = Vec::new();
+    header.push(MessageTag::Push.as_byte());
+    header.extend_from_slice(&u32::MAX.to_be_bytes());
+    let mut cursor = std::io::Cursor::new(header);
+
+    assert!(
+        read_frame(&mut cursor).is_err(),
+        "声明 {} 字节的帧必须被拒绝（上限 {MAX_FRAME_BYTES}）",
+        u32::MAX
+    );
+
+    // 发送侧同样要挡（让坏数据出不去，比出去再被拒更早失败）。
+    let huge = vec![0u8; (MAX_FRAME_BYTES as usize) + 1];
+    let mut sink = Vec::new();
+    assert!(write_frame(&mut sink, MessageTag::Push, &huge).is_err());
+}
+
+/// **不认识的标签必须报错**，绝不默认成某个类型。
+///
+/// 默认会让对端按错误的 proto 类型解码一个载荷 —— 得到的要么是错误，
+/// 要么是**看似合法的错东西**（proto3 对未知字段是宽容的）。
+#[test]
+fn unknown_tag_is_refused_not_defaulted() {
+    for raw in [0u8, 4, 200, 255] {
+        let mut header = Vec::new();
+        header.push(raw);
+        header.extend_from_slice(&0u32.to_be_bytes());
+        let mut cursor = std::io::Cursor::new(header);
+        assert!(
+            read_frame(&mut cursor).is_err(),
+            "未知标签 {raw} 必须报错，不能默认成某个消息类型"
+        );
+    }
+}
+
+/// **连接中途断开**必须报错，不能把半条消息当成完整消息。
+#[test]
+fn truncated_frame_is_refused() {
+    // 声明 100 字节，实际只给 10 字节。
+    let mut bytes = Vec::new();
+    bytes.push(MessageTag::Join.as_byte());
+    bytes.extend_from_slice(&100u32.to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 10]);
+
+    let mut cursor = std::io::Cursor::new(bytes);
+    assert!(
+        read_frame(&mut cursor).is_err(),
+        "载荷不足时必须报错 —— 把半条消息当完整的会解出垃圾或错 op"
+    );
+
+    // 连帧头都不全。
+    let mut cursor = std::io::Cursor::new(vec![MessageTag::Join.as_byte(), 0, 0]);
+    assert!(read_frame(&mut cursor).is_err(), "帧头不全也必须报错");
+}
+
+/// **响应标签与请求不符必须报错**：那说明帧错位了，继续解码只会得到垃圾。
+#[test]
+fn mismatched_response_tag_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("{e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+    // 一个"坏服务端"：收到请求后回一个**标签不对**的帧。
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_frame(&mut stream);
+            let _ = write_frame(&mut stream, MessageTag::Pull, b"");
+        }
+    });
+
+    let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(
+        transport.join(join_request("alice")).is_err(),
+        "响应标签不符必须报错 —— 按期望类型解码错位的帧会得到垃圾"
+    );
+}
+
+/// 服务端：对端正常关闭时返回 `Ok(已处理帧数)`，而不是把它当错误。
+#[test]
+fn server_treats_peer_close_as_normal_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("{e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+    let project = Project::empty("proj-net", "网络测试");
+    let handle = std::thread::spawn(move || {
+        let mut room = ClientRoom::new("room-net", project);
+        let (mut stream, _) = listener.accept().unwrap_or_else(|e| unreachable!("{e}"));
+        serve_connection(&mut stream, &mut room)
+    });
+
+    // 客户端连上、发一个 join、收到响应、然后**直接关闭**（不打招呼）。
+    {
+        let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = transport.join(join_request("alice"));
+    }
+
+    let served = handle
+        .join()
+        .unwrap_or_else(|_| unreachable!("服务线程 panic"))
+        .unwrap_or_else(|e| unreachable!("对端正常关闭不该报错：{e}"));
+    assert_eq!(served, 1, "应当恰好处理一个请求");
+}
+
+/// 服务端遇到坏帧**终止连接**（不"跳过这一帧继续"）。
+///
+/// 理由：帧是无边界的，长度前缀一旦不可信，后面所有字节的边界都不可信；
+/// "跳过"只会在流里越滑越远。这条测试把那个选择钉住。
+#[test]
+fn server_terminates_on_a_bad_frame_instead_of_resyncing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("{e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+    let project = Project::empty("proj-net", "网络测试");
+    let handle = std::thread::spawn(move || {
+        let mut room = ClientRoom::new("room-net", project);
+        let (mut stream, _) = listener.accept().unwrap_or_else(|e| unreachable!("{e}"));
+        serve_connection(&mut stream, &mut room)
+    });
+
+    // 客户端发一个**标签未知**的帧，然后关闭。
+    {
+        let mut stream = TcpStream::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut bad = Vec::new();
+        bad.push(99u8);
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        let _ = stream.write_all(&bad);
+        let _ = stream.flush();
+    }
+
+    let result = handle
+        .join()
+        .unwrap_or_else(|_| unreachable!("服务线程 panic"));
+    assert!(
+        result.is_err(),
+        "坏帧必须让服务端报错终止 —— 不能跳过它继续（帧无边界，跳过只会错位）"
+    );
+}
+
+/// 服务端读到的载荷字节数必须与声明一致（多读/少读都会让后续帧错位）。
+#[test]
+fn frame_length_prefix_matches_payload_exactly() {
+    let mut buffer: Vec<u8> = Vec::new();
+    let payload = vec![0xAB_u8; 1000];
+    write_frame(&mut buffer, MessageTag::Push, &payload).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(buffer.len(), 5 + 1000, "帧总长必须是 帧头(5) + 载荷(1000)");
+    assert_eq!(
+        u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]),
+        1000
+    );
+    // 紧跟其后再写一帧，读两次必须各自完整（证明没有多读/少读）。
+    write_frame(&mut buffer, MessageTag::Pull, b"x").unwrap_or_else(|e| unreachable!("{e}"));
+    let mut cursor = std::io::Cursor::new(buffer);
+    let (_, first) = read_frame(&mut cursor).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(first, payload);
+    let (tag, second) = read_frame(&mut cursor).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(tag, MessageTag::Pull);
+    assert_eq!(second, b"x");
+}
+
+/// 让 `Read` trait 的导入有个使用点（`read_frame` 内部用 `read_exact`，
+/// 而测试里为了显式读取也需要它）。
+#[test]
+fn read_exact_is_available_for_frame_level_tests() {
+    let mut source: &[u8] = b"abc";
+    let mut out = [0u8; 3];
+    assert!(source.read_exact(&mut out).is_ok());
+    assert_eq!(&out, b"abc");
+}

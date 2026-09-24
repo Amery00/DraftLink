@@ -36,6 +36,7 @@ pub mod dedup;
 pub mod error;
 pub mod json;
 pub mod message;
+pub mod net;
 pub mod op_json;
 pub mod room;
 pub mod session;
