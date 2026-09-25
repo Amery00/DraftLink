@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{SyncError, SyncResult};
 use crate::message::{
-    JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest,
-    PushOpsResponse,
+    JoinRoomRequest, JoinRoomResponse, PresenceUpdateRequest, PresenceUpdateResponse,
+    PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
 };
+use crate::presence::PresenceRelay;
 use crate::transport::Backend;
 
 /// 房间成员的角色（**权限占位**，WS2-05）。
@@ -136,6 +137,15 @@ pub struct ClientRoom {
     /// 放在房间上（而不是全局常量）是为了让判据能用**小页面**在少量 op 上
     /// 把"分页 + 循环补齐"这条机制测出来 —— 否则要造 8192 条 op 才能碰到边界。
     backfill_limit: usize,
+    /// Presence 扇出表（CHG-2026-002）。
+    ///
+    /// # 它为什么**不属于**权威状态
+    ///
+    /// 这张表不进审计流、不进状态指纹、不落盘（见 `presence.rs` 的边界表）：
+    /// 它是**易失的观测数据**，重启后为空是正确的（没有人正在移动光标）。
+    /// 把它当权威状态会立刻产生一个荒谬结论：一份"谁在什么时候把光标放在哪"
+    /// 的永久记录 —— 那既没有产品价值，又是隐私负担。
+    presence: PresenceRelay,
 }
 
 /// 一次补发默认返回的最大条数（CHG-2026-001）。
@@ -174,6 +184,7 @@ impl ClientRoom {
             server_seq: 0,
             applied: BTreeSet::new(),
             backfill_limit: limit.clamp(1, MAX_BACKFILL_LIMIT),
+            presence: PresenceRelay::new(),
         }
     }
 
@@ -256,6 +267,10 @@ impl ClientRoom {
             snapshot: self.store.timeline.project.clone(),
             recent_ops,
             has_more,
+            // CHG-2026-002：本房间实现了 presence 通道，因此**显式**置位。
+            // 客户端只有看到 `true` 才允许发标签 4 —— 对旧服务端发标签 4 会被
+            // 判为"不认识的帧"而**终止连接**（见 `net.rs` 的模块说明）。
+            supports_presence: true,
         })
     }
 
@@ -382,6 +397,34 @@ impl ClientRoom {
         })
     }
 
+    /// 一次 presence 发布 + 扇出（CHG-2026-002）。
+    ///
+    /// # 它为什么**没有**副作用（而这是判据而不是口号）
+    ///
+    /// 这个方法只碰 `self.presence`，不碰 `store` / `audit` / `applied` / `members`。
+    /// 因此"发一百帧光标之后房间分毫未动"这件事是**结构上**成立的，
+    /// 判据（`tests.rs`）只是把它钉住 —— 而不是靠代码评审去保证。
+    ///
+    /// 也**不检查** `request.room_id` 是否等于本房间：路由已经由
+    /// [`crate::net::frame_room_id`] 与服务端目录完成，在这里再判一次等于
+    /// 第二处真相（而且两处的处置必然分叉）。
+    pub fn presence_update(&mut self, request: &PresenceUpdateRequest) -> PresenceUpdateResponse {
+        PresenceUpdateResponse {
+            frames: self.presence.update(&request.actor, &request.frames),
+        }
+    }
+
+    /// 某个 actor 离开时清掉它的光标（防"幽灵光标"）。
+    pub fn presence_leave(&mut self, actor: &str) -> bool {
+        self.presence.leave(actor)
+    }
+
+    /// 当前有多少个 actor 在广播光标。
+    #[must_use]
+    pub fn presence_len(&self) -> usize {
+        self.presence.len()
+    }
+
     /// **可回放审计流**：从头重放前 `up_to` 条审计记录，返回重放出的时间线状态指纹。
     ///
     /// 这是 §5.3 取证包的基础能力：现场给出的 `log` 必须能在本地**逐字节**重放出
@@ -423,6 +466,13 @@ impl Backend for ClientRoom {
 
     fn handle_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
         self.pull(&request)
+    }
+
+    fn handle_presence(
+        &mut self,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        Ok(self.presence_update(&request))
     }
 
     /// 房间 id（后端自报，供 `TransportHub::advance` 构造补投请求）。

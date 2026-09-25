@@ -37,8 +37,8 @@ use draftlink_proto::prost::Message as _;
 
 use crate::error::{SyncError, SyncResult};
 use crate::message::{
-    JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest,
-    PushOpsResponse,
+    JoinRoomRequest, JoinRoomResponse, PresenceUpdateRequest, PresenceUpdateResponse,
+    PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
 };
 use crate::transport::Transport;
 use crate::wire;
@@ -185,6 +185,34 @@ impl Codec {
         self.received(bytes.len());
         wire::pull_response_from_wire(&decoded).inspect_err(|_| self.fail())
     }
+
+    /// 用一个外部端点执行一次 presence 发布（CHG-2026-002）。
+    ///
+    /// # 它为什么**必须**走字节，而不能"优化"成进程内直传
+    ///
+    /// 这条通道的全部风险都在**线格式**上：`Cursor` 里有一个 `Rational` 播放头
+    /// （非整数帧率下 `100100/3` 微秒），还有可选的观测时钟与可选的轨道 id。
+    /// 只在进程内传结构体的话，"过字节之后还一样吗"这个问题根本没有被问过 ——
+    /// 而它恰恰是 presence 唯一可能出错的地方。因此这里与另外三对消息**同一待遇**：
+    /// 编码 → 解码 → 再交给端点，任何一步失败都计入 `codec_failures`。
+    pub fn presence_with<E: Endpoint + ?Sized>(
+        &mut self,
+        endpoint: &mut E,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        let bytes = wire::presence_request_to_wire(&request).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::PresenceUpdateRequest>(&bytes)?;
+        let request = wire::presence_request_from_wire(&decoded).inspect_err(|_| self.fail())?;
+
+        let response = endpoint.send_presence(request)?;
+
+        let bytes = wire::presence_response_to_wire(&response).encode_to_vec();
+        self.sent(&bytes);
+        let decoded = self.decode::<draftlink_proto::v1::PresenceUpdateResponse>(&bytes)?;
+        self.received(bytes.len());
+        wire::presence_response_from_wire(&decoded).inspect_err(|_| self.fail())
+    }
 }
 
 /// 一个"能把请求送出去"的端点。
@@ -204,6 +232,11 @@ pub trait Endpoint {
     fn send_push(&mut self, request: PushOpsRequest) -> SyncResult<PushOpsResponse>;
     /// 送出拉取请求。
     fn send_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse>;
+    /// 送出 presence 发布请求（CHG-2026-002）。
+    fn send_presence(
+        &mut self,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse>;
 }
 
 impl<T: Transport> Endpoint for T {
@@ -217,6 +250,13 @@ impl<T: Transport> Endpoint for T {
 
     fn send_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
         self.pull_ops(request)
+    }
+
+    fn send_presence(
+        &mut self,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        self.presence(request)
     }
 }
 
@@ -291,6 +331,10 @@ impl<T: Transport> Transport for WireLink<T> {
     fn pull_ops(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
         self.codec.pull_with(&mut self.inner, request)
     }
+
+    fn presence(&mut self, request: PresenceUpdateRequest) -> SyncResult<PresenceUpdateResponse> {
+        self.codec.presence_with(&mut self.inner, request)
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +387,20 @@ impl<B: crate::transport::Backend> Endpoint for HubEndpoint<'_, B> {
         let mut owned = self.hub.links.remove(&actor);
         let mut link = owned.take().unwrap_or_default();
         let result = link.pull_with(&mut self.hub.backend, request);
+        self.hub.links.insert(actor, link);
+        result
+    }
+
+    /// Presence 也走 `*_with`：连接检查归链路管（断线必须**报错**而不是静默
+    /// 交给后端，否则"离线时还在共享光标"会看起来一切正常）。
+    fn send_presence(
+        &mut self,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        let actor = self.sender.clone();
+        let mut owned = self.hub.links.remove(&actor);
+        let mut link = owned.take().unwrap_or_default();
+        let result = link.presence_with(&mut self.hub.backend, request);
         self.hub.links.insert(actor, link);
         result
     }

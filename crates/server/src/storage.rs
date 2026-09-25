@@ -26,8 +26,9 @@ use std::path::{Path, PathBuf};
 use draftlink_model::{Op, Project};
 use draftlink_sync::op_json;
 use draftlink_sync::{
-    Backend, ClientRoom, JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse,
-    PushOpsRequest, PushOpsResponse, SyncError, SyncResult,
+    Backend, ClientRoom, JoinRoomRequest, JoinRoomResponse, PresenceUpdateRequest,
+    PresenceUpdateResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
+    SyncError, SyncResult,
 };
 
 use crate::error::{ServerError, ServerResult};
@@ -438,6 +439,20 @@ impl<S: Storage> Backend for PersistentRoom<S> {
         self.room.pull(&request).map_err(|e| SyncError::Backend {
             message: e.to_string(),
         })
+    }
+
+    /// Presence（CHG-2026-002）：**刻意不落盘**。
+    ///
+    /// 与 `join`/`pull` 同属"不改权威状态"，但它比那两者更彻底：
+    /// presence 不是"没必要落盘"，而是**不应该落盘** ——
+    /// 一份"谁在什么时候把光标停在哪"的永久记录既没有产品价值，又是隐私负担。
+    /// 因此重启后扇出表为空是**正确行为**（没有人正在移动光标），
+    /// 而不是"状态丢了"。判据见 `crates/server/tests/` 的 presence 用例。
+    fn handle_presence(
+        &mut self,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        Ok(self.room.presence_update(&request))
     }
 
     fn room_id(&self) -> Option<String> {

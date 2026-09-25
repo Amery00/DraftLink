@@ -133,6 +133,11 @@ message JoinRoomResponse {
   repeated Op recent_ops = 4;
   // 还有更多缺失 op 没装进这次响应（CHG-2026-001，协议 0.2.0）。
   bool has_more = 5;
+  // 服务端是否接受 presence 帧（CHG-2026-002，协议 0.3.0）。
+  // **客户端必须先看这一位再发**：帧标签是协议的一部分，不认识标签的服务端会
+  // **终止连接**（那是对的处置：帧无边界，跳过一帧只会在流里越滑越远）。
+  // 缺省 false ⇒ 新客户端遇到旧服务端时**不发布**光标，只降级这一项功能，且降级可见。
+  bool supports_presence = 6;
 }
 
 message PushOpsRequest {
@@ -178,8 +183,44 @@ message PresenceFrame {
   uint64 sent_at_unix_ms = 3;
 }
 
+// Presence 一问一答（CHG-2026-002，协议 0.3.0）。
+//
+// # 为什么是"一问一答"而不是单向推送
+//
+// 本协议从阶段 0 起就是**严格一问一答**：一帧请求必有一帧响应，服务端在
+// `serve_connection` 里"读一帧、写一帧"。单向帧会要求两端都引入"这一帧没有响应"
+// 的第二种形态 —— 那是架构级改动，而 presence 不值得用它来换：
+// 接收方**本来**就要按自己的 20fps 预算发帧，把"带走别人最新位置"搭在这次往返上，
+// 代价为零，且**没有任何常驻定时器或后台线程**。
+//
+// 代价是**必须在契约里写明**：presence 是**搭车**送达的 —— 收方的下一次请求
+// 才会带回别人的位置。因此"我不发，但我一直在收"也是合法的（`frames` 为空 =
+// 纯轮询），只读观察者不必伪造一个光标。
+message PresenceUpdateRequest {
+  string room_id = 1;
+  string actor = 2;
+  // 本人最新位置；**允许为空** = 只收不发。
+  // 非空时**只取最后一条**：同一次请求里给多个位置没有意义（中间那些已经过时了）。
+  repeated PresenceFrame frames = 3;
+}
+
+// 应答：房间里**其他** actor 各自的最新位置（**不含请求者自己**）。
+//
+// # 消费者义务（这条是契约，不是实现细节）
+//
+// 1. **必须按 actor 取最新（LWW），不得当成事件流**：服务端**不设**每接收者的
+//    水位线，因此同一条最新帧被重复返回是**合法且常见**的。收方若按"事件"处理，
+//    就会看到光标来回跳 —— 那是消费方式错，不是协议丢帧。
+// 2. 响应大小是 **O(参与者数)**，不是 O(帧数)：因为没有水位线，服务端只持有一张
+//    "actor → 最新帧"的表，它天然有界。
+message PresenceUpdateResponse {
+  repeated PresenceFrame frames = 1;
+}
+
 service SyncService {
   rpc JoinRoom(JoinRoomRequest) returns (JoinRoomResponse);
   rpc PushOps(PushOpsRequest) returns (PushOpsResponse);
   rpc PullOps(PullOpsRequest) returns (PullOpsResponse);
+  // 尽力而为：不重试、不落库、不影响权威状态。
+  rpc PresenceUpdate(PresenceUpdateRequest) returns (PresenceUpdateResponse);
 }

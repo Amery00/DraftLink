@@ -976,6 +976,10 @@ fn backfill_page_limits_stay_well_under_the_frame_cap() {
             snapshot: Project::empty("proj-l5", "长跑夹具"),
             recent_ops: ops.get(..count).unwrap_or(ops).to_vec(),
             has_more: count < ops.len(),
+            // 这一条判据量的是**补发**帧的尺寸，与 presence 无关；但能力位必须
+            // 如实体现在编码里（CHG-2026-002：它占 0 字节还是 2 字节由 prost 决定，
+            // 不能靠"我觉得它很小"来推断）。
+            supports_presence: true,
         };
         draftlink_sync::wire::encode(&draftlink_sync::wire::join_response_to_wire(
             &response,

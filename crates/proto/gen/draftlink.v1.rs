@@ -336,6 +336,8 @@ pub struct JoinRoomResponse {
     pub recent_ops: ::prost::alloc::vec::Vec<Op>,
     #[prost(bool, tag = "5")]
     pub has_more: bool,
+    #[prost(bool, tag = "6")]
+    pub supports_presence: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PushOpsRequest {
@@ -392,6 +394,20 @@ pub struct PresenceFrame {
     pub cursor: ::core::option::Option<Cursor>,
     #[prost(uint64, tag = "3")]
     pub sent_at_unix_ms: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PresenceUpdateRequest {
+    #[prost(string, tag = "1")]
+    pub room_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub actor: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub frames: ::prost::alloc::vec::Vec<PresenceFrame>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PresenceUpdateResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub frames: ::prost::alloc::vec::Vec<PresenceFrame>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

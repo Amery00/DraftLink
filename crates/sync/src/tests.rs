@@ -18,7 +18,7 @@ use draftlink_model::{
 use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
 use crate::room::{ClientRoom, Role};
 use crate::session::ClientSession;
-use crate::transport::{Backend, FaultyLink, Transport};
+use crate::transport::{Backend, FaultyLink, InMemoryTransport, Transport};
 
 fn project() -> Project {
     Project::empty("proj-sync-test", "sync 单元测试")
@@ -1147,4 +1147,229 @@ fn rejection_notice(op: &draftlink_model::Op) -> draftlink_model::RepairNotice {
 /// 解开会话编辑的 `SyncResult`：测试里失败就该立刻炸，且要带上原因。
 fn ok(op: crate::error::SyncResult<draftlink_model::Op>) -> draftlink_model::Op {
     op.unwrap_or_else(|e| unreachable!("会话编辑不该失败：{e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Presence 过真实后端（CHG-2026-002）：**扇出有界、且绝不碰权威状态**
+// ---------------------------------------------------------------------------
+
+/// 造一个光标。
+fn presence_cursor(actor: &str, playhead_micros: i64) -> crate::message::Cursor {
+    crate::message::Cursor {
+        actor: actor.to_string(),
+        focus_track_kind: None,
+        focus_track_id: Some("track-video-1".to_string()),
+        playhead: draftlink_model::Rational::micros(playhead_micros),
+        at: None,
+    }
+}
+
+/// **两个会话共享一个房间时，光标真的互相可见；而房间的权威状态分毫未动。**
+///
+/// # 这条判据的两半各守一件事
+///
+/// - **可见**：扇出真的走通了（不是"通道自己跟自己说话"）。夹具自检也很重要：
+///   先证明 alice 的编辑 bob 能看到 —— 否则"共享一个房间"可能只是看起来共享
+///   （B-35 的教训：`clone()` 出来的两个房间各自演化，测试却全绿）；
+/// - **未动**：`audit_len` 与状态指纹逐字节不变。presence 与 op 通路的边界
+///   不能靠"我们没写那行代码"来保证 —— 它必须是**判据**，因为这条边界一旦破了，
+///   后果是"用光标就能改别人的工程"。
+#[test]
+fn cursors_are_visible_across_sessions_without_touching_the_authoritative_state() {
+    let (_seed, room) = session_and_room("alice");
+    let room = std::rc::Rc::new(std::cell::RefCell::new(room));
+
+    // 两个会话接同一个房间（**同一份**后端，不是两份克隆）。
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let mut bob = ClientSession::new("room-1", "bob", project());
+
+    // 夹具自检：alice 的一次编辑，bob 必须能看到（先通过这一条，后面的
+    // "光标可见"才有意义）。
+    let op = ok(alice.set_track(video_track()));
+    let response = room
+        .borrow_mut()
+        .handle_push(PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(response.accepted.len(), 1, "夹具自检：编辑必须被接受");
+
+    let mut alice_link = InMemoryTransport::connected_to(SharedRoom(std::rc::Rc::clone(&room)));
+    let mut bob_link = InMemoryTransport::connected_to(SharedRoom(std::rc::Rc::clone(&room)));
+    assert!(
+        alice.join_via(&mut alice_link).is_ok(),
+        "alice 必须能加入房间"
+    );
+    assert!(
+        alice.presence_supported(),
+        "进程内后端同样必须自报支持 presence（能力位与真实服务端同源）"
+    );
+    assert!(bob.join_via(&mut bob_link).is_ok());
+
+    let audit_before = room.borrow().audit_len();
+    let fingerprint_before = room.borrow().store.state_fingerprint();
+
+    // alice 发一次光标。
+    let outcome = alice
+        .publish_presence(presence_cursor("alice", 500_000), 1_000, &mut alice_link)
+        .unwrap_or_else(|e| unreachable!("alice 发布失败：{e}"));
+    assert_eq!(outcome, crate::session::PresencePublish::Sent { others: 0 });
+
+    // bob 发布一次（他会带回 alice 的光标）。
+    let outcome = bob
+        .publish_presence(presence_cursor("bob", 900_000), 1_000, &mut bob_link)
+        .unwrap_or_else(|e| unreachable!("bob 发布失败：{e}"));
+    assert_eq!(
+        outcome,
+        crate::session::PresencePublish::Sent { others: 1 },
+        "bob 必须看到 alice 的光标（这正是 G-59 要修的那件事）"
+    );
+    let seen = bob.visible_cursors();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.first().map(|f| f.cursor.actor.as_str()), Some("alice"));
+    assert_eq!(
+        seen.first().map(|f| f.cursor.playhead),
+        Some(draftlink_model::Rational::micros(500_000))
+    );
+    assert!(
+        alice.visible_cursors().is_empty(),
+        "alice 还没请求过 ⇒ 她的视图里不该凭空出现 bob"
+    );
+
+    // **权威状态分毫未动**：审计流长度与状态指纹逐字节相同。
+    assert_eq!(
+        room.borrow().audit_len(),
+        audit_before,
+        "光标绝不能进审计流 —— 审计流只记权威变更（§5.3）"
+    );
+    assert_eq!(
+        room.borrow().store.state_fingerprint(),
+        fingerprint_before,
+        "光标绝不能改变权威状态指纹（presence 不参与收敛）"
+    );
+
+    // 离开会清掉扇出表里的位置（防幽灵光标）。
+    assert!(room.borrow_mut().presence_leave("alice"));
+    assert_eq!(room.borrow().presence_len(), 1, "只剩 bob");
+}
+
+/// 把一个 `Rc<RefCell<ClientRoom>>` 当成 `Backend`：让两个会话**真的**共享一份房间。
+///
+/// 直接用 `room.clone()` 会得到两份各自演化的副本，而那种夹具会**静默地**
+/// 让所有跨端判据失去意义（B-35 就是这么来的）。
+struct SharedRoom(std::rc::Rc<std::cell::RefCell<ClientRoom>>);
+
+impl Backend for SharedRoom {
+    fn handle_join(
+        &mut self,
+        request: JoinRoomRequest,
+    ) -> crate::error::SyncResult<crate::message::JoinRoomResponse> {
+        self.0.borrow_mut().handle_join(request)
+    }
+
+    fn handle_push(
+        &mut self,
+        request: PushOpsRequest,
+    ) -> crate::error::SyncResult<crate::message::PushOpsResponse> {
+        self.0.borrow_mut().handle_push(request)
+    }
+
+    fn handle_pull(
+        &mut self,
+        request: PullOpsRequest,
+    ) -> crate::error::SyncResult<crate::message::PullOpsResponse> {
+        self.0.borrow_mut().handle_pull(request)
+    }
+
+    fn handle_presence(
+        &mut self,
+        request: crate::message::PresenceUpdateRequest,
+    ) -> crate::error::SyncResult<crate::message::PresenceUpdateResponse> {
+        self.0.borrow_mut().handle_presence(request)
+    }
+
+    fn room_id(&self) -> Option<String> {
+        Some(self.0.borrow().room_id.clone())
+    }
+}
+
+/// **服务端没自报支持时，一个字节都不发**（CHG-2026-002 的兼容性判据）。
+///
+/// 这条守的是**最难查的一种事故**：新客户端对旧服务端发标签 4 ⇒ 旧服务端判
+/// "不认识的帧"并**终止连接** ⇒ 用户看到"我连不上了"，而没有任何线索指向"光标"。
+///
+/// 判据的做法：用一条**记录调用**的传输，断言 `presence()` **从未被调用**。
+/// 只断言返回值是 `Unsupported` 是不够的 —— 那不能排除"先发了一帧、再报不支持"。
+#[test]
+fn publishing_presence_to_a_server_that_never_advertised_it_sends_nothing() {
+    #[derive(Default)]
+    struct CountingTransport {
+        presence_calls: usize,
+        other_calls: usize,
+    }
+    impl Transport for CountingTransport {
+        fn join(
+            &mut self,
+            _request: JoinRoomRequest,
+        ) -> crate::error::SyncResult<crate::message::JoinRoomResponse> {
+            self.other_calls += 1;
+            Err(crate::error::SyncError::NotConnected {
+                room_id: "room-1".to_string(),
+            })
+        }
+        fn push_ops(
+            &mut self,
+            _request: PushOpsRequest,
+        ) -> crate::error::SyncResult<crate::message::PushOpsResponse> {
+            self.other_calls += 1;
+            Err(crate::error::SyncError::NotConnected {
+                room_id: "room-1".to_string(),
+            })
+        }
+        fn pull_ops(
+            &mut self,
+            _request: PullOpsRequest,
+        ) -> crate::error::SyncResult<crate::message::PullOpsResponse> {
+            self.other_calls += 1;
+            Err(crate::error::SyncError::NotConnected {
+                room_id: "room-1".to_string(),
+            })
+        }
+        fn presence(
+            &mut self,
+            _request: crate::message::PresenceUpdateRequest,
+        ) -> crate::error::SyncResult<crate::message::PresenceUpdateResponse> {
+            self.presence_calls += 1;
+            Err(crate::error::SyncError::Transport {
+                message: "不该被调用".to_string(),
+            })
+        }
+    }
+
+    // 从未 join 过的会话：能力位的缺省值是 `false`（刻意的方向 ——
+    // 猜错的代价不对称，见 `ClientSession::presence_supported` 的注释）。
+    let mut session = ClientSession::new("room-1", "alice", project());
+    assert!(!session.presence_supported());
+
+    let mut transport = CountingTransport::default();
+    let outcome = session
+        .publish_presence(presence_cursor("alice", 1_000), 0, &mut transport)
+        .unwrap_or_else(|e| unreachable!("不支持不该是错误：{e}"));
+    assert_eq!(
+        outcome,
+        crate::session::PresencePublish::Unsupported,
+        "必须如实回报「服务端不支持」，而不是假装发成功"
+    );
+    assert_eq!(
+        transport.presence_calls, 0,
+        "**一个字节都不许发**：对旧服务端发标签 4 会让它终止连接"
+    );
+    assert_eq!(transport.other_calls, 0, "也不该顺手发别的");
+    assert_eq!(
+        session.presence_published_count(),
+        0,
+        "没发出去就不该记成「已广播」—— 计数是给人看的事实"
+    );
 }

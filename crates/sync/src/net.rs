@@ -61,8 +61,8 @@ use std::net::{TcpListener, TcpStream};
 
 use crate::error::{SyncError, SyncResult};
 use crate::message::{
-    JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest,
-    PushOpsResponse,
+    JoinRoomRequest, JoinRoomResponse, PresenceUpdateRequest, PresenceUpdateResponse,
+    PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
 };
 use crate::transport::{Backend, Transport};
 
@@ -83,6 +83,18 @@ pub enum MessageTag {
     Push = 2,
     /// `PullOpsRequest` → `PullOpsResponse`。
     Pull = 3,
+    /// `PresenceUpdateRequest` → `PresenceUpdateResponse`（CHG-2026-002，协议 0.3.0）。
+    ///
+    /// # 为什么新增标签是"兼容"而不是"破坏"
+    ///
+    /// 取值 4 是**新增**的，1/2/3 的字节含义一个没动。旧客户端只会发 1/2/3，
+    /// 新服务端因此**永远不会**从旧客户端收到 4 —— 这一侧不存在兼容问题。
+    ///
+    /// 反过来（新客户端 + 旧服务端）才是真问题：旧服务端读到 4 会报
+    /// "不认识的帧标签"并**终止连接**（那是对的处置：帧无边界，跳过一帧只会在
+    /// 流里越滑越远）。所以客户端**必须先看 `JoinRoomResponse.supports_presence`**，
+    /// 只有服务端自报支持时才发这一帧。防这条事故的是那个能力位，不是版本号字符串。
+    Presence = 4,
 }
 
 impl MessageTag {
@@ -92,9 +104,10 @@ impl MessageTag {
             1 => Ok(Self::Join),
             2 => Ok(Self::Push),
             3 => Ok(Self::Pull),
+            4 => Ok(Self::Presence),
             other => Err(SyncError::Transport {
                 message: format!(
-                    "不认识的帧标签 {other}（本端只实现 1=Join / 2=Push / 3=Pull）。\
+                    "不认识的帧标签 {other}（本端只实现 1=Join / 2=Push / 3=Pull / 4=Presence）。\
                      默认成某一个类型会让对端收到风马牛不相及的响应"
                 ),
             }),
@@ -195,6 +208,15 @@ pub fn frame_room_id(tag: MessageTag, payload: &[u8]) -> SyncResult<Option<Strin
                 })?;
             Ok(Some(crate::wire::pull_request_from_wire(&decoded)?.room_id))
         }
+        MessageTag::Presence => {
+            let decoded: draftlink_proto::v1::PresenceUpdateRequest = crate::wire::decode(payload)
+                .map_err(|e| SyncError::Transport {
+                    message: format!("PresenceUpdateRequest 解码失败：{e}"),
+                })?;
+            Ok(Some(
+                crate::wire::presence_request_from_wire(&decoded)?.room_id,
+            ))
+        }
     }
 }
 
@@ -252,6 +274,16 @@ pub fn handle_one_frame<B: Backend>(
             let response = backend.handle_pull(request)?;
             let bytes = crate::wire::encode(&crate::wire::pull_response_to_wire(&response));
             write_frame(stream, MessageTag::Pull, &bytes)
+        }
+        MessageTag::Presence => {
+            let decoded: draftlink_proto::v1::PresenceUpdateRequest = crate::wire::decode(payload)
+                .map_err(|e| SyncError::Transport {
+                    message: format!("PresenceUpdateRequest 解码失败：{e}"),
+                })?;
+            let request = crate::wire::presence_request_from_wire(&decoded)?;
+            let response = backend.handle_presence(request)?;
+            let bytes = crate::wire::encode(&crate::wire::presence_response_to_wire(&response));
+            write_frame(stream, MessageTag::Presence, &bytes)
         }
     }
 }
@@ -576,6 +608,15 @@ impl Transport for TcpTransport {
         self.round_trip(MessageTag::Pull, &wire, |payload| {
             let decoded: draftlink_proto::v1::PullOpsResponse = crate::wire::decode(payload)?;
             crate::wire::pull_response_from_wire(&decoded)
+        })
+    }
+
+    fn presence(&mut self, request: PresenceUpdateRequest) -> SyncResult<PresenceUpdateResponse> {
+        let wire = crate::wire::presence_request_to_wire(&request);
+        self.round_trip(MessageTag::Presence, &wire, |payload| {
+            let decoded: draftlink_proto::v1::PresenceUpdateResponse =
+                crate::wire::decode(payload)?;
+            crate::wire::presence_response_from_wire(&decoded)
         })
     }
 }

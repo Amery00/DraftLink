@@ -30,8 +30,41 @@ use draftlink_model::{
 };
 
 use crate::error::{SyncError, SyncResult};
-use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
+use crate::message::{
+    Cursor, JoinRoomRequest, PresenceFrame, PresenceUpdateRequest, PullOpsRequest, PushOpsRequest,
+};
+use crate::presence::{PresenceBudget, PresenceChannel, PresenceRelay, PublishOutcome};
 use crate::transport::Transport;
+
+/// 一次 presence 发布的结果（CHG-2026-002）。
+///
+/// # 为什么"没发出去"要分成两个变体，而不是一个 `bool`
+///
+/// 三种情形的**处置完全不同**，合成一个"没发"会让调用方无从下手：
+///
+/// | 变体 | 含义 | 调用方该怎么办 |
+/// |---|---|---|
+/// | [`PresencePublish::Sent`] | 真发出去了 | 什么都不用做（`others` 是带回的别人位置数） |
+/// | [`PresencePublish::Throttled`] | 本地预算挡下（**不是错误**） | 什么都不用做：位置已合并，下次带出去 |
+/// | [`PresencePublish::Unsupported`] | 服务端没自报支持 | **必须让用户看见**"光标不共享"，否则表现为功能静默失效 |
+///
+/// 把 `Throttled` 当成错误会让 20fps 预算变成噪声源（正常协同每秒都在"报错"）；
+/// 把 `Unsupported` 当成 `Throttled` 则会让"这个服务端不支持光标"变成一个查不出的谜。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresencePublish {
+    /// 已发出，并被带回 `others` 条别人的最新位置。
+    Sent {
+        /// 本次带回的别人位置条数（**不含**我自己）。
+        others: usize,
+    },
+    /// 被本地预算节流（丢帧是允许的，位置已合并）。
+    Throttled {
+        /// 距上一次真正广播过去了多少毫秒。
+        since_last_ms: u64,
+    },
+    /// 服务端未自报支持 presence：**一个字节都没发**。
+    Unsupported,
+}
 
 /// op 的来源（本地记账，**不是** wire 契约字段）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,6 +198,24 @@ pub struct ClientSession {
     offline_acked: BTreeSet<OpKey>,
     /// 本地"最近一次创建意图"的 wall clock（**仅展示**）。
     wall_clock_ms: u64,
+    /// 我方的 presence 发布预算与计数器（CHG-2026-002）。
+    ///
+    /// **只装我方**：它回答"我该不该发、发了几帧、丢了几帧"。
+    presence: PresenceChannel,
+    /// 我**看见的**别人的最新光标（CHG-2026-002）。
+    ///
+    /// 与 `presence` 分开是刻意的：一个是我方的发送状态，一个是别人的到达状态。
+    /// 合成一个结构会立刻产生"我自己的光标出现在'别人'列表里"这类错误，
+    /// 而那种错误的表现是界面上多一个跟着自己动的影子 —— 很难联想到根因。
+    ///
+    /// 用 [`PresenceRelay`] 而不是裸 `BTreeMap`：它自带**上界与可见淘汰**
+    /// （actor 是客户端自报的，没有上界就是"连接即内存增长"）。
+    presence_view: PresenceRelay,
+    /// 服务端是否自报支持 presence（来自 `JoinRoomResponse.supports_presence`）。
+    ///
+    /// 缺省 `false`：**在拿到服务端的确切答复之前，一律不发标签 4**。
+    /// 对旧服务端发标签 4 会被判"不认识的帧"而终止连接（见 `net.rs`）。
+    presence_supported: bool,
 }
 
 /// 被拒绝意图的明细保留上限。
@@ -215,6 +266,11 @@ impl ClientSession {
             offline_created_count: 0,
             offline_acked: BTreeSet::new(),
             wall_clock_ms: 0,
+            presence: PresenceChannel::default(),
+            presence_view: PresenceRelay::new(),
+            // 在 `join_via` 拿到服务端的答复之前，**默认不支持** ——
+            // 这个默认值的方向是刻意的（见字段注释：猜错的代价不对称）。
+            presence_supported: false,
         }
     }
 
@@ -672,12 +728,88 @@ impl ClientSession {
     /// 返回补发并确认的 op 数。
     pub fn join_via<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
         let response = transport.join(self.join_request())?;
+        // 能力位**只在这里**被记录：它是服务端对"我能不能发标签 4"的唯一权威答复。
+        // 写在别处（例如让调用方自己 set）会多出一处真相，而它一旦漂移，
+        // 后果是"对旧服务端发了新标签 ⇒ 连接被终止"。
+        self.presence_supported = response.supports_presence;
         let mut n = 0usize;
         for op in &response.recent_ops {
             let _ = self.apply_remote(op);
             n = n.saturating_add(1);
         }
         Ok(n)
+    }
+
+    /// 服务端是否自报支持 presence（CHG-2026-002）。
+    #[must_use]
+    pub const fn presence_supported(&self) -> bool {
+        self.presence_supported
+    }
+
+    /// 我**看见的**别人的最新光标（不含我自己）。
+    #[must_use]
+    pub fn visible_cursors(&self) -> Vec<&PresenceFrame> {
+        self.presence_view.frames()
+    }
+
+    /// 我方累计广播帧数 / 被预算丢弃的帧数（诊断口径，判据读它）。
+    #[must_use]
+    pub const fn presence_published_count(&self) -> u64 {
+        self.presence.published_count()
+    }
+
+    /// 我方累计被预算丢弃的帧数。
+    #[must_use]
+    pub const fn presence_dropped_count(&self) -> u64 {
+        self.presence.dropped_count()
+    }
+
+    /// 我方的 presence 预算。
+    #[must_use]
+    pub const fn presence_budget(&self) -> PresenceBudget {
+        self.presence.budget()
+    }
+
+    /// 发布一次光标，并**在同一次往返里**取回别人的最新光标（CHG-2026-002）。
+    ///
+    /// # 三步的顺序是有讲究的
+    ///
+    /// 1. **先看能力位**：服务端没自报支持就直接返回 [`PresencePublish::Unsupported`]，
+    ///    **一个字节都不发**。对旧服务端发标签 4 会被判"不认识的帧"而终止连接 ——
+    ///    那表现为"我连不上了"，不是"光标没显示"；
+    /// 2. **再过本地预算**：被预算丢掉时**连请求都不发**（这正是预算的意义：
+    ///    省掉一次往返），但位置已经合并进 `latest`，下一次允许时带出去
+    ///    （丢帧 ≠ 丢状态）；
+    /// 3. **最后才发**，并把带回的别人位置**按 actor 合并**（LWW）。
+    ///    重复收到同一条最新帧是合法的（服务端不设水位线），因此这里必须是覆盖，
+    ///    而不是追加 —— 追加会让"别人的光标"随时间无界增长。
+    pub fn publish_presence<T: Transport>(
+        &mut self,
+        cursor: Cursor,
+        now_ms: u64,
+        transport: &mut T,
+    ) -> SyncResult<PresencePublish> {
+        if !self.presence_supported {
+            return Ok(PresencePublish::Unsupported);
+        }
+        let outcome = self.presence.publish(cursor, &self.room_id, now_ms);
+        let frame = match outcome {
+            PublishOutcome::Dropped { since_last_ms } => {
+                return Ok(PresencePublish::Throttled { since_last_ms });
+            }
+            PublishOutcome::Sent(frame) => frame,
+        };
+        let response = transport.presence(PresenceUpdateRequest {
+            room_id: self.room_id.clone(),
+            actor: self.actor.clone(),
+            frames: vec![frame],
+        })?;
+        for their in &response.frames {
+            self.presence_view.remember(their.clone());
+        }
+        Ok(PresencePublish::Sent {
+            others: response.frames.len(),
+        })
     }
 
     /// 推送待确认队列。

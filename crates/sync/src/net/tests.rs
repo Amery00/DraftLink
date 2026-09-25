@@ -25,13 +25,24 @@ use std::net::{TcpListener, TcpStream};
 
 use draftlink_model::{Anchor, Clip, DeletePolicy, Project, Rational};
 
-use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
+use crate::message::{Cursor, JoinRoomRequest, PullOpsRequest, PushOpsRequest};
 use crate::net::{
     read_frame, serve, serve_connection, write_frame, MessageTag, TcpTransport, MAX_FRAME_BYTES,
 };
 use crate::room::ClientRoom;
-use crate::session::ClientSession;
+use crate::session::{ClientSession, PresencePublish};
 use crate::transport::Transport;
+
+/// 造一个光标（presence 用例用；时间量同样取"除不尽的一帧"的邻居）。
+fn net_cursor(actor: &str, playhead_micros: i64) -> Cursor {
+    Cursor {
+        actor: actor.to_string(),
+        focus_track_kind: None,
+        focus_track_id: Some("track-video-1".to_string()),
+        playhead: Rational::micros(playhead_micros),
+        at: None,
+    }
+}
 
 /// 造一条片段（时间量用除不尽的一帧，任何浮点化都会露出来）。
 fn clip(clip_id: &str) -> Clip {
@@ -92,13 +103,17 @@ fn connected_client(
     let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
     let project = Project::empty("proj-net", "网络测试");
     let mut session = ClientSession::new("room-net", actor, project);
-    let joined = transport
-        .join(join_request(actor))
+    // 走 `join_via` 而不是裸 `transport.join`：它是**唯一**会记录
+    // `supports_presence` 能力位的入口（CHG-2026-002）。绕过它写测试，
+    // 就等于绕过了"新客户端不会对旧服务端发标签 4"这条保护。
+    let backfilled = session
+        .join_via(&mut transport)
         .unwrap_or_else(|e| unreachable!("{actor} 加入失败：{e}"));
-    for op in &joined.recent_ops {
-        let _ = session.apply_remote(op);
-    }
-    let backfilled = joined.recent_ops.len();
+    assert!(
+        session.presence_supported(),
+        "{actor}：网络服务端必须自报支持 presence —— 能力位没过去的话，\
+         客户端会以为不该发光标（功能静默失效）"
+    );
     (transport, session, backfilled)
 }
 
@@ -457,7 +472,11 @@ fn oversized_frame_is_refused_before_allocating() {
 /// 要么是**看似合法的错东西**（proto3 对未知字段是宽容的）。
 #[test]
 fn unknown_tag_is_refused_not_defaulted() {
-    for raw in [0u8, 4, 200, 255] {
+    // ⚠️ 这里**刻意不再包含 4**：标签 4 自 CHG-2026-002（协议 0.3.0）起是
+    // `Presence`，不再是"未知标签"。这一行改动的意义正好说明为什么"标签是协议"——
+    // 同一个字节在不同协议版本里含义不同，所以任何两端的互操作都必须靠**能力协商**
+    // （`JoinRoomResponse.supports_presence`），而不是靠"我以为对方不认识它"。
+    for raw in [0u8, 5, 200, 255] {
         let mut header = Vec::new();
         header.push(raw);
         header.extend_from_slice(&0u32.to_be_bytes());
@@ -606,4 +625,169 @@ fn read_exact_is_available_for_frame_level_tests() {
     let mut out = [0u8; 3];
     assert!(source.read_exact(&mut out).is_ok());
     assert_eq!(&out, b"abc");
+}
+
+// ---------------------------------------------------------------------------
+// Presence：光标真的过了一条 socket（CHG-2026-002 / G-59 的出口判据）
+// ---------------------------------------------------------------------------
+
+/// **帧标签 4 是协议的一部分，不能漂。**
+///
+/// 这一条看起来"只是断一个常量"，但它守的是**跨版本互操作**：
+/// 标签写进字节流，任何一次"顺手重排枚举"都会让新旧两端对同一批字节
+/// 给出不同的解释，而症状是"服务端收到风马牛不相及的请求"。
+#[test]
+fn presence_tag_is_four_and_unknown_tags_are_still_refused() {
+    assert_eq!(
+        MessageTag::Presence.as_byte(),
+        4,
+        "标签 4 已经写进协议（CHG-2026-002）：它是字节流的一部分，不能重排"
+    );
+    // 已有的三个标签一个都不能动。
+    assert_eq!(MessageTag::Join.as_byte(), 1);
+    assert_eq!(MessageTag::Push.as_byte(), 2);
+    assert_eq!(MessageTag::Pull.as_byte(), 3);
+
+    // 不认识的标签仍然必须**报错**，而不是猜一个类型。
+    let mut unknown = Vec::new();
+    unknown.push(5_u8);
+    unknown.extend_from_slice(&0_u32.to_be_bytes());
+    let mut cursor = std::io::Cursor::new(unknown);
+    assert!(
+        read_frame(&mut cursor).is_err(),
+        "未知标签必须报错（默认成某个类型会让对端收到看似合法的错东西）"
+    );
+}
+
+/// **一个光标真的过了一条 socket，被另一个客户端看到。**
+///
+/// # 这条判据为什么是 G-59 的出口
+///
+/// 在此之前，presence 的全部判据都在**进程内**：通道有预算、载荷能往返，
+/// 但"光标有没有可能到达另一个人"从未被验证过 —— 缺的正是网络帧标签。
+/// 这条测试把三件事一次串起来：能力位（`join_via` 里断言）、标签 4 的真实往返、
+/// 以及**扇出语义**（bob 看得到 alice，alice 看不到自己）。
+#[test]
+fn a_cursor_reaches_the_other_client_over_a_real_socket() {
+    let addr = start_server();
+    let (mut alice_link, mut alice, _) = connected_client(addr, "alice");
+    let (mut bob_link, mut bob, _) = connected_client(addr, "bob");
+
+    // ① alice 发布：此时 bob 还没发布过，因此 alice 谁的都看不到。
+    let outcome = alice
+        .publish_presence(net_cursor("alice", 1_000_000), 1_000, &mut alice_link)
+        .unwrap_or_else(|e| unreachable!("alice 发布失败：{e}"));
+    assert_eq!(
+        outcome,
+        PresencePublish::Sent { others: 0 },
+        "房间里还没有别人发布过 ⇒ 带回 0 条"
+    );
+
+    // ② bob 发布自己的（这就是一次普通往返）：应答里必须带上 alice 的光标。
+    let outcome = bob
+        .publish_presence(net_cursor("bob", 2_000_000), 1_050, &mut bob_link)
+        .unwrap_or_else(|e| unreachable!("bob 发布失败：{e}"));
+    assert_eq!(
+        outcome,
+        PresencePublish::Sent { others: 1 },
+        "bob 应当恰好收到 1 条别人的光标（alice 的）"
+    );
+
+    let seen = bob.visible_cursors();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].cursor.actor, "alice", "bob 看到的是 alice 的光标");
+    assert_eq!(
+        seen[0].cursor.playhead,
+        Rational::micros(1_000_000),
+        "播放头必须**精确**过字节（不精确就说明有人在中途做了浮点换算）"
+    );
+    assert_eq!(
+        seen[0].cursor.focus_track_id.as_deref(),
+        Some("track-video-1"),
+        "聚焦轨道必须一起过去 —— 少了它，光标会出现在错误的时间线上"
+    );
+
+    // ③ 自己的光标**绝不**出现在"别人的光标"里。
+    assert!(
+        bob.visible_cursors()
+            .iter()
+            .all(|f| f.cursor.actor != "bob"),
+        "扇出不得包含自己：那会在界面上多一个跟着自己动的影子"
+    );
+    assert!(
+        alice.visible_cursors().is_empty(),
+        "alice 还没再请求过 ⇒ 她的视图里不该凭空出现 bob"
+    );
+
+    // ④ 再走一轮：这次 alice 看到了 bob，且**两边各看各的**（不是共享一份状态）。
+    let _ = alice
+        .publish_presence(net_cursor("alice", 1_100_000), 1_100, &mut alice_link)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let seen = alice.visible_cursors();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].cursor.actor, "bob");
+}
+
+/// **发一百帧光标，时间线分毫未动**（presence 与 op 通路的边界，过真实 socket）。
+///
+/// 进程内已经有一条同口径的判据；这里再走一遍**网络**，因为"过网络"引入了一个
+/// 新的可能：服务端把 presence 请求误当成 op 的入口（例如路由对了、但后端调错方法）。
+/// 那种缺陷在进程内测试里看不出来，而它的后果是**用光标就能改别人的工程**。
+#[test]
+fn a_hundred_cursors_over_the_network_do_not_touch_the_timeline() {
+    let addr = start_server();
+    let (mut link, mut session, _) = connected_client(addr, "alice");
+
+    let before_fingerprint = session.confirmed.state_fingerprint();
+    let before_pending = session.pending.len();
+    let before_acked = session.acked_count;
+
+    for tick in 0..100_u64 {
+        let outcome = session
+            .publish_presence(
+                net_cursor("alice", 1_000 + tick as i64),
+                // 每 tick **20ms**：明显快于 20fps 预算（50ms），因此必然有帧被丢掉。
+                // 取 60ms 会让每一帧都被允许（60 > 50），那样这条判据就测不到节流。
+                tick * 20,
+                &mut link,
+            )
+            .unwrap_or_else(|e| unreachable!("第 {tick} 帧失败：{e}"));
+        assert!(
+            matches!(
+                outcome,
+                PresencePublish::Sent { .. } | PresencePublish::Throttled { .. }
+            ),
+            "第 {tick} 帧的结果只可能是「发出」或「被预算节流」，不能是别的"
+        );
+    }
+
+    assert_eq!(
+        session.pending.len(),
+        before_pending,
+        "光标绝不能进入待确认队列 —— 它不是 op"
+    );
+    assert_eq!(
+        session.confirmed.state_fingerprint(),
+        before_fingerprint,
+        "一百帧光标之后状态指纹必须逐字节不变（presence 不参与收敛）"
+    );
+    assert_eq!(
+        session.acked_count, before_acked,
+        "光标绝不能推进「已确认意图」的计数 —— 那个计数只属于真正生效的编辑"
+    );
+    // 预算确实生效了：100 帧、每帧 60ms ⇒ 允许的帧数有上界（20fps ⇒ 50ms）。
+    assert!(
+        session.presence_published_count() < 100,
+        "20fps 预算下不可能 100 次全部发出（实测发出 {}）",
+        session.presence_published_count()
+    );
+    assert!(
+        session.presence_published_count() > 0,
+        "但也不能一帧都不发（否则是「过度节流」这个方向的缺陷）"
+    );
+    assert_eq!(
+        session.presence_published_count() + session.presence_dropped_count(),
+        100,
+        "「发出 + 丢弃 = 调用次数」这条会计等式必须恒成立"
+    );
 }

@@ -795,6 +795,12 @@ pub fn join_response_to_wire(
         // CHG-2026-001：截断标志必须**逐字节**过去 —— 少了它，客户端会把
         // "这只是第一页"当成"补发完了"，静默丢掉半份历史。
         has_more: response.has_more,
+        // CHG-2026-002：能力位同理必须逐字节过去。丢了它的后果**不对称**：
+        // 服务端明明支持，客户端却以为不支持（只是少了个功能）；
+        // 反过来若凭空置 true（旧服务端 + 新客户端），客户端就会发标签 4，
+        // 而旧服务端会**终止连接** —— 那是"连不上"，不是"光标不显示"。
+        // 因此这里只做搬运，**不做任何推断**。
+        supports_presence: response.supports_presence,
     }
 }
 
@@ -817,6 +823,9 @@ pub fn join_response_from_wire(
                 .map(op_from_wire)
                 .collect::<SyncResult<Vec<_>>>()?,
             has_more: value.has_more,
+            // 旧服务端不带这个字段 ⇒ prost 给缺省 `false` ⇒ 客户端不发布 presence。
+            // **这正是兼容性论证的落点**：不需要比较版本号字符串。
+            supports_presence: value.supports_presence,
         },
         tracks,
         clips,
@@ -1002,6 +1011,56 @@ pub fn presence_frame_from_wire(
         room_id: value.room_id.clone(),
         cursor: cursor_from_wire(cursor)?,
         sent_at_unix_ms: value.sent_at_unix_ms,
+    })
+}
+
+/// 本地 `PresenceUpdateRequest` → wire（CHG-2026-002）。
+#[must_use]
+pub fn presence_request_to_wire(
+    request: &crate::message::PresenceUpdateRequest,
+) -> v1::PresenceUpdateRequest {
+    v1::PresenceUpdateRequest {
+        room_id: request.room_id.clone(),
+        actor: request.actor.clone(),
+        frames: request.frames.iter().map(presence_frame_to_wire).collect(),
+    }
+}
+
+/// wire → 本地 `PresenceUpdateRequest`。
+pub fn presence_request_from_wire(
+    value: &v1::PresenceUpdateRequest,
+) -> SyncResult<crate::message::PresenceUpdateRequest> {
+    Ok(crate::message::PresenceUpdateRequest {
+        room_id: value.room_id.clone(),
+        actor: value.actor.clone(),
+        frames: value
+            .frames
+            .iter()
+            .map(presence_frame_from_wire)
+            .collect::<SyncResult<Vec<_>>>()?,
+    })
+}
+
+/// 本地 `PresenceUpdateResponse` → wire。
+#[must_use]
+pub fn presence_response_to_wire(
+    response: &crate::message::PresenceUpdateResponse,
+) -> v1::PresenceUpdateResponse {
+    v1::PresenceUpdateResponse {
+        frames: response.frames.iter().map(presence_frame_to_wire).collect(),
+    }
+}
+
+/// wire → 本地 `PresenceUpdateResponse`。
+pub fn presence_response_from_wire(
+    value: &v1::PresenceUpdateResponse,
+) -> SyncResult<crate::message::PresenceUpdateResponse> {
+    Ok(crate::message::PresenceUpdateResponse {
+        frames: value
+            .frames
+            .iter()
+            .map(presence_frame_from_wire)
+            .collect::<SyncResult<Vec<_>>>()?,
     })
 }
 

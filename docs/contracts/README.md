@@ -103,6 +103,7 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 | 编号 | 标题 | 状态 | 年份 | 归档日期 | 关联 ADR |
 |---|---|---|---|---|---|
 | CHG-2026-001 | 补发分页：`recent_ops` / `ops` 由"全部缺失"改为"至多 N 条 + `has_more`"（`docs/contracts/CHG-2026-001-backfill-pagination.md`） | archived | 2026 | 2026-09-25 | 无 |
+| CHG-2026-002 | Presence 接入线格式：新增帧标签 4 + 加入房间的能力位（`docs/contracts/CHG-2026-002-presence-frame-tag.md`） | archived | 2026 | 2026-09-25 | 无 |
 
 **消费者义务（由 CHG-2026-001 引入，所有实现方都必须遵守）**：
 
@@ -111,6 +112,18 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 > （并把自己已有的 op 键并入下一次的 `have`），直到它为假。
 > 忽略 `has_more` 会**静默**拿到半份历史 —— 客户端分不出"补发完了"与"被截断了"，
 > 而"重连之后项目看起来空了"是 §5.2 意义上最贵的形态。
+
+**消费者义务（由 CHG-2026-002 引入）**：
+
+> 1. **发标签 4 之前必须先看 `JoinRoomResponse.supports_presence`**。缺省是 `false`：
+>    对不支持它的服务端发 `MessageTag::Presence` 会被判"不认识的帧"而**终止连接** ——
+>    用户看到的是"我连不上了"，不是"光标不显示"。客户端**默认不发**，只有服务端
+>    自报 `true` 才发。
+> 2. `PresenceUpdateResponse.frames` 是**每个 actor 的最新位置**，不是事件流。
+>    服务端**不设**每接收者的水位线，因此**同一条最新帧被重复返回是合法且常见的**：
+>    消费者必须按 actor 取最新（LWW），**不得追加**（追加会让"别人的光标"无界增长）。
+> 3. presence 是**搭车**送达的：它走一问一答，收方的**下一次请求**才会带回别人的位置。
+>    不要把"没立刻收到"当成丢包。`frames` 允许为空 = 只收不发。
 
 ## 6. 相关文件
 

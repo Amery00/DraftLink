@@ -695,6 +695,7 @@ fn backfill_has_more_survives_the_wire_in_both_directions() {
             snapshot: draftlink_model::Project::empty("proj-wire", "线格式测试"),
             recent_ops: Vec::new(),
             has_more: flag,
+            supports_presence: false,
         };
         let wire = join_response_to_wire(&local, project_to_wire(&local.snapshot));
         assert_eq!(wire.has_more, flag, "JoinRoomResponse.has_more 编码丢失");
@@ -827,4 +828,143 @@ fn generic_encode_decode_works_on_real_messages() {
 
     // 垃圾字节必须报传输错误，而不是给一个默认消息。
     assert!(decode::<v1::PullOpsRequest>(&[0xFF; 8]).is_err());
+}
+
+/// **Presence 请求/应答过字节**（CHG-2026-002 / 协议 0.3.0）。
+///
+/// # 为什么这一对消息也必须过字节才敢说"能用"
+///
+/// 它们是 presence 从"进程内通道"变成"跨进程通道"时**唯一新增的载荷**。
+/// 只在进程内传结构体的测试无法回答"过字节之后还一样吗" —— 而这一对消息里
+/// 恰好有本仓最容易出错的三样东西：一个除不尽的 `Rational`（`100100/3` 微秒）、
+/// 一个**可选**的观测时钟（K-02 的空串 ⇄ `None`）、以及一个**可以为空**的
+/// `frames` 列表（只收不发的观察者）。
+#[test]
+fn presence_request_and_response_round_trip_through_bytes() {
+    let cursor = crate::message::Cursor {
+        actor: "alice".to_string(),
+        focus_track_kind: Some(TrackKind::Sequence),
+        focus_track_id: Some("track-video-1".to_string()),
+        // 29.97fps 的一帧：除不尽，任何"转成浮点再转回来"的做法都会在这里露馅。
+        playhead: Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367)),
+        at: None,
+    };
+    let frame = crate::message::PresenceFrame {
+        room_id: "room-1".to_string(),
+        cursor,
+        sent_at_unix_ms: 1_768_487_400_000,
+    };
+
+    let request = crate::message::PresenceUpdateRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        frames: vec![frame.clone()],
+    };
+    let bytes = encode(&presence_request_to_wire(&request));
+    let decoded: v1::PresenceUpdateRequest = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let back = presence_request_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back, request, "PresenceUpdateRequest 过字节必须逐字段不变");
+
+    // 只收不发：`frames` 为空是**合法**输入，不能被"缺字段"这类错误拦下。
+    let poll = crate::message::PresenceUpdateRequest {
+        room_id: "room-1".to_string(),
+        actor: "observer".to_string(),
+        frames: Vec::new(),
+    };
+    let bytes = encode(&presence_request_to_wire(&poll));
+    let decoded: v1::PresenceUpdateRequest = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        presence_request_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}")),
+        poll,
+        "空 frames = 纯轮询（只读观察者），必须是合法请求"
+    );
+
+    let response = crate::message::PresenceUpdateResponse {
+        frames: vec![frame.clone(), {
+            let mut other = frame.clone();
+            other.cursor.actor = "bob".to_string();
+            other
+        }],
+    };
+    let bytes = encode(&presence_response_to_wire(&response));
+    let decoded: v1::PresenceUpdateResponse =
+        decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let back = presence_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        back, response,
+        "PresenceUpdateResponse 过字节必须逐字段不变"
+    );
+    assert_eq!(
+        back.frames.first().map(|f| f.cursor.playhead),
+        Some(Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367))),
+        "非整数帧率的播放头必须精确保住（presence 也不许漂移）"
+    );
+}
+
+/// **能力位过字节，两个方向都不许漂**（CHG-2026-002）。
+///
+/// 这一位是本次变更里**唯一防事故**的字段，而它的失败模式**不对称**：
+///
+/// - 服务端支持、客户端却以为不支持 ⇒ 只是少了个功能（可接受）；
+/// - 服务端**不支持**、客户端却以为支持 ⇒ 客户端会发标签 4，旧服务端判
+///   "不认识的帧"并**终止连接** —— 用户看到的是"我连不上了"，而不是"光标不动"。
+///
+/// 因此判据必须钉住两个方向，尤其是 `false` **不能**被编成 `true`。
+#[test]
+fn join_supports_presence_survives_the_wire_in_both_directions() {
+    for flag in [true, false] {
+        let local = crate::message::JoinRoomResponse {
+            room_id: "room-1".to_string(),
+            protocol_version: "0.3.0".to_string(),
+            snapshot: draftlink_model::Project::empty("proj-wire", "能力位测试"),
+            recent_ops: Vec::new(),
+            has_more: false,
+            supports_presence: flag,
+        };
+        let wire = join_response_to_wire(&local, project_to_wire(&local.snapshot));
+        assert_eq!(
+            wire.supports_presence, flag,
+            "JoinRoomResponse.supports_presence 编码丢失"
+        );
+        let bytes = encode(&wire);
+        let decoded: v1::JoinRoomResponse =
+            decode(&bytes).unwrap_or_else(|e| unreachable!("解码失败：{e}"));
+        let (back, _, _) =
+            join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("转换失败：{e}"));
+        assert_eq!(
+            back.supports_presence, flag,
+            "能力位过字节后必须逐字不变（false 更是不能被编成 true —— \
+             那会让新客户端对旧服务端发标签 4 而把连接打断）"
+        );
+    }
+}
+
+/// **旧服务端的响应（没有这个字段）⇒ 能力位是 `false`**（兼容性论证的落点）。
+///
+/// 兼容性不能靠"版本号字符串比大小"来论证：那是给人看的。真正的判据是
+/// **行为**：把协议 0.2.0 时代的字节（不含字段 6）解出来，客户端必须得出
+/// "不支持" —— 于是它一个标签 4 都不会发。
+#[test]
+fn a_join_response_without_the_capability_field_reads_as_unsupported() {
+    // 造一份"旧服务端"会发的响应：只填 0.2.0 时代就有的字段。
+    let old = v1::JoinRoomResponse {
+        room_id: "room-1".to_string(),
+        protocol_version: "0.2.0".to_string(),
+        snapshot: Some(project_to_wire(&draftlink_model::Project::empty(
+            "proj-wire",
+            "旧服务端",
+        ))),
+        recent_ops: Vec::new(),
+        has_more: false,
+        // 旧服务端根本不知道这个字段，prost 解出来就是缺省值。
+        supports_presence: false,
+    };
+    let bytes = encode(&old);
+    let decoded: v1::JoinRoomResponse = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let (back, _, _) = join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(
+        !back.supports_presence,
+        "旧服务端（不带字段 6）必须被读成「不支持 presence」——\
+         客户端据此不发标签 4，这条连接因此不会被旧服务端终止"
+    );
 }

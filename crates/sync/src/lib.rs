@@ -56,14 +56,15 @@ mod tests;
 pub use dedup::DedupSet;
 pub use error::{SyncError, SyncResult};
 pub use message::{
-    Cursor, JoinRoomRequest, JoinRoomResponse, PresenceFrame, PullOpsRequest, PullOpsResponse,
-    PushOpsRequest, PushOpsResponse,
+    Cursor, JoinRoomRequest, JoinRoomResponse, PresenceFrame, PresenceUpdateRequest,
+    PresenceUpdateResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
 };
 pub use multi_room::{MultiRoom, RoomPolicy, RoomRegistry};
-pub use presence::{PresenceBudget, PresenceChannel, PublishOutcome};
+pub use presence::{PresenceBudget, PresenceChannel, PresenceRelay, PublishOutcome};
 pub use room::{backend_error, AuditEntry, ClientRoom, Member, PushOutcome, Role, SERVER_ACTOR};
 pub use session::{
-    confirmed_ops_of, ClientSession, Origin, PendingIntent, RemoteOutcome, SessionStats,
+    confirmed_ops_of, ClientSession, Origin, PendingIntent, PresencePublish, RemoteOutcome,
+    SessionStats,
 };
 pub use transport::{Backend, Delivered, FaultyLink, InMemoryTransport, Transport, TransportHub};
 pub use wire_link::WireLink;

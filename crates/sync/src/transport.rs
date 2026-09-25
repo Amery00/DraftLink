@@ -32,8 +32,8 @@ use draftlink_model::Op;
 
 use crate::error::{SyncError, SyncResult};
 use crate::message::{
-    JoinRoomRequest, JoinRoomResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest,
-    PushOpsResponse,
+    JoinRoomRequest, JoinRoomResponse, PresenceUpdateRequest, PresenceUpdateResponse,
+    PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
 };
 
 /// 传输层：把四类消息送到对端，并取回响应。
@@ -49,6 +49,24 @@ pub trait Transport {
 
     /// 拉取缺失的 op。
     fn pull_ops(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse>;
+
+    /// 发布一次 presence 并取回**别人**的最新位置（CHG-2026-002）。
+    ///
+    /// # 为什么默认实现是**报错**而不是"返回空"
+    ///
+    /// 返回空会把两件完全不同的事混成一件：「对端不支持 presence」与
+    /// 「房间里现在没有别人的光标」。前者是**能力缺失**，必须让调用方看得见
+    /// （否则表现是"协同看起来正常，但永远看不到别人的光标"，而没有任何线索）；
+    /// 后者是正常状态，每次都可能发生。
+    ///
+    /// 因此凡是不支持这条通道的传输实现，都会**显式报错**，由调用方决定
+    /// 是降级并提示，还是当作缺陷。真正支持的实现（`TcpTransport`、`WireLink`、
+    /// 进程内的 `InMemoryTransport`）覆盖它。
+    fn presence(&mut self, _request: PresenceUpdateRequest) -> SyncResult<PresenceUpdateResponse> {
+        Err(SyncError::Transport {
+            message: "本传输未实现 presence 通道（CHG-2026-002；登记为 G-59）".to_string(),
+        })
+    }
 }
 
 /// 投递记录：一次 `push_ops` 里每条 op 的处置（诊断与断言用）。
@@ -303,6 +321,20 @@ pub trait Backend {
     /// 处理拉取。
     fn handle_pull(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse>;
 
+    /// 处理一次 presence 发布并返回**别人**的最新位置（CHG-2026-002）。
+    ///
+    /// 默认实现**报错**：后端不实现这条通道时，调用方必须看得见
+    /// （理由同 [`Transport::presence`] 的注释：把"不支持"与"没有别人的光标"
+    /// 混为一谈会让协同看起来正常而光标永远不动）。
+    fn handle_presence(
+        &mut self,
+        _request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        Err(SyncError::Backend {
+            message: "本后端未实现 presence 通道（CHG-2026-002）".to_string(),
+        })
+    }
+
     /// 后端所属的房间 id。
     ///
     /// # 它为什么必须存在（这是一个真实数据丢失缺陷的修法）
@@ -336,6 +368,10 @@ impl<T: Backend> Transport for T {
     fn pull_ops(&mut self, request: PullOpsRequest) -> SyncResult<PullOpsResponse> {
         self.handle_pull(request)
     }
+
+    fn presence(&mut self, request: PresenceUpdateRequest) -> SyncResult<PresenceUpdateResponse> {
+        self.handle_presence(request)
+    }
 }
 
 impl Transport for InMemoryTransport {
@@ -367,6 +403,16 @@ impl Transport for InMemoryTransport {
         let result = match owned.as_deref_mut() {
             Some(backend) => self.pull_with(backend, request),
             None => self.pull_with(&mut NoBackend, request),
+        };
+        self.backend = owned;
+        result
+    }
+
+    fn presence(&mut self, request: PresenceUpdateRequest) -> SyncResult<PresenceUpdateResponse> {
+        let mut owned = self.backend.take();
+        let result = match owned.as_deref_mut() {
+            Some(backend) => self.presence_with(backend, request),
+            None => self.presence_with(&mut NoBackend, request),
         };
         self.backend = owned;
         result
@@ -454,6 +500,31 @@ impl InMemoryTransport {
             });
         }
         backend.handle_pull(request)
+    }
+
+    /// Presence：断线**报错**，而不是"暂存起来等重连"。
+    ///
+    /// # 为什么这里与 `push_with` 的处置相反（这是刻意的）
+    ///
+    /// `push_ops` 断线要暂存：那是**用户的改动**，丢了就是丢剪辑（P0）。
+    /// presence 断线必须直接丢弃：那是一个**已经过时的光标位置**，
+    /// 排队等重连只会让对端在重连瞬间看到一串越来越旧的光标
+    /// （"追着光标跑"）—— 与客户端预算"合并而非排队"是同一个理由。
+    /// 而且重连后客户端本来就会按预算发新位置，旧的根本不需要补。
+    ///
+    /// 报错（而不是返回空响应）是为了让调用方能如实告诉用户"光标没在共享"，
+    /// 而不是让界面看起来一切正常。
+    pub fn presence_with<B: Backend + ?Sized>(
+        &mut self,
+        backend: &mut B,
+        request: PresenceUpdateRequest,
+    ) -> SyncResult<PresenceUpdateResponse> {
+        if !self.connected {
+            return Err(SyncError::NotConnected {
+                room_id: request.room_id,
+            });
+        }
+        backend.handle_presence(request)
     }
 }
 
