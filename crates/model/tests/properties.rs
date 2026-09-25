@@ -11,6 +11,7 @@
 //! - P5 时间运算精确性：有理数加法的结合律在模型中成立（无浮点漂移）
 //! - P7 并发删除同一片段：墓碑**元数据**（谁删的、窗口多长）与到达顺序无关（B-46）
 //! - P8 工程级属性写入恒为**终局拒绝**，且不进暂缓队列（G-56）
+//! - P9 被更新的写入取代的编辑**永远**留下可见记录（G-55 / B-50）
 //!
 //! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
 
@@ -358,6 +359,80 @@ proptest! {
                 .iter()
                 .any(|r| r.rule == "project_property_not_applied"),
             "终局拒绝必须带可见原因，否则用户只看到「改了没反应」"
+        );
+    }
+
+    /// P9：**被更新的写入取代的编辑永远留下可见记录**（G-55 / B-50）。
+    ///
+    /// 量化的是"任意 key × 任意两个有序时钟"：只要两条写入针对同一字段且时钟有序，
+    /// 晚到的那条旧写入就必然是被取代的一方，而它**必须**留下
+    /// `property_lww_superseded`。这条守的是**可见性**（§1.2），不是正确性 ——
+    /// 正确性由 P1（收敛与到达顺序无关）守；但缺了可见性，用户面对的是
+    /// "编辑被确认了，画面上什么都没变，也没说为什么"。
+    ///
+    /// 之所以要单独一条性质：`P6`（任何状态变化必须可见）对它**无能为力** ——
+    /// 被取代的编辑**不改变状态**，因此对 P6 而言它"无事发生"，静默是合法的。
+    #[test]
+    fn p9_superseded_writes_always_leave_a_visible_record(
+        key in "[a-z_]{1,10}",
+        newer_lamport in 2u64..1000,
+        gap in 1u64..1000,
+        newer_value in any::<u16>(),
+        older_value in any::<u16>(),
+    ) {
+        let mut store = skeleton_timeline("alice");
+        let c1 = envelope(
+            OpId::new(LogicalClock::new(1, "seed", 1)),
+            SKELETON_ROOM,
+            "0.1.0",
+            Operation::InsertClip(Box::new(InsertClipOp {
+                clip: clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+                anchor: Anchor::tail(),
+                on_anchor_deleted: DeletePolicy::Recycle,
+            })),
+        );
+        prop_assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+
+        let older_lamport = newer_lamport.saturating_sub(gap).max(1);
+        prop_assume!(older_lamport < newer_lamport);
+        let write = |lamport: u64, actor: &str, value: u16| {
+            envelope(
+                OpId::new(LogicalClock::new(lamport, actor, 1)),
+                SKELETON_ROOM,
+                "0.1.0",
+                Operation::SetProperty(SetPropertyOp {
+                    target_id: "c1".to_string(),
+                    key: key.clone(),
+                    value: serde_json::json!(value),
+                }),
+            )
+        };
+
+        let newer = write(newer_lamport, "bob", newer_value);
+        let older = write(older_lamport, "carol", older_value);
+        prop_assert_eq!(store.apply(&newer).status, OpStatus::Applied);
+
+        let lost = store.apply(&older);
+        prop_assert_eq!(
+            lost.status,
+            OpStatus::Duplicate,
+            "晚到的旧写入必须被判幂等（LWW 的定义）"
+        );
+        prop_assert!(
+            lost.repairs
+                .iter()
+                .any(|r| r.rule == "property_lww_superseded"),
+            "被更新的写入取代的编辑**必须**留下可见记录，否则用户只看到\
+             「编辑被确认了，画面上什么都没变」"
+        );
+
+        // 反面：同一条**更新的** op 重投必须静默（重复投递不该产生噪音）。
+        let replay = store.apply(&newer);
+        prop_assert_eq!(replay.status, OpStatus::Duplicate);
+        prop_assert!(
+            replay.repairs.is_empty(),
+            "重复投递必须静默，实测 {:?}",
+            replay.repairs
         );
     }
 

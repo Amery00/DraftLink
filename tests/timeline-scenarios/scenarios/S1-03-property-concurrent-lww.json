@@ -58,7 +58,9 @@
       { "actor": "alice", "path": "clip.c1.property.opacity", "eq": "30" },
       { "actor": "bob", "path": "clip.c1.property.opacity", "eq": "30" },
       { "path": "applied_ops", "eq": 2 },
-      { "path": "repair.property_lww_overwrite", "gte": 1 }
+      { "path": "repair.property_lww_overwrite", "gte": 1 },
+      { "actor": "bob", "path": "repair.property_lww_superseded", "eq": 1 },
+      { "actor": "alice", "path": "repair.property_lww_superseded", "eq": 0 }
     ]
   }
 }

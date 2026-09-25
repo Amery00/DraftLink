@@ -1445,6 +1445,206 @@ fn repeated_drains_do_not_grow_the_repair_log() {
 }
 
 // ---------------------------------------------------------------------------
+// 被更新的写入取代的编辑必须可见（G-55 / B-50）
+// ---------------------------------------------------------------------------
+
+/// **"被更新的写入取代"必须留下可见记录；而"同一条 op 重投"必须静默**。
+///
+/// # 这条线为什么必须划清楚
+///
+/// 两者在**状态上**的结果完全一样（都没改状态），旧实现于是用同一个静默默认处理。
+/// 但它们在**语义上**相反：
+///
+/// - **重投**（同一条 op 又来一次）：正确处置是静默幂等 —— 重复投递不该产生噪音，
+///   否则用户会对真正的提示失去敏感（§1.2 的同一条道理）；
+/// - **被取代**（另一条**更新的**写入已经满足了同一件事）：用户的意图**没有实现**
+///   （位置/时长/值最终都是别人的），而服务端**会**把它回复成"已接受"
+///   （否则客户端永远清不空待确认队列，见 B-44）⇒ 用户看到"我这次编辑被确认了，
+///   但画面上什么都没变"。§1.2 要求一句明确的"它被更新的写入覆盖了"。
+///
+/// 这条判据把两者放在一起断言：**能区分它们**才算修好。三种 LWW 字段（属性/位置/切点）
+/// 各来一遍 —— 少一种就等于少守一个字段。
+#[test]
+fn superseded_edits_are_visible_but_retransmissions_stay_silent() {
+    let seed = skeleton_timeline("alice");
+    let c1 = insert_at("c1", 0, 1_000_000, Anchor::tail(), cid(1, "seed", 1));
+
+    /// 断言：`outcome` 是"被取代"，且带上了指定规则。
+    fn assert_superseded(
+        store: &draftlink_model::TimelineStore,
+        outcome: &draftlink_model::ApplyOutcome,
+        rule: &str,
+        what: &str,
+    ) {
+        assert_eq!(
+            outcome.status,
+            OpStatus::Duplicate,
+            "{what}：晚到的旧写入必须被判幂等（这是 LWW 的定义）"
+        );
+        assert!(
+            outcome.repairs.iter().any(|r| r.rule == rule),
+            "{what}：败者必须留下 `{rule}` 记录（实测 {:?}）—— 否则用户只看到\
+             「编辑被确认了，但画面上什么都没变」",
+            outcome
+                .repairs
+                .iter()
+                .map(|r| r.rule.as_str())
+                .collect::<Vec<_>>()
+        );
+        // 记录必须真的进持久审计，而不只是挂在这一次的返回值上。
+        assert!(
+            store.repairs.iter().any(|r| r.rule == rule),
+            "{what}：`{rule}` 必须进持久审计（取证包与 UI 都读它）"
+        );
+    }
+
+    // --- ① 属性 ---------------------------------------------------------
+    let mut store = seed.clone();
+    assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+    let newer_prop = op(
+        cid(10, "bob", 1),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!("30"),
+        }),
+    );
+    let older_prop = op(
+        cid(5, "carol", 1),
+        Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!("70"),
+        }),
+    );
+    assert_eq!(store.apply(&newer_prop).status, OpStatus::Applied);
+    let lost = store.apply(&older_prop);
+    assert_superseded(
+        &store,
+        &lost,
+        "property_lww_superseded",
+        "属性：迟到的旧写入",
+    );
+    // 同一条 **更新的** op 重投：静默幂等，**没有**任何修复项。
+    let replay = store.apply(&newer_prop);
+    assert_eq!(replay.status, OpStatus::Duplicate);
+    assert!(
+        replay.repairs.is_empty(),
+        "重复投递必须静默（重复投递不该产生噪音）：{:?}",
+        replay.repairs
+    );
+
+    // --- ② 位置（`place_clock`）------------------------------------------
+    let mut store = seed.clone();
+    assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+    let newer_move = op(
+        cid(10, "bob", 1),
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "c1".to_string(),
+            to_track_id: "track-video-1".to_string(),
+            to_anchor: Anchor::head(),
+            to_start: us(0),
+            keep_linkage: true,
+        })),
+    );
+    let older_move = op(
+        cid(5, "carol", 1),
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "c1".to_string(),
+            to_track_id: "track-video-1".to_string(),
+            to_anchor: Anchor::before_clip("c1"),
+            to_start: us(500_000),
+            keep_linkage: true,
+        })),
+    );
+    assert_eq!(store.apply(&newer_move).status, OpStatus::Applied);
+    let lost = store.apply(&older_move);
+    assert_superseded(&store, &lost, "move_lww_superseded", "位置：迟到的旧移动");
+    let replay = store.apply(&newer_move);
+    assert_eq!(replay.status, OpStatus::Duplicate);
+    assert!(
+        replay.repairs.is_empty(),
+        "重复投递必须静默：{:?}",
+        replay.repairs
+    );
+
+    // --- ③ 切点（`cut_clock`）--------------------------------------------
+    let mut store = seed.clone();
+    assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+    let newer_trim = op(
+        cid(10, "bob", 1),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "c1".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(1_000_000),
+            ripple: false,
+        }),
+    );
+    let older_trim = op(
+        cid(5, "carol", 1),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "c1".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(500_000),
+            ripple: false,
+        }),
+    );
+    assert_eq!(store.apply(&newer_trim).status, OpStatus::Applied);
+    let lost = store.apply(&older_trim);
+    assert_superseded(&store, &lost, "trim_lww_superseded", "切点：迟到的旧裁剪");
+    let replay = store.apply(&newer_trim);
+    assert_eq!(replay.status, OpStatus::Duplicate);
+    assert!(
+        replay.repairs.is_empty(),
+        "重复投递必须静默：{:?}",
+        replay.repairs
+    );
+}
+
+/// **删除的败者不需要"被取代"记录**：它的意图（把片段删掉）已经实现了。
+///
+/// 这条是上一条的**反面**，用来钉住判定依据是"**用户的意图是否达成**"，
+/// 而不是"这条 op 是否生效"。删了就是删了 —— 再加一条"你的删除被别人取代了"
+/// 只会是噪音，而噪音会让用户对真正的提示失去敏感。
+#[test]
+fn losing_a_delete_race_needs_no_superseded_notice() {
+    let mut store = skeleton_timeline("alice");
+    let c1 = insert_at("c1", 0, 1_000_000, Anchor::tail(), cid(1, "seed", 1));
+    assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+
+    let del = |lamport: u64, actor: &str| {
+        op(
+            cid(lamport, actor, 1),
+            Operation::DeleteClip(DeleteClipOp {
+                clip_id: "c1".to_string(),
+                policy: DeletePolicy::Eager,
+                recycle_window_ms: 0,
+            }),
+        )
+    };
+    assert_eq!(store.apply(&del(10, "bob")).status, OpStatus::Applied);
+    let loser = store.apply(&del(5, "carol"));
+    assert_eq!(loser.status, OpStatus::Duplicate);
+    assert!(
+        loser.repairs.iter().all(|r| !r.rule.contains("superseded")),
+        "删除的败者不该被打上「被取代」—— 片段确实被删了，它的意图已达成：{:?}",
+        loser
+            .repairs
+            .iter()
+            .map(|r| r.rule.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        store
+            .timeline
+            .clips
+            .get("c1")
+            .is_some_and(|clip| clip.is_deleted()),
+        "片段必须确实被删掉了（否则上面那句「意图已达成」是假的）"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 回收窗口：按逻辑 tick 关闭（不是 wall clock）
 // ---------------------------------------------------------------------------
 

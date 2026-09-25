@@ -141,6 +141,44 @@ pub fn apply_with_history(
 // 单条 op 的应用
 // ---------------------------------------------------------------------------
 
+/// **被更新的写入取代**的可见记录（§1.2 / G-55 / B-50）。
+///
+/// # 为什么必须有它（这里有一条容易划错的线）
+///
+/// 同一字段的并发写入里，**败者的意图没有实现**（位置 / 时长 / 值最终都是别人的），
+/// 但服务端**会**把它回复成"已接受" —— 否则客户端永远清不空待确认队列（B-44）。
+/// 两者相加，用户看到的就是"我这次编辑被确认了，但画面上什么都没变"，
+/// 而 §1.2 要求的是一句明确的"它被更新的写入覆盖了"。
+///
+/// # 它与"重复投递"**不是**一回事（旧实现正是把两者混成了一个静默默认）
+///
+/// 同一条 op 重投**根本走不到这里**：`TimelineStore::apply` 在进门处就用 `seen`
+/// 把它判掉，并返回**空的** `Duplicate`（重复投递确实不该产生噪音）。
+/// 因此"进了 `apply_*` 却判 `Duplicate`"必然意味着**另一条更新的写入**已经满足了
+/// 同一件事 —— 那不是噪音，是一个被取代的编辑，必须可见。
+///
+/// 反过来说：**删除**的败者不需要这条记录 —— 它的意图（"把它删掉"）已经实现了，
+/// 片段确实被删了。判据是"用户的意图是否达成"，不是"这条 op 是否生效"。
+fn superseded_notice(
+    op: &Op,
+    rule: &str,
+    target: &str,
+    wanted: String,
+    existing_clock: &LogicalClock,
+) -> RepairNotice {
+    RepairNotice::with_diff(
+        op.id.clone(),
+        rule,
+        format!(
+            "{target} 的这次编辑未生效：已有一条**更新的**写入（lamport={}）先把它定成了别的样子。\
+             这次编辑没有丢，只是被更新的那次覆盖了 —— 要改回你想要的，请再编辑一次",
+            existing_clock.lamport
+        ),
+        wanted,
+        format!("现状由 lamport={} 的那次写入决定", existing_clock.lamport),
+    )
+}
+
 fn apply_move(
     timeline: &mut Timeline,
     op: &Op,
@@ -166,6 +204,24 @@ fn apply_move(
         .and_then(|c| c.place_clock.clone());
     if let Some(existing) = &existing_place {
         if op.id.clock <= *existing {
+            // 败者：片段此刻在**别人给的位置**上，因此本端的意图没有实现 ⇒ 必须可见。
+            let wanted = format!(
+                "本端想要：轨道 {}，锚点 {}（before={}），起点 {:?}",
+                mv.to_track_id,
+                mv.to_anchor
+                    .clip_id
+                    .clone()
+                    .unwrap_or_else(|| "轨道端点".to_string()),
+                mv.to_anchor.before,
+                mv.to_start
+            );
+            repairs.push(superseded_notice(
+                op,
+                "move_lww_superseded",
+                &format!("片段 {}", mv.clip_id),
+                wanted,
+                existing,
+            ));
             return OpStatus::Duplicate;
         }
     }
@@ -345,6 +401,18 @@ fn apply_trim(
         .and_then(|c| c.cut_clock.clone());
     if let Some(existing) = &existing_clock {
         if op.id.clock <= *existing {
+            // 败者：切点是**别人写的那一份**，本端的意图（这个时长）没有实现 ⇒ 必须可见。
+            let wanted = format!(
+                "本端想要：入点 {:?}，出点 {:?}（ripple={}）",
+                trim.new_source_in, trim.new_source_out, trim.ripple
+            );
+            repairs.push(superseded_notice(
+                op,
+                "trim_lww_superseded",
+                &format!("片段 {}", trim.clip_id),
+                wanted,
+                existing,
+            ));
             return OpStatus::Duplicate;
         }
     }
@@ -601,6 +669,15 @@ fn apply_set_property(
                 timeline.bump_revision();
                 OpStatus::Applied
             } else {
+                // 败者：属性的当前值是**别人写的那一份**，本端想写的值没有生效 ⇒ 必须可见。
+                // （同一条 op 重投走不到这里 —— 它在 `apply` 进门处就被 `seen` 判掉了。）
+                repairs.push(superseded_notice(
+                    op,
+                    "property_lww_superseded",
+                    &format!("属性 {}", set.key),
+                    format!("本端想要写入：{}", set.value),
+                    &existing.last_write,
+                ));
                 OpStatus::Duplicate
             }
         }

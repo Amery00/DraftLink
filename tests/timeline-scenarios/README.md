@@ -193,6 +193,9 @@ Anchor 对象：
 | `delete_tombstoned` | 片段被删除（`eager` 或 `recycle`） |
 | `delete_tombstone_lww_overwrite` | 墓碑已存在，但本次删除的时钟**更新** ⇒ 墓碑改由本次写入记名（B-46；只有这种"另一条更新的删除"才报，同一条 op 重投是静默幂等） |
 | `property_lww_overwrite` | 属性被更新的写入覆盖 |
+| `property_lww_superseded` | **本端**的属性写入被一条更新的写入取代（败者；本端想写的值没有生效 ⇒ 必须可见。同一条 op 重投**不报**这条，那是静默幂等） |
+| `move_lww_superseded` | **本端**的移动被一条更新的移动取代（败者；片段此刻在别人给的位置上） |
+| `trim_lww_superseded` | **本端**的裁剪被一条更新的裁剪取代（败者；切点是别人写的那一份） |
 | `project_property_not_applied` | 工程级属性未生效（需走变更单） |
 | `track_created` / `track_index_replaced` / `track_kind_changed` | 轨道的结构性变更 |
 | `track_lock_is_hint_only` | 轨道标记为 `locked`（**只是提醒**，不阻止编辑） |
