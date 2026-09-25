@@ -267,7 +267,11 @@ impl ClientRoom {
                     }
                 }
                 // 被暂缓：**不**回复接受（客户端应保持它待确认），但照样记审计。
-                OpStatus::Rejected => {}
+                //
+                // 终局拒绝（`Refused`）同样**不**回复接受 —— 它没有生效。区别在审计流里：
+                // `Rejected` 是"还在等依赖"，`Refused` 是"重试也不会成立"，事后的取证
+                // 必须能分开这两件事（否则"改了没反应"到底是等还是被拒就无从判断）。
+                OpStatus::Rejected | OpStatus::Refused => {}
             }
             repairs.extend(outcome.repairs.iter().cloned());
             statuses.insert(op.key(), status);

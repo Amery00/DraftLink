@@ -505,10 +505,53 @@ fn still_pending_notice(op: &Op) -> RepairNotice {
 pub enum OpStatus {
     /// 生效。
     Applied,
-    /// 因幂等被跳过（重复投递）。
+    /// 因幂等被跳过（重复投递，或"想做的是已经做过的事"）。拒绝也必须可见。
     Duplicate,
-    /// 因不合法被拒绝（例如目标片段不存在）。拒绝也必须可见。
+    /// **目标此刻不存在**（很可能它依赖的插入还没到达）：暂缓，并且**会重试**。
+    ///
+    /// 这一类是**可能被解决**的 —— 因此它进暂缓队列、每批投递之后重放；
+    /// 被暂缓那一刻 `seen` 会被撤回（否则重放一进门就判幂等，永远推不动）。
     Rejected,
+    /// **重试也不会成立**的拒绝（终局）：例如"替别人撤销"（静态地不合法）、
+    /// 工程级属性写入（阶段 0 刻意不生效，需走变更单）。
+    ///
+    /// # 为什么要与 `Rejected` 分开（G-56：混在一起会让意图永远不清零）
+    ///
+    /// 旧实现把所有"没生效"都当成"目标还不存在 ⇒ 可重试"，于是终局拒绝的 op 会被
+    /// **永久重试**：它待在暂缓队列里、服务端永远不回复"已接受"、客户端的待确认意图
+    /// **永远不清零** —— 用户看到的是"改了没反应，而且一直在等"。
+    /// 而"改工程帧率/分辨率"正是 B0 判据里剪辑师会做的事，所以他一定会撞上。
+    ///
+    /// 两者的区别是**判据性的**，不是措辞：`Rejected` 的 op 会随时间被解决，
+    /// `Refused` 的 op **不会**。因此 `Refused` 必须：
+    ///
+    /// - **不**进暂缓队列（进去就是永久循环）；
+    /// - **也**撤回 `seen`（与 `Rejected` 一样）—— 见下面 `apply` 里的说明：
+    ///   保留它会让重投直接命中幂等、返回**空的** `Duplicate`，而服务端对 `seen`
+    ///   里的键是回复"已接受"的 ⇒ 一条从未生效的 op 被报成成功；
+    /// - 带着原因回到调用方 —— 让它把意图移出待确认队列并记下可见原因
+    ///   （`ClientSession::refuse_intent`），而不是无限重试。
+    Refused,
+}
+
+impl OpStatus {
+    /// 是否"会随时间被解决"（应当进暂缓队列并重放）。
+    #[must_use]
+    pub const fn is_deferrable(self) -> bool {
+        matches!(self, Self::Rejected)
+    }
+
+    /// 是否"重试也不会成立"（终局拒绝）。
+    #[must_use]
+    pub const fn is_terminal_refusal(self) -> bool {
+        matches!(self, Self::Refused)
+    }
+
+    /// 是否算作"服务端已确认的世界里的一员"（`Refused` **不算**：它没有生效）。
+    #[must_use]
+    pub const fn is_confirmed(self) -> bool {
+        matches!(self, Self::Applied | Self::Duplicate)
+    }
 }
 
 /// apply 的结果。
@@ -598,6 +641,22 @@ pub struct TimelineStore {
     /// 多路广播），而"暂缓后重放"是**语义**（保证最终收敛），不是某个驱动的实现细节。
     /// 放在模型里，服务端、SimClient、桌面端就都免费获得同一套收敛保证。
     pub deferred: BTreeMap<OpKey, Op>,
+    /// **已经报过"这条 op 被暂缓"**的键（只用于给通知去重，不进状态指纹）。
+    ///
+    /// # 为什么要它（这里有一条只增不减的容器）
+    ///
+    /// `drain_deferred` 会在**每次有 op 生效之后**被调用一次（见 [`TimelineStore::apply`]），
+    /// 而"某条 op 仍然在等"在那之后每一轮都成立。不去重的话，`repairs` 会以
+    /// **`生效过的 op 数 × 卡住的 op 数`** 的速度增长 —— 与 B-39（`ClientSession`
+    /// 的四个记账容器只增不减）同一族的问题，只是载体换成了修复记录。
+    ///
+    /// 而通知的价值是"留下**持久痕迹**"（§1.2）：一次就够。至于"这条 op 现在还在等"
+    /// 这个**当下事实**，已经由它存在于 `deferred` 里表达了。
+    #[serde(default)]
+    pub(crate) defer_reported: BTreeSet<OpKey>,
+    /// **已经报过"这条 op 至今仍在等"**的键（与 `defer_reported` 分工见上）。
+    #[serde(default)]
+    pub(crate) stall_reported: BTreeSet<OpKey>,
     /// 操作历史（撤销/重做栈）。不进状态指纹，因为它是"怎么走到这里"的记录，
     /// 不是"现在是什么"的状态。
     #[serde(skip)]
@@ -615,6 +674,8 @@ impl TimelineStore {
             clock: LogicalClock::new(0, actor, 0),
             observed: BTreeMap::new(),
             deferred: BTreeMap::new(),
+            defer_reported: BTreeSet::new(),
+            stall_reported: BTreeSet::new(),
             history: crate::apply::History::new(),
         }
     }
@@ -680,43 +741,87 @@ impl TimelineStore {
             &mut repairs,
         );
 
-        // ⚠️ 被拒绝 ≠ 被丢弃（这里是最容易做错的一步）。
+        // ⚠️ 被拒绝 ≠ 被丢弃，而"被拒绝"还分**两类**（这里是最容易做错的一步）。
         //
-        // 被拒绝的原因在阶段 0 只有一类：**目标还不存在** ——
+        // **`Rejected`＝目标还不存在**（阶段 0 的绝大多数情形）——
         // 例如 SetProperty 在 InsertClip 之前到达、MoveClip 在目标片段之前到达。
-        // 这是乱序到达的正常现象，不是非法操作。
-        //
-        // 如果把拒绝当成终态记进 `seen`，这条 op 就**永久丢失**了：两端会因
-        // "谁先收到插入"而收敛到不同状态（实测中 forward/backward 指纹不同，
-        // 差异就是一条缺掉 P| 记录）。那正是 §5.2 意义上的静默丢改动。
-        //
-        // 正确做法：把 `seen` 记录撤回，让这条 op 变成"可重试"——
-        // 驱动层（SimClient / sync 的房间重投）会在依赖补上后重放它。
+        // 这是乱序到达的正常现象，不是非法操作。如果把拒绝当成终态记进 `seen`，
+        // 这条 op 就**永久丢失**了：两端会因"谁先收到插入"而收敛到不同状态
+        // （实测中 forward/backward 指纹不同，差异就是一条缺掉 P| 记录）。
+        // 正确做法：把 `seen` 撤回，让它变成"可重试"；驱动层会在依赖补上后重放它。
         // 因为 `apply` 幂等，重放一条已经生效的 op 不会产生副作用。
-        if status == OpStatus::Rejected {
+        //
+        // **`Refused`＝重试也不会成立**（G-56）—— 例如"替别人撤销"、工程级属性写入。
+        // 这一类**不**进暂缓队列（进去就是永久循环：永不生效、服务端永不回复已接受、
+        // 客户端的待确认意图永不清零），也**不**撤回 `seen`（服务端已经就它作出终局
+        // 裁决，重投不该重复裁决）。原因由各 `apply_*` 函数作为修复项带回调用方。
+        if status.is_deferrable() {
             self.seen.remove(&key);
+            let first_time = !self.deferred.contains_key(&key);
             self.deferred.insert(key, op.clone());
-            repairs.push(deferred_notice(op));
+            // 去重（见 `defer_reported` 的字段说明）：`repairs` 是一条只增不减的容器，
+            // 而"这条 op 被暂缓了"这件事报一次就够 —— 反复重推不该让它线性增长。
+            if first_time && self.defer_reported.insert(op.key()) {
+                repairs.push(deferred_notice(op));
+            }
+        } else if status.is_terminal_refusal() {
+            // **终局拒绝也要撤回 `seen`**（这里判过一次，值得记下来）。
+            //
+            // 直觉上"已经终局裁决了，重投直接判幂等即可"，但那会踩一个更糟的坑：
+            // `seen` 命中会在**返回之前**就返回 `Duplicate`（且 `repairs` 为空），
+            // 而 `ClientRoom::push` 对 `seen` 里的键是**回复"已接受"**的
+            //（那条规则是为"重传已生效的 op"设计的）。于是**一条从未生效的 op
+            // 会被报成成功**：客户端据此清掉待确认意图、`acked` 加一，而它上面
+            // 什么都没发生 —— 正是 §1.2「静默失败」要禁止的形态。
+            //
+            // 撤回 `seen` 保证"**重投 ⇒ 重新裁决 ⇒ 同样的处置与同样的原因**"：
+            // 判定本身是静态的（"替别人撤销"、"工程级属性写入"都不会因为重试而改变），
+            // 因此重新裁决是确定性的；而它**不进** `deferred`，所以不会变成永久循环。
+            self.seen.remove(&key);
         }
+
+        // 本次 apply **自己**产生的通知条数（排空暂缓队列产生的那批不算，见末尾）。
+        let own_repairs = repairs.len();
 
         // 本次 apply 可能让之前暂缓的 op 变得可应用（典型：插入到达后，早先被暂缓的
         // 属性写入/裁剪/移动终于有目标了）。那些重放同样改变了状态，**必须把它们
         // 的修复项一起返回**，否则调用方会看到"状态变了但 outcome.repairs 是空的"——
         // 这正是 P6 属性（任何状态变化都必须可观测）要禁止的形态。
-        // 不变量：**被暂缓**的操作必须有可观测的记录（否则"改动迟迟不生效"
-        // 会变成无从解释的现象）。`Applied` 的可见性由各 apply_* 函数自己保证
-        // （P6 属性测试守），`Duplicate` 则**应当**静默 —— 重复投递不该产生噪音。
+        // 不变量：**被暂缓或被终局拒绝**的操作必须有可观测的记录（否则"改动迟迟不生效"
+        // 与"改了被拒绝"都会变成无从解释的现象）。`Applied` 的可见性由各 `apply_*`
+        // 函数自己保证（P6 属性测试守），`Duplicate` 则**应当**静默 —— 重复投递不该产生噪音。
+        //
+        // ⚠️ 措辞是"**本次或此前**留下过痕迹"，而不是"本次必须带一条"：
+        // 通知按 op 去重（见 `defer_reported`），因此重新入队/重放时本次可以不带。
+        // 判据要的是"这件事永远不会悄无声息"，而不是"每一轮都喊一次" ——
+        // 后者会把 `repairs` 变成只增不减的容器。至于"这条 op **现在**还在等"，
+        // 由它在 `deferred` 里的存在表达。
         debug_assert!(
-            status != OpStatus::Rejected || !repairs.is_empty(),
-            "不变量被破坏：操作被暂缓却没有可观测的修复项"
+            status == OpStatus::Applied
+                || status == OpStatus::Duplicate
+                || !repairs.is_empty()
+                || self.defer_reported.contains(&op.key())
+                || self.stall_reported.contains(&op.key()),
+            "不变量被破坏：{status:?} 既没有本次的修复项，也没有任何历史痕迹"
         );
         if status == OpStatus::Applied {
             let drained_before = self.repairs.len();
             let _ = self.drain_deferred();
+            // 把**排空产生的**那批也放进返回值：调用方（UI / 审计 / 取证包）要看到
+            // "这一次投递连带修好了什么"，而不只是"这一条 op 自己做了什么"。
             repairs.extend(self.repairs.iter().skip(drained_before).cloned());
         }
 
-        self.repairs.extend(repairs.iter().cloned());
+        // 追加进**持久记录**的只有"本次 apply 自己产生的"那批。
+        //
+        // 排空暂缓队列产生的通知**已经**由 `drain_deferred` 逐个写进 `self.repairs`
+        //（它内部对每条重放的 op 调 `apply`，那一次会把该 op 的通知落进持久记录），
+        // 这里再 copy 一遍会让**每一条被重放或被判定停滞的通知在持久记录里出现两次**
+        // —— 而持久记录正是 L3 的 `repair.<rule>` 计数与取证包 `ops` 之外那份审计的
+        // 唯一来源（实测：30 次 apply 制造 30 次排空，`op_pending_missing_target`
+        // 在记录里出现的次数会是它真实发生次数的两倍）。
+        self.repairs
+            .extend(repairs.iter().take(own_repairs).cloned());
         ApplyOutcome { status, repairs }
     }
 
@@ -764,9 +869,15 @@ impl TimelineStore {
                 //
                 // 只在**停滞**时记（而不是每轮都记）：正常的一两轮推进不该产生噪音，
                 // 否则用户会对真正的提示失去敏感。
+                //
+                // 并按 op 去重（见 `stall_reported` 的字段说明）：`drain_deferred` 会在
+                // 每次有 op 生效之后被调用一次，而"仍在等待"在那之后每一轮都成立 ——
+                // 不去重的话 `repairs` 会以"生效数 × 卡住数"的速度增长。
                 let stuck: Vec<Op> = self.deferred.values().cloned().collect();
                 for op in stuck {
-                    self.repairs.push(still_pending_notice(&op));
+                    if self.stall_reported.insert(op.key()) {
+                        self.repairs.push(still_pending_notice(&op));
+                    }
                 }
                 break;
             }

@@ -1083,7 +1083,10 @@ const fn status_text(status: draftlink_model::OpStatus) -> &'static str {
     match status {
         draftlink_model::OpStatus::Applied => "applied",
         draftlink_model::OpStatus::Duplicate => "duplicate",
-        draftlink_model::OpStatus::Rejected => "rejected",
+        // 暂缓（目标还不存在，会重试）与终局拒绝（重试也不会成立）必须分开：
+        // 日志是事后排查"改了没反应到底是等还是被拒"的第一手材料（G-56）。
+        draftlink_model::OpStatus::Rejected => "deferred",
+        draftlink_model::OpStatus::Refused => "refused",
     }
 }
 

@@ -900,8 +900,14 @@ pub struct ReplicaStats {
     pub applied_ops: u64,
     /// 收到但被判幂等的投递次数。
     pub duplicates_skipped: u64,
-    /// 被暂缓（目标还不存在）的投递次数。
+    /// 被暂缓（目标还不存在，会重试）的投递次数。
     pub deferred: u64,
+    /// 被**终局拒绝**（重试也不会成立，例如替别人撤销、工程级属性写入）的投递次数。
+    ///
+    /// 与 `deferred` 分开的理由是 G-56 的核心：两者在客户端侧都表现为"没生效"，
+    /// 但一类**会**随时间解决、另一类**不会**。混在一起就无法断言"这条 op 没有被
+    /// 扔进那个永远推不动的队列里"，而那正是这条判据要守的东西。
+    pub refused: u64,
     /// 收到过的 wall clock 最大值（仅记录）。
     pub wall_clock_seen_ms: u64,
     /// 每个 step 实例的处置（诊断用；也用于"重复投递的第二次必须是 Duplicate"这类结构性检查）。
@@ -1111,13 +1117,18 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                 if round == 0 {
                     // 首轮处置是这条实例的**到达处置**（诊断口径），保持原样。
                     stat.outcomes.insert(instance.id.clone(), status);
-                    // 服务端的幂等计数也必须记：`duplicates_skipped` 的语义是
+                    // 服务端的三种"没生效"也必须分开记账：`duplicates_skipped` 的语义是
                     // "该副本**收到**但被判幂等的投递次数"，服务端同样收到并裁决。
                     // 只记首轮 —— 重试是同一个夹具在模拟客户端的重推，不是新的投递。
                     if status == OpStatus::Duplicate {
                         stat.duplicates_skipped = stat.duplicates_skipped.saturating_add(1);
                     }
                     if status == OpStatus::Rejected {
+                        stat.deferred = stat.deferred.saturating_add(1);
+                        must_have_notice.insert(key.clone());
+                    }
+                    if status == OpStatus::Refused {
+                        stat.refused = stat.refused.saturating_add(1);
                         must_have_notice.insert(key.clone());
                     }
                 } else if status == OpStatus::Applied {
@@ -1193,6 +1204,7 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                     stat.duplicates_skipped = stat.duplicates_skipped.saturating_add(1);
                 }
                 OpStatus::Rejected => stat.deferred = stat.deferred.saturating_add(1),
+                OpStatus::Refused => stat.refused = stat.refused.saturating_add(1),
             }
             stat.outcomes.insert(instance_id.clone(), status);
             if let Some(ms) = instance.wall_clock_ms {
@@ -1500,6 +1512,15 @@ impl Judge<'_> {
                 PathValue::Value(Json::Int(
                     i64::try_from(s.duplicates_skipped).unwrap_or(i64::MAX),
                 ))
+            }),
+            // 「没生效」的**两种**归宿必须能分开断言（G-56）：
+            // `deferred_ops` 会随时间被解决，`refused_ops` **不会**。
+            // 少了这两档，就没法写出"这条 op 没有被扔进那个永远推不动的队列"。
+            ["deferred_ops"] => self.stat(actor).map_or(PathValue::BadPath, |s| {
+                PathValue::Value(Json::Int(i64::try_from(s.deferred).unwrap_or(i64::MAX)))
+            }),
+            ["refused_ops"] => self.stat(actor).map_or(PathValue::BadPath, |s| {
+                PathValue::Value(Json::Int(i64::try_from(s.refused).unwrap_or(i64::MAX)))
             }),
             ["wall_clock_seen_ms"] => self.stat(actor).map_or(PathValue::BadPath, |s| {
                 PathValue::Value(Json::Int(

@@ -10,13 +10,14 @@
 //! - P4 收敛可在"两端各自接收不同子集后补齐"的情况下达成（离线续编场景）
 //! - P5 时间运算精确性：有理数加法的结合律在模型中成立（无浮点漂移）
 //! - P7 并发删除同一片段：墓碑**元数据**（谁删的、窗口多长）与到达顺序无关（B-46）
+//! - P8 工程级属性写入恒为**终局拒绝**，且不进暂缓队列（G-56）
 //!
 //! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
 
 use draftlink_model::{
     envelope, skeleton_timeline, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp,
-    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Rational, TimelineStore,
-    SKELETON_ROOM,
+    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Rational, SetPropertyOp,
+    TimelineStore, SKELETON_ROOM,
 };
 use proptest::prelude::*;
 
@@ -308,6 +309,56 @@ proptest! {
                 index
             );
         }
+    }
+
+    /// P8：**工程级属性写入恒为终局拒绝**，且绝不进入暂缓队列（G-56）。
+    ///
+    /// 阶段 0 刻意不支持工程设置变更（帧率/分辨率/色彩空间改变投影结果，属契约级
+    /// 变更，必须走变更单）—— 那是**裁决**，不是缺陷。这条性质守的是**处置方式**：
+    /// 它必须被判成"重试也不会成立"，而不是"目标还不存在 ⇒ 一直重试"。
+    /// 后者会让客户端的待确认意图永远不清零（用户看到"改了没反应 + 一直在等"），
+    /// 而调工程帧率正是 B0 判据里剪辑师会做的事。
+    ///
+    /// 量化范围刻意取"任意 key × 任意值"：这条裁决与属性名、值的类型都无关
+    ///（工程级写入一律不生效），因此它必须对**所有** key/值成立。
+    #[test]
+    fn p8_project_property_writes_are_terminally_refused(
+        key in "[a-z_]{1,12}",
+        value in prop::collection::vec(any::<u16>(), 0..4),
+    ) {
+        let mut store = skeleton_timeline("alice");
+        let project_id = store.timeline.project.project_id.clone();
+        let before = store.state_fingerprint();
+        let write = envelope(
+            OpId::new(LogicalClock::new(1, "alice", 1)),
+            SKELETON_ROOM,
+            "0.1.0",
+            Operation::SetProperty(SetPropertyOp {
+                target_id: project_id,
+                key,
+                value: serde_json::json!(value),
+            }),
+        );
+
+        let outcome = store.apply(&write);
+        prop_assert_eq!(outcome.status, OpStatus::Refused);
+        prop_assert_eq!(
+            store.state_fingerprint(),
+            before,
+            "工程级属性写入不得改变状态"
+        );
+        prop_assert_eq!(
+            store.deferred_count(),
+            0,
+            "终局拒绝不得进入暂缓队列 —— 进去就是永久循环（服务端永不回复已接受）"
+        );
+        prop_assert!(
+            outcome
+                .repairs
+                .iter()
+                .any(|r| r.rule == "project_property_not_applied"),
+            "终局拒绝必须带可见原因，否则用户只看到「改了没反应」"
+        );
     }
 
     /// P2：幂等。任意 op 重复投递任意次，状态不变。

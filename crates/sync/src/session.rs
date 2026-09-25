@@ -497,7 +497,8 @@ impl ClientSession {
 
         // 如果这条 op 是**本人**创建的，它从待确认变成已确认。
         let is_mine = self.pending.iter().any(|p| p.intent.op.key() == key);
-        let confirmed = status != OpStatus::Rejected;
+        // `Refused` **不算**已确认：它没有生效（终局拒绝）。它走下面的拒绝分支。
+        let confirmed = status.is_confirmed();
         if confirmed {
             if is_mine {
                 self.acked_count = self.acked_count.saturating_add(1);
@@ -512,9 +513,14 @@ impl ClientSession {
                 // 从待确认队列摘掉（含重复投递的情形：服务端见过 = 已确认）。
                 self.pending.retain(|p| p.intent.op.key() != key);
             }
-            OpStatus::Rejected => {
-                // 被拒绝：**不**静默丢弃，也不无限重试 —— 移出 pending，
+            OpStatus::Rejected | OpStatus::Refused => {
+                // **没生效**：不静默丢弃，也不无限重试 —— 移出 pending，
                 // 记入 rejected 并带一条可见说明（走唯一那条记账路径）。
+                //
+                // 两类拒绝在客户端侧的处置**相同**（都要让用户看到原因并停止等待），
+                // 区别在服务端审计流与内核的暂缓队列里：`Rejected` 会被重放，
+                // `Refused` 永远不会。客户端多推一次 `Refused` 的 op 也没有意义 ——
+                // 服务端的终局裁决不会变，而 `seen` 保留了它（重投直接判幂等）。
                 if is_mine {
                     let notice = outcome.repairs.first().cloned().unwrap_or_else(|| {
                         RepairNotice::with_diff(

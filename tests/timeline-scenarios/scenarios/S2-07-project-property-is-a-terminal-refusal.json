@@ -1,0 +1,47 @@
+{
+  "id": "S2-07",
+  "title": "工程级属性写入是**终局**拒绝：意图必须清零，且不得被扔进暂缓队列",
+  "source": "§3 / §1.2 / G-56",
+  "schema_version": 1,
+  "notes": "alice 改工程帧率（`set_property` 的 target 是**工程**而不是片段）。阶段 0 刻意不支持工程设置变更（帧率/分辨率/色彩空间改变投影结果，属契约级变更，必须走变更单），因此它**不会生效** —— 这不是缺陷，是裁决。\n\n缺陷在**处置方式**上（G-56）：旧实现把这一类和「目标还不存在」混成一个 `Rejected`，于是它被放进**暂缓队列**并无限重试 —— 服务端永远不回复「已接受」，客户端的待确认意图**永远不清零**。用户看到的是「我改了帧率，一直转圈，也没说为什么」。而 B0 的判据是「外部剪辑师能剪完一条 3 分钟片子」—— 调工程帧率正是他会做的事。\n\n修法：内核把「重试也不会成立」与「目标还不存在（会随依赖到达而解决）」分成两个状态（`Refused` / `Rejected`）。本例守住的正是这个区分：\n- `refused_ops == 1`：服务端**终局**拒绝了它；\n- `deferred_ops == 0`：它**没有**被扔进那个永远推不动的队列（这一条是关键 —— 少了它，「pending 归零」可能只是因为夹具没重试）；\n- 两端 `pending_intents == 0`、`rejected_intents == 1`：意图被如实结算，并留下了可见原因；\n- `acked_intents == 0`：它**没有**生效，所以绝不能算「已确认」（把没生效的 op 报成已接受，正是 §1.2 要禁止的静默失败）。\n\n期望值推导（按规则推导，不照抄实现）：\n- 工程级属性写入恒不生效 ⇒ world 口径 applied_ops = 0（没有任何 step 实例生效过）。\n- 时间线只有初始轨道、没有任何片段改动 ⇒ 各副本状态指纹相同（all_replicas_equal 为 true），轨道仍是序列型。\n- 服务端首轮就判终局拒绝 ⇒ refused_ops(服务端口径，即全局) = 1、deferred_ops = 0；alice 副本同理。\n- alice 只有这一条意图：它没被接受、但服务端带回了原因（project_property_not_applied） ⇒ 走 refuse_intent 移出待确认队列并记下原因 ⇒ pending = 0、rejected = 1、acked = 0。",
+  "actors": ["alice"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "set_property",
+        "target_id": "proj-S2-07",
+        "key": "frame_rate",
+        "value_json": "\"30000/1001\""
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1"]
+  },
+  "expect": {
+    "converged": true,
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "track.v1.kind", "eq": "sequence" },
+      { "path": "applied_ops", "eq": 0 },
+      { "path": "refused_ops", "eq": 1 },
+      { "path": "deferred_ops", "eq": 0 },
+      { "actor": "alice", "path": "refused_ops", "eq": 1 },
+      { "actor": "alice", "path": "deferred_ops", "eq": 0 },
+      { "actor": "alice", "path": "acked_intents", "eq": 0 },
+      { "actor": "alice", "path": "pending_intents", "eq": 0 },
+      { "actor": "alice", "path": "rejected_intents", "eq": 1 },
+      { "path": "repair.project_property_not_applied", "gte": 1 },
+      { "actor": "alice", "path": "repair.project_property_not_applied", "gte": 1 }
+    ]
+  }
+}

@@ -907,7 +907,7 @@ fn undo_cannot_touch_other_actors_work() {
         }),
     );
     let s = apply_with_history(&mut timeline, &mut history, &evil, &mut repairs);
-    assert_eq!(s, OpStatus::Rejected, "不能替别人撤销");
+    assert_eq!(s, OpStatus::Refused, "不能替别人撤销");
     assert!(
         repairs.iter().any(|r| r.rule == "undo_actor_mismatch"),
         "拒绝理由必须可见"
@@ -1280,6 +1280,167 @@ fn replayed_delete_is_idempotent_and_not_reported_as_an_overwrite() {
             .and_then(|clip| clip.tombstone.as_ref())
             .map(|tombstone| tombstone.deleted_by.as_str()),
         Some("alice")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 终局拒绝 vs 暂缓：两者必须分开（G-56）
+// ---------------------------------------------------------------------------
+
+/// **工程级属性写入是终局拒绝：不进暂缓队列，也不会随重投无限重试**（G-56）。
+///
+/// # 这条判据守的是什么
+///
+/// 阶段 0 刻意不支持工程设置变更（帧率/分辨率/色彩空间改变投影结果，属契约级变更，
+/// 必须走变更单）—— 那是**裁决**，不是缺陷。缺陷在**处置方式**上：
+///
+/// 旧实现把所有"没生效"都当成"目标还不存在 ⇒ 可重试"，于是这条 op 被放进暂缓队列
+/// 无限重试：服务端永远不回复"已接受"，客户端的待确认意图**永远不清零**。用户看到的是
+/// "我改了帧率，一直转圈，也没说为什么"—— 而调工程帧率正是 B0 判据里剪辑师会做的事。
+///
+/// 因此这条判据盯三件事：**状态是 `Refused`**（不是 `Rejected`）、**没进暂缓队列**、
+/// **重投不会让 `deferred` 或 `repairs` 增长**（后者是一条只增不减的容器）。
+#[test]
+fn project_property_write_is_terminally_refused_not_deferred() {
+    let mut store = skeleton_timeline("alice");
+    let project_id = store.timeline.project.project_id.clone();
+    let write = |lamport: u64, key: &str| {
+        op(
+            cid(lamport, "alice", lamport),
+            Operation::SetProperty(SetPropertyOp {
+                target_id: project_id.clone(),
+                key: key.to_string(),
+                value: serde_json::json!("30000/1001"),
+            }),
+        )
+    };
+
+    let op1 = write(9, "frame_rate");
+    let outcome = store.apply(&op1);
+    assert_eq!(
+        outcome.status,
+        OpStatus::Refused,
+        "工程级属性写入是**终局**拒绝（重试也不会成立），不是暂缓"
+    );
+    assert_eq!(
+        store.deferred_count(),
+        0,
+        "终局拒绝**不得**进暂缓队列 —— 进去就是永久循环（服务端永不回复已接受）"
+    );
+    assert!(
+        outcome
+            .repairs
+            .iter()
+            .any(|r| r.rule == "project_property_not_applied"),
+        "终局拒绝必须带可见原因：{:?}",
+        outcome.repairs
+    );
+    assert!(
+        !store.seen.contains(&op1.key()),
+        "终局拒绝也要撤回 `seen`：否则重投会命中幂等并返回**空的** Duplicate，\
+         而服务端对 `seen` 里的键是回复「已接受」的 —— 一条从未生效的 op 会被报成成功"
+    );
+    assert!(
+        outcome
+            .repairs
+            .iter()
+            .all(|r| r.rule != "op_deferred_missing_target"),
+        "它没有依赖任何目标，不该被报成「目标缺失而暂缓」"
+    );
+
+    // 重投 20 次：状态不变、暂缓队列恒空、`repairs` 不随重投增长（只增不减的容器）。
+    let fingerprint = store.state_fingerprint();
+    let repairs_after_first = store.repairs.len();
+    for round in 0..20u64 {
+        let again = write(9, "frame_rate");
+        assert_eq!(
+            store.apply(&again).status,
+            OpStatus::Refused,
+            "第 {round} 次重投必须得到**同一个**终局裁决"
+        );
+    }
+    assert_eq!(store.state_fingerprint(), fingerprint, "重投不得改变状态");
+    assert_eq!(store.deferred_count(), 0, "重投不得往暂缓队列里塞东西");
+    assert_eq!(
+        store.repairs.len(),
+        repairs_after_first.saturating_add(20),
+        "每次重投各带一条拒绝原因（这是**响应载荷**，客户端每次都需要它）；\
+         但**暂缓/停滞类**的通知不得随之增长（那是自动重试路径，必须去重）"
+    );
+    let deferred_notices = store
+        .repairs
+        .iter()
+        .filter(|r| r.rule == "op_deferred_missing_target")
+        .count();
+    let stall_notices = store
+        .repairs
+        .iter()
+        .filter(|r| r.rule == "op_pending_missing_target")
+        .count();
+    assert_eq!(
+        (deferred_notices, stall_notices),
+        (0, 0),
+        "终局拒绝不是「在等」，因此暂缓与停滞两类通知都必须为 0"
+    );
+}
+
+/// **暂缓类通知按 op 去重：反复重放不得让 `repairs` 线性增长**（只增不减的容器）。
+///
+/// `drain_deferred` 会在**每次有 op 生效之后**被调用一次，而"某条 op 依然在等"在那之后
+/// 每一轮都成立。不去重的话，`repairs` 会以"生效数 × 卡住数"的速度增长 ——
+/// 与 B-39（`ClientSession` 的四个记账容器只增不减）同一族的问题。
+///
+/// 去重不等于"以后不再可见"：这条 op **现在**还在等这件事，由它存在于 `deferred`
+/// 里表达（`deferred_count()`），而"它被暂缓过/它一直在等"的**持久痕迹**已经留下了。
+#[test]
+fn repeated_drains_do_not_grow_the_repair_log() {
+    let mut store = skeleton_timeline("alice");
+    let orphan = op(
+        cid(3, "bob", 1),
+        Operation::TrimClip(TrimClipOp {
+            clip_id: "从未存在的片段".to_string(),
+            new_source_in: us(0),
+            new_source_out: us(1000),
+            ripple: false,
+        }),
+    );
+    assert!(store.apply(&orphan).status.is_deferrable());
+
+    // 反复"有 op 生效"（每次都会触发一次 drain）：用一批能生效的插入制造它。
+    let mut applied = 0u64;
+    for index in 0..30u64 {
+        let ins = insert_at(
+            &format!("c{index}"),
+            0,
+            1_000_000,
+            Anchor::tail(),
+            cid(100 + index, "bob", 100 + index),
+        );
+        assert_eq!(store.apply(&ins).status, OpStatus::Applied);
+        applied += 1;
+    }
+    assert_eq!(applied, 30);
+
+    let stall_notices = store
+        .repairs
+        .iter()
+        .filter(|r| r.rule == "op_pending_missing_target")
+        .count();
+    assert_eq!(
+        stall_notices, 1,
+        "「一直在等」只该留下**一条**持久痕迹；实测 {stall_notices} 条 \
+         （30 次生效 × 1 条卡住的 op ⇒ 不去重会变成 30 条）"
+    );
+    assert_eq!(
+        store.deferred_count(),
+        1,
+        "去重不影响「它现在还在等」这个事实 —— 那由暂缓队列本身表达"
+    );
+    // 整条 `repairs` 的量级必须是"每条 op 有界"，而不是"每轮 +1"。
+    assert!(
+        store.repairs.len() < 100,
+        "30 次 apply 之后 repairs 已经有 {} 条 —— 它在随轮次增长",
+        store.repairs.len()
     );
 }
 

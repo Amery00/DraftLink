@@ -573,8 +573,12 @@ fn apply_set_property(
                 before: String::new(),
                 after: set.value.to_string(),
             });
-            OpStatus::Rejected
+            // **终局拒绝**（`Refused`）而不是暂缓：阶段 0 刻意不支持工程级属性变更，
+            // 这不是"目标还没到"—— 重试一万次结果一样。按暂缓处理会让这条意图
+            // 永远停在待确认队列里（G-56），而"改工程帧率"正是剪辑师会做的事。
+            OpStatus::Refused
         } else {
+            // 目标片段确实可能稍后到达（乱序到达的常态）⇒ 暂缓并重试。
             OpStatus::Rejected
         };
     };
@@ -694,6 +698,10 @@ fn apply_undo(
     let actor = op.actor().to_string();
     if undo.actor != actor {
         // 按人独立：不能替别人撤销。
+        //
+        // 这是**终局拒绝**（`Refused`）而不是暂缓：`undo.actor != actor` 是这条 op
+        // 自身的静态性质，重试一万次也不会变。若按暂缓处理，它会永远待在暂缓队列里
+        //（服务端永不回复已接受），客户端的意图**永远不清零** —— 见 G-56。
         repairs.push(RepairNotice {
             op_id: op.id.clone(),
             rule: "undo_actor_mismatch".to_string(),
@@ -701,7 +709,7 @@ fn apply_undo(
             before: undo.actor.clone(),
             after: actor,
         });
-        return OpStatus::Rejected;
+        return OpStatus::Refused;
     }
     let count = undo.undone_op_ids.len().max(1);
     let targets: Vec<OpId> = if undo.undone_op_ids.is_empty() {

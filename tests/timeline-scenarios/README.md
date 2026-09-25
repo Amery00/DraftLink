@@ -163,6 +163,8 @@ Anchor 对象：
 | `rejected_intents` | int | 被拒绝的意图数 |
 | `applied_ops` | int | 去重后真正生效的 op 数（各副本应相同） |
 | `duplicates_skipped` | int | 该副本收到的、(actor,seq) 已生效过的投递次数 |
+| `deferred_ops` | int | 该副本收到的、"目标还不存在"而**被暂缓**的投递次数（**会**随时间被解决 —— 依赖到达后重放） |
+| `refused_ops` | int | 该副本收到的、**终局拒绝**的投递次数（**不会**随时间被解决：替别人撤销、工程级属性写入） |
 | `offline_ops_created` | int | 该副本 `connection:"offline"` 的 step 实例数 |
 | `offline_ops_merged` | int | 其中最终被服务端确认的数量 |
 | `wall_clock_seen_ms` | int | 该副本收到过的 step 的 `wall_clock_ms` 最大值；**仅展示/审计** |
