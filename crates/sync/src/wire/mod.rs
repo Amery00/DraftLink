@@ -792,6 +792,9 @@ pub fn join_response_to_wire(
         protocol_version: response.protocol_version.clone(),
         snapshot: Some(snapshot),
         recent_ops: response.recent_ops.iter().map(op_to_wire).collect(),
+        // CHG-2026-001：截断标志必须**逐字节**过去 —— 少了它，客户端会把
+        // "这只是第一页"当成"补发完了"，静默丢掉半份历史。
+        has_more: response.has_more,
     }
 }
 
@@ -813,6 +816,7 @@ pub fn join_response_from_wire(
                 .iter()
                 .map(op_from_wire)
                 .collect::<SyncResult<Vec<_>>>()?,
+            has_more: value.has_more,
         },
         tracks,
         clips,
@@ -898,6 +902,7 @@ pub fn pull_response_to_wire(response: &crate::message::PullOpsResponse) -> v1::
     v1::PullOpsResponse {
         ops: response.ops.iter().map(op_to_wire).collect(),
         server_clock: response.server_clock.iter().map(clock_to_wire).collect(),
+        has_more: response.has_more,
     }
 }
 
@@ -916,6 +921,7 @@ pub fn pull_response_from_wire(
             .iter()
             .map(clock_from_wire)
             .collect::<SyncResult<Vec<_>>>()?,
+        has_more: value.has_more,
     })
 }
 

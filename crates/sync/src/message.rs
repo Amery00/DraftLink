@@ -114,8 +114,24 @@ pub struct JoinRoomResponse {
     /// 全量快照（纵切骨架先全量，B1 再换增量）。
     pub snapshot: Project,
     /// 近期 op（断线期间漏掉的）。
+    ///
+    /// # ⚠️ **这不再一定是"全部"**（CHG-2026-001 / 协议 0.2.0）
+    ///
+    /// 它是"缺失的 op，**至多服务端策略允许的条数**"（按审计顺序取前 N 条）。
+    /// 原因：一次性把 13 万条 op 装进一个帧会撞上 [`crate::net::MAX_FRAME_BYTES`]
+    /// （实测约 132,364 条 = 16,777,278 字节 > 16 MiB），那时客户端**一条也拿不到**。
+    ///
+    /// **消费者义务**：只要 [`JoinRoomResponse::has_more`] 为真，就必须继续请求
+    /// （并把自己已有的 op 键并入下一次的 `have`），直到它为假 ——
+    /// 否则会**静默**拿到半份历史，而"重连之后项目看起来空了"正是 §5.2 最贵的形态。
     #[serde(default)]
     pub recent_ops: Vec<Op>,
+    /// 还有更多缺失 op 没装进这次响应（CHG-2026-001，协议 0.2.0）。
+    ///
+    /// 消费者**必须**循环到它为假。缺省 `false` 是为了与协议 0.1.0 的服务端兼容：
+    /// 旧服务端返回它认为的全部 op 且不带这个字段 ⇒ 新客户端循环一次即停，行为不变。
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// 推送 op 请求。
@@ -157,11 +173,17 @@ pub struct PullOpsRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PullOpsResponse {
     /// 服务端补发的 op（按服务端日志顺序；客户端必须能处理任意顺序）。
+    ///
+    /// ⚠️ 与 [`JoinRoomResponse::recent_ops`] 同理：**至多服务端策略允许的条数**
+    /// （CHG-2026-001）。消费者义务同样是"循环到 [`PullOpsResponse::has_more`] 为假"。
     #[serde(default)]
     pub ops: Vec<Op>,
     /// 服务端当前时钟（各 actor 的最大值）。
     #[serde(default)]
     pub server_clock: Vec<LogicalClock>,
+    /// 还有更多缺失 op 没装进这次响应（CHG-2026-001，协议 0.2.0）。
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Presence 帧：光标广播（20fps 预算，WS2-03）。

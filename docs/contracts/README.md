@@ -102,12 +102,15 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 
 | 编号 | 标题 | 状态 | 年份 | 归档日期 | 关联 ADR |
 |---|---|---|---|---|---|
-| _（阶段 0 尚无变更单）_ | | | | | |
+| CHG-2026-001 | 补发分页：`recent_ops` / `ops` 由"全部缺失"改为"至多 N 条 + `has_more`"（`docs/contracts/CHG-2026-001-backfill-pagination.md`） | archived | 2026 | 2026-09-25 | 无 |
 
-**当前状态说明**：阶段 0 处于初始化阶段，`proto/draftlink/timeline.proto` 与
-`proto/draftlink/op.proto` 是 v0 冻结的初始契约，尚不存在"变更"。
-第一条变更单预计出现在 **B0 契约首次调整** 或 **B1 契约变更流首次实战**（手册 §8）。
-索引为空属预期，不影响 CI（校验脚本对此显式放行并说明原因）。
+**消费者义务（由 CHG-2026-001 引入，所有实现方都必须遵守）**：
+
+> `JoinRoomResponse.recent_ops` 与 `PullOpsResponse.ops` 是**分页**的：一次响应至多
+> 服务端策略允许的条数。**只要 `has_more` 为真，消费者就必须继续请求**
+> （并把自己已有的 op 键并入下一次的 `have`），直到它为假。
+> 忽略 `has_more` 会**静默**拿到半份历史 —— 客户端分不出"补发完了"与"被截断了"，
+> 而"重连之后项目看起来空了"是 §5.2 意义上最贵的形态。
 
 ## 6. 相关文件
 

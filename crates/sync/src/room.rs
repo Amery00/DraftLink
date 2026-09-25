@@ -130,12 +130,41 @@ pub struct ClientRoom {
     server_seq: u64,
     /// 已应用过的 op（按 (actor, seq) 去重；**不含**被暂缓的）。
     applied: BTreeSet<OpKey>,
+    /// 一次补发最多返回多少条（CHG-2026-001）。
+    ///
+    /// 见 [`DEFAULT_BACKFILL_LIMIT`] 与 [`MAX_BACKFILL_LIMIT`] 的说明。
+    /// 放在房间上（而不是全局常量）是为了让判据能用**小页面**在少量 op 上
+    /// 把"分页 + 循环补齐"这条机制测出来 —— 否则要造 8192 条 op 才能碰到边界。
+    backfill_limit: usize,
 }
+
+/// 一次补发默认返回的最大条数（CHG-2026-001）。
+///
+/// **取值依据**：每条约 125–127 字节（实测），8192 条 ≈ 1.0 MB，
+/// 是 [`crate::net::MAX_FRAME_BYTES`] 的 **1/16** —— 留出足够余量让将来 op 变大
+/// （加字段、加属性）而不必再改协议；同时把 13.2 万条的补发压到 17 轮往返。
+pub const DEFAULT_BACKFILL_LIMIT: usize = 8_192;
+
+/// 一次补发允许返回的上限（CHG-2026-001）。
+///
+/// **取值依据**：65536 条 ≈ 8.3 MB，**恰好是帧上限的一半** —— 另一半留给同帧可能
+/// 携带的 `snapshot`，以及"编码尺寸估算偏小"的安全余量。
+/// 这一条由判据钉住（`networked_long_run` 里实测该条数的编码尺寸 ≤ 帧上限的一半）。
+pub const MAX_BACKFILL_LIMIT: usize = 65_536;
 
 impl ClientRoom {
     /// 新建房间（服务端自己是一个 actor：`@server`，它的本地时钟不参与业务）。
     #[must_use]
     pub fn new(room_id: impl Into<String>, project: Project) -> Self {
+        Self::with_backfill_limit(room_id, project, DEFAULT_BACKFILL_LIMIT)
+    }
+
+    /// 新建房间，并指定一次补发的条数上界（判据用它造小页面）。
+    ///
+    /// `limit` 会被夹到 `1..=[`MAX_BACKFILL_LIMIT`]`：**0 或超大值都不是"无限"**，
+    /// 而是被夹到边界 —— 帧上限是硬约束，不能靠调用方自觉。
+    #[must_use]
+    pub fn with_backfill_limit(room_id: impl Into<String>, project: Project, limit: usize) -> Self {
         let room_id = room_id.into();
         Self {
             store: TimelineStore::new(project, SERVER_ACTOR),
@@ -144,7 +173,14 @@ impl ClientRoom {
             members: BTreeMap::new(),
             server_seq: 0,
             applied: BTreeSet::new(),
+            backfill_limit: limit.clamp(1, MAX_BACKFILL_LIMIT),
         }
+    }
+
+    /// 当前的一次补发条数上界。
+    #[must_use]
+    pub const fn backfill_limit(&self) -> usize {
+        self.backfill_limit
     }
 
     /// 审计流（只读）。
@@ -173,8 +209,20 @@ impl ClientRoom {
 
     /// 加入房间（幂等：重复加入只更新版本信息，不重置状态）。
     ///
-    /// 返回 `recent_ops` = 客户端 `have` 之后的全部 op。**只补发缺失部分**是
+    /// 返回 `recent_ops` = 客户端 `have` 之后的缺失 op，**至多
+    /// [`Self::backfill_limit`] 条**（按审计顺序取前 N 条）。**只补发缺失部分**是
     /// 断线重连的核心：客户端不必重下整份历史，服务端也不必重算。
+    ///
+    /// # ⚠️ 上界是契约的一部分（CHG-2026-001 / 协议 0.2.0）
+    ///
+    /// 早先这里是"**全部**缺失 op"，于是长会话重连会撞上帧上限
+    ///（实测约 132,364 条 = 16,777,278 字节 > `MAX_FRAME_BYTES` = 16 MiB）——
+    /// 那一刻客户端**一条也拿不到**（"重连之后项目空了"）。
+    ///
+    /// 现在按 `backfill_limit` 截断，并由 [`JoinRoomResponse::has_more`] **显式**
+    /// 告诉客户端"这只是第一页"。**消费者必须循环到 `has_more == false`**；
+    /// 这一点写进了字段文档与契约变更单，因为"静默截断"是不可接受的
+    ///（客户端分不出"补发完了"与"被截断了"）。
     pub fn join(&mut self, request: &JoinRoomRequest) -> SyncResult<JoinRoomResponse> {
         if request.room_id != self.room_id {
             return Err(SyncError::RoomMismatch {
@@ -195,20 +243,30 @@ impl ClientRoom {
         );
 
         let have: BTreeSet<OpKey> = request.have.iter().cloned().collect();
-        let recent_ops: Vec<Op> = self
-            .audit
-            .iter()
-            .filter(|entry| entry.status == OpStatus::Applied)
-            .map(|entry| entry.op.clone())
-            .filter(|op| !have.contains(&op.key()))
-            .collect();
+        let missing = self.missing_ops(&have);
+        // 按审计顺序取前 N 条：**顺序即权威顺序**，因此"取前 N 条"是一个确定的切片，
+        // 客户端只要把自己已有的键并入 `have` 再拉下一页，就必然向前推进、不会漏 op。
+        let limit = self.backfill_limit;
+        let has_more = missing.len() > limit;
+        let recent_ops: Vec<Op> = missing.into_iter().take(limit).collect();
 
         Ok(JoinRoomResponse {
             room_id: self.room_id.clone(),
             protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
             snapshot: self.store.timeline.project.clone(),
             recent_ops,
+            has_more,
         })
+    }
+
+    /// `have` 之外的、**已生效**的 op，按审计顺序（= 权威顺序）排列。
+    fn missing_ops(&self, have: &BTreeSet<OpKey>) -> Vec<Op> {
+        self.audit
+            .iter()
+            .filter(|entry| entry.status == OpStatus::Applied)
+            .map(|entry| entry.op.clone())
+            .filter(|op| !have.contains(&op.key()))
+            .collect()
     }
 
     /// 推送 op：逐条应用、逐条记账，回复被接受的 opId 与修复项。
@@ -295,7 +353,7 @@ impl ClientRoom {
         })
     }
 
-    /// 拉取缺失的 op。
+    /// 拉取缺失的 op（同样**至多 [`Self::backfill_limit`] 条**，CHG-2026-001）。
     pub fn pull(&self, request: &PullOpsRequest) -> SyncResult<PullOpsResponse> {
         if request.room_id != self.room_id {
             return Err(SyncError::RoomMismatch {
@@ -304,13 +362,9 @@ impl ClientRoom {
             });
         }
         let have: BTreeSet<OpKey> = request.have.iter().cloned().collect();
-        let ops: Vec<Op> = self
-            .audit
-            .iter()
-            .filter(|e| e.status == OpStatus::Applied)
-            .map(|e| e.op.clone())
-            .filter(|op| !have.contains(&op.key()))
-            .collect();
+        let missing = self.missing_ops(&have);
+        let has_more = missing.len() > self.backfill_limit;
+        let ops: Vec<Op> = missing.into_iter().take(self.backfill_limit).collect();
         let mut server_clock: BTreeMap<String, LogicalClock> = BTreeMap::new();
         for op in self.audit.iter().map(|e| &e.op) {
             let actor = op.actor().to_string();
@@ -324,6 +378,7 @@ impl ClientRoom {
         Ok(PullOpsResponse {
             ops,
             server_clock: server_clock.into_values().collect(),
+            has_more,
         })
     }
 

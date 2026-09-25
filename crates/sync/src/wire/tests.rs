@@ -676,6 +676,55 @@ fn snapshot_encoding_is_byte_deterministic() {
     );
 }
 
+/// **补发分页的截断标志必须**逐字节**过线**（CHG-2026-001 / 协议 0.2.0）。
+///
+/// # 为什么这条属于线格式层
+///
+/// `has_more` 是"这只是第一页，别停下来"的**唯一**依据。它一旦在编解码里被吞掉
+/// （默认成 `false`），客户端会把半份历史当成全部 —— 而那是**静默**的：
+/// 状态看起来收敛、没有任何错误，只是少了一批编辑。§5.2 意义上最贵的一类形态。
+///
+/// 因此这里**两个方向**都要钉：`true` 不能被编成 `false`，`false` 也不能被编成 `true`
+///（后者会让客户端无谓地多拉一轮，虽不致命，但同样是语义漂移）。
+#[test]
+fn backfill_has_more_survives_the_wire_in_both_directions() {
+    for flag in [true, false] {
+        let local = crate::message::JoinRoomResponse {
+            room_id: "room-1".to_string(),
+            protocol_version: "0.2.0".to_string(),
+            snapshot: draftlink_model::Project::empty("proj-wire", "线格式测试"),
+            recent_ops: Vec::new(),
+            has_more: flag,
+        };
+        let wire = join_response_to_wire(&local, project_to_wire(&local.snapshot));
+        assert_eq!(wire.has_more, flag, "JoinRoomResponse.has_more 编码丢失");
+        let bytes = encode(&wire);
+        let decoded: v1::JoinRoomResponse =
+            decode(&bytes).unwrap_or_else(|e| unreachable!("解码失败：{e}"));
+        let (back, _, _) =
+            join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("转换失败：{e}"));
+        assert_eq!(
+            back.has_more, flag,
+            "JoinRoomResponse.has_more 过了字节之后变了 —— 客户端会因此把半份历史当成全部"
+        );
+
+        let pull = crate::message::PullOpsResponse {
+            ops: Vec::new(),
+            server_clock: Vec::new(),
+            has_more: flag,
+        };
+        let pull_bytes = encode(&pull_response_to_wire(&pull));
+        let pull_wire: v1::PullOpsResponse =
+            decode(&pull_bytes).unwrap_or_else(|e| unreachable!("解码失败：{e}"));
+        let pull_back =
+            pull_response_from_wire(&pull_wire).unwrap_or_else(|e| unreachable!("转换失败：{e}"));
+        assert_eq!(
+            pull_back.has_more, flag,
+            "PullOpsResponse.has_more 过了字节之后变了"
+        );
+    }
+}
+
 /// 泛型编解码通路（`encode` / `decode`）在真实消息上可用。
 #[test]
 fn generic_encode_decode_works_on_real_messages() {

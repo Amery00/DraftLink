@@ -174,6 +174,15 @@ pub struct ClientSession {
 /// 累计条数另有 `rejected_count`，不受裁剪影响。
 pub const REJECTED_HISTORY_CAP: usize = 64;
 
+/// 补发循环的轮数上界（CHG-2026-001）。
+///
+/// 分页的**协议不变量**是"每页至少推进一条"，因此轮数的自然上界就是"缺失 op 数"。
+/// 这个常量只是**防御性兜底**：服务端若因为 bug 一直回 `has_more=true`，
+/// 客户端必须在有限步内**显式失败**，而不是转圈（那是"看起来在忙、其实永远完不成"）。
+///
+/// 取 4096：按默认页大小 8192 条算，足够覆盖 3000 万条 op 的补发 —— 远超任何真实工程。
+pub const MAX_BACKFILL_ROUNDS: usize = 4_096;
+
 /// `u64` → `usize`（计数换算）。
 ///
 /// 用 `try_from` + 饱和而不是 `as`：32 位平台上 `as` 会**静默截断**
@@ -694,18 +703,53 @@ impl ClientSession {
     }
 
     /// 拉取缺失的 op（断线重连的第二种补法：客户端主动拉）。
+    ///
+    /// # ⚠️ 这里**必须**循环（CHG-2026-001 / 协议 0.2.0）
+    ///
+    /// 补发自协议 0.2.0 起是**分页**的：一次响应至多 [`crate::room::DEFAULT_BACKFILL_LIMIT`]
+    /// 条，并用 `has_more` 明说"这只是第一页"。原因：一次性把 13 万条 op 装进一个帧会撞上
+    /// [`crate::net::MAX_FRAME_BYTES`]，那一刻客户端**一条也拿不到**（"重连之后项目空了"）。
+    ///
+    /// **不循环就会静默丢掉半份历史** —— 客户端分不出"补发完了"与"被截断了"，
+    /// 唯一的依据就是 `has_more`。因此循环不是优化，是协议义务。
+    ///
+    /// 每一轮都把**上一轮已应用的** op 并入 `have`（`self.have()` 直接取已确认内核的
+    /// `seen`，所以这一点天然成立），因此下一页必然向前推进、不会反复取同一页。
+    /// 轮数有上界：服务端若因为 bug 一直回 `has_more`，这里返回**显式错误**而不是转圈。
     pub fn pull_missing<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
-        let response = transport.pull_ops(PullOpsRequest {
-            room_id: self.room_id.clone(),
-            actor: self.actor.clone(),
-            have: self.have(),
-        })?;
-        let mut n = 0usize;
-        for op in &response.ops {
-            let _ = self.apply_remote(op);
-            n = n.saturating_add(1);
+        let mut total = 0usize;
+        for _round in 0..MAX_BACKFILL_ROUNDS {
+            let response = transport.pull_ops(PullOpsRequest {
+                room_id: self.room_id.clone(),
+                actor: self.actor.clone(),
+                have: self.have(),
+            })?;
+            if response.ops.is_empty() && !response.has_more {
+                return Ok(total);
+            }
+            for op in &response.ops {
+                let _ = self.apply_remote(op);
+                total = total.saturating_add(1);
+            }
+            if !response.has_more {
+                return Ok(total);
+            }
+            // 一轮下来一条都没推进、而服务端还说有更多 ⇒ 再拉也是同一页。
+            // 与其转到轮数上限，不如当场报错：那说明 `have` 没有随应用前进。
+            if response.ops.is_empty() {
+                return Err(SyncError::Backend {
+                    message: "服务端报告还有更多补发，但这一页一条都没给出 —— \
+                              `have` 没有随已应用的 op 前进（协议不变量被破坏）"
+                        .to_string(),
+                });
+            }
         }
-        Ok(n)
+        Err(SyncError::Backend {
+            message: format!(
+                "补发超过 {MAX_BACKFILL_ROUNDS} 轮仍未结束 —— 服务端的 has_more 没有收敛\
+                 （协议不变量被破坏：分页必须保证每页至少推进一条）"
+            ),
+        })
     }
 
     /// **重连合并**（WS2-02 的核心动作）：

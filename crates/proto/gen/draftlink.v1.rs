@@ -334,6 +334,8 @@ pub struct JoinRoomResponse {
     pub snapshot: ::core::option::Option<Project>,
     #[prost(message, repeated, tag = "4")]
     pub recent_ops: ::prost::alloc::vec::Vec<Op>,
+    #[prost(bool, tag = "5")]
+    pub has_more: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PushOpsRequest {
@@ -379,6 +381,8 @@ pub struct PullOpsResponse {
     pub ops: ::prost::alloc::vec::Vec<Op>,
     #[prost(message, repeated, tag = "2")]
     pub server_clock: ::prost::alloc::vec::Vec<LogicalClock>,
+    #[prost(bool, tag = "3")]
+    pub has_more: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PresenceFrame {

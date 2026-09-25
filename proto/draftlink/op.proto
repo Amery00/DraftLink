@@ -128,7 +128,11 @@ message JoinRoomResponse {
   string protocol_version = 2;
   // 全量快照：纵切骨架先全量，B1 再换增量
   Project snapshot = 3;
+  // 缺失的 op，**至多服务端策略允许的条数**（CHG-2026-001）。
+  // 消费者**必须**在 has_more 为真时继续请求，直到它为假 —— 否则会静默拿到半份历史。
   repeated Op recent_ops = 4;
+  // 还有更多缺失 op 没装进这次响应（CHG-2026-001，协议 0.2.0）。
+  bool has_more = 5;
 }
 
 message PushOpsRequest {
@@ -160,8 +164,11 @@ message PullOpsRequest {
 }
 
 message PullOpsResponse {
+  // 缺失的 op，**至多服务端策略允许的条数**（CHG-2026-001）。
   repeated Op ops = 1;
   repeated LogicalClock server_clock = 2;
+  // 还有更多缺失 op 没装进这次响应（CHG-2026-001，协议 0.2.0）。
+  bool has_more = 3;
 }
 
 // Presence：光标广播（20fps 预算，见 WS2-03）；不落库、不参与收敛。

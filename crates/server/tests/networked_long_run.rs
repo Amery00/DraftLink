@@ -62,6 +62,7 @@ use draftlink_server::registry::{serve_directory, EvictionPolicy, RoomDirectory}
 use draftlink_server::storage::Storage;
 use draftlink_sync::message::{JoinRoomResponse, PushOpsRequest};
 use draftlink_sync::net::{TcpTransport, MAX_FRAME_BYTES};
+use draftlink_sync::room::{DEFAULT_BACKFILL_LIMIT, MAX_BACKFILL_LIMIT};
 use draftlink_sync::session::ClientSession;
 use draftlink_sync::transport::Transport;
 
@@ -922,24 +923,31 @@ fn long_run_is_opt_in_and_configurable() {
 // 2) 只有"真实网络 + 长会话"同时成立才会暴露的约束：一次性全量补发的帧尺寸
 // ---------------------------------------------------------------------------
 
-/// **量出"一次性全量补发"撞上 16 MiB 帧上限的那一档 op 数量。**
+/// **补发的条数上界必须让响应稳稳落在帧上限之内**（CHG-2026-001 的验收判据）。
 ///
-/// # 为什么这条判据属于本文件
+/// # 这条判据的历史（它为什么长这样）
 ///
-/// `join` 的补发是**一次性全量**的：`recent_ops` 是"客户端 `have` 之外的全部 op"
-/// （见 `ClientRoom::join`），装进**一个**帧。而 `MAX_FRAME_BYTES` = 16 MiB 是
-/// 硬上限。于是"长会话重连"这条路有一个**天花板**，它的位置只取决于每条约多少
-/// 字节 —— 这个数只在真实线格式上量得出来：进程内长跑（`soak`）没有帧可言，
-/// 短跑（`net_persistence`）的 op 又太少。
+/// 早先 `join` 的补发是"**一次性全量**"（`recent_ops` = 客户端 `have` 之外的全部 op），
+/// 于是"长会话重连"有一个会撞到的天花板：**实测 132,364 条 = 16,777,278 字节**，
+/// 而 `MAX_FRAME_BYTES` 只有 **16 MiB** —— 按 15 条编辑/秒计约 **147 分钟**后必然撞线，
+/// 而那一刻客户端**一条也拿不到**（用户看到"重连之后项目空了"）。
 ///
-/// # 判据怎么读
+/// 修法是给补发加**条数上界** + **显式的 `has_more`**（契约变更单
+/// [`CHG-2026-001`](../../docs/contracts/CHG-2026-001-backfill-pagination.md)）。
+/// 因此这条判据从"量出天花板在哪"变成"**守住上界与帧上限之间的余量**"：
 ///
-/// 它不声称"上限是缺陷"，它声称**天花板是一个已知的数**：小规模必须远远低于上限
-/// （否则上限本身不可用），而现实量级必须已经撞线（否则"长跑没问题"这句话就
-/// 掩盖了一个必然发生的故障）。中间那个数字会被打印出来，供 `known-gaps.md` 引用。
+/// 1. [`MAX_BACKFILL_LIMIT`] 条的编码尺寸必须 **≤ 帧上限的一半** ——
+///    另一半留给同帧可能携带的 `snapshot`，以及"尺寸估算偏小"的安全余量；
+/// 2. [`DEFAULT_BACKFILL_LIMIT`] 条的编码尺寸必须 **≤ 帧上限的 1/8** ——
+///    默认值要经得起"op 将来变大"（加字段、加属性）而不必再改协议；
+/// 3. 上界必须**足够大**：一次补发至少要覆盖"一小时三人协同"的编辑量（约 5.4 万条），
+///    否则重连会退化成几百轮往返 —— 这一条把"上界"与阶段判据绑在一起。
+///
+/// 撞线档位仍然被**实测**出来，但它现在是**动机证据**（证明"不设上界会怎样"），
+/// 不再是缺陷。实测值随打印输出留档。
 #[test]
-fn full_backfill_reaches_the_frame_cap_within_a_realistic_session() {
-    /// 一次性造出**最多**用得到的 op（二分要反复量不同条数，反复重建会慢十几倍）。
+fn backfill_page_limits_stay_well_under_the_frame_cap() {
+    /// 一次性造出**最多**用得到的 op（要反复量不同条数，反复重建会慢十几倍）。
     fn sample_ops(count: usize) -> Vec<Op> {
         (0..count)
             .map(|index| {
@@ -967,6 +975,7 @@ fn full_backfill_reaches_the_frame_cap_within_a_realistic_session() {
             protocol_version: draftlink_sync::PROTOCOL_VERSION.trim().to_string(),
             snapshot: Project::empty("proj-l5", "长跑夹具"),
             recent_ops: ops.get(..count).unwrap_or(ops).to_vec(),
+            has_more: count < ops.len(),
         };
         draftlink_sync::wire::encode(&draftlink_sync::wire::join_response_to_wire(
             &response,
@@ -990,19 +999,13 @@ fn full_backfill_reaches_the_frame_cap_within_a_realistic_session() {
 
     // ① 逐条量出每个 op 的线格式长度，再用**前缀和**得到"任意条数下的响应长度"。
     //
-    //    # 为什么前缀和是精确的（不是近似，也不是外推）
+    //    `recent_ops` 是 `repeated Op`，prost 对它的编码就是**逐条拼接**
+    //    （字段标签 + 该条的变长长度前缀 + 载荷），因此
+    //    "n 条的响应" == "空响应" + Σ_{i<n} (标签 1 字节 + 长度前缀 + 该条载荷)
+    //    这个等式**逐字节**成立，与 op 的大小分布无关。于是二分/查表都是 O(1)，
+    //    整条判据秒级完成 —— 而"太慢所以被摘掉"是判据最常见的死法。
     //
-    //    `JoinRoomResponse.recent_ops` 是 `repeated Op`。prost 对 repeated 消息字段的
-    //    编码就是**逐条拼接**：每条前面写一个字段标签 + 该条的变长长度前缀。
-    //    因此 "n 条的响应" == "空响应" + Σ_{i<n} (标签 1 字节 + 长度前缀 + 该条载荷)。
-    //    这个等式**逐字节**成立，与 op 的大小分布无关。
-    //
-    //    # 但它仍然必须被真实编码验证
-    //
-    //    一个"看起来显然"的等式如果错了，整条判据就变成自说自话。因此下面用若干次
-    //    **真实**的 `encode(join_response_to_wire(..))` 把模型钉住（见 ② 的自检）。
-    //    这样做的另一个好处是：二分查撞线档位变成 O(1) 的查表，整条判据秒级完成
-    //    —— 而"太慢所以被摘掉"是判据最常见的死法。
+    //    但"看起来显然"的等式必须被**真实编码**钉住（见 ② 的自检）。
     let op_lens: Vec<usize> = pool
         .iter()
         .map(|op| draftlink_sync::wire::encode(&draftlink_sync::wire::op_to_wire(op)).len())
@@ -1027,19 +1030,42 @@ fn full_backfill_reaches_the_frame_cap_within_a_realistic_session() {
         );
     }
 
-    // ③ 小规模必须远低于上限 —— 否则"能补发"这件事从一开始就不成立。
-    let small = size_of(1_000);
+    // ③ 两条上界的余量（**实测**，不是推算）。
+    let max_page = encoded_size(&pool, MAX_BACKFILL_LIMIT);
+    let default_page = encoded_size(&pool, DEFAULT_BACKFILL_LIMIT);
     assert!(
-        u64::try_from(small.saturating_mul(4)).unwrap_or(u64::MAX) < cap,
-        "1000 条 op 的补发帧就已经 {small} 字节（上限 {MAX_FRAME_BYTES}）—— 帧上限连小房间都装不下"
+        u64::try_from(max_page)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2)
+            <= cap,
+        "{MAX_BACKFILL_LIMIT} 条（上限）编码后是 {max_page} 字节，超过帧上限 {cap} 的一半 —— \
+         余量不足以容纳同帧的 snapshot 与尺寸估算误差"
+    );
+    assert!(
+        u64::try_from(default_page)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8)
+            <= cap,
+        "{DEFAULT_BACKFILL_LIMIT} 条（默认值）编码后是 {default_page} 字节，\
+         超过帧上限 {cap} 的 1/8 —— 默认值经不起 op 将来变大"
     );
 
-    // ④ 二分查撞线档位：`size_of(lo) <= cap < size_of(hi)`。
+    // ④ 上界必须**足够大**：一次补发至少要覆盖"一小时三人协同"的编辑量（约 5.4 万条），
+    //    否则重连会退化成几百轮往返。
+    //    这里经 `let` 绑定再断言：直接断言常量会被 clippy 判成"断言恒定值"
+    //   （`assertions_on_constants`），而这条判据的**意图**恰恰是"守住这个常量的取值"。
+    let max_page_ops = MAX_BACKFILL_LIMIT;
+    assert!(
+        max_page_ops > 54_000,
+        "补发上限只有 {max_page_ops} 条，**不到一小时三人协同的编辑量**（约 5.4 万条）—— \
+         重连会被拆成几十上百轮往返，这不再是「安全上界」而是「性能事故」"
+    );
+
+    // ⑤ 动机证据：**不设上界**时会撞在哪一档（二分实测，保留下来给后人看"为什么要有上界"）。
     let (mut lo, mut hi) = (1_000usize, pool.len());
     assert!(
         u64::try_from(size_of(hi)).unwrap_or(u64::MAX) > cap,
-        "池子里 {} 条 op 的补发帧仍不超过 {MAX_FRAME_BYTES} 字节 —— 池子不够大，\
-         这条判据量不到天花板（那本身也是一个需要重新推导的结论）",
+        "池子里 {} 条 op 的响应仍不超过 {MAX_FRAME_BYTES} 字节 —— 池子不够大",
         pool.len()
     );
     while hi - lo > 1 {
@@ -1051,36 +1077,24 @@ fn full_backfill_reaches_the_frame_cap_within_a_realistic_session() {
         }
     }
     let crossing = hi;
-    assert_eq!(crossing, lo + 1, "二分没有收敛到相邻两条");
-
-    // ⑤ 撞线点本身必须由**真实编码**确认一次（模型自检是在小条数上做的，
-    //    撞线点在十万量级 —— 这一步把模型与真实编码在那个量级上对齐）。
-    let lo_size = encoded_size(&pool, lo);
     let crossing_size = encoded_size(&pool, crossing);
-    assert!(
-        u64::try_from(lo_size).unwrap_or(u64::MAX) <= cap,
-        "实测：{lo} 条 = {lo_size} 字节，已经超过上限 {cap} —— 撞线档位不在 {crossing}"
-    );
     assert!(
         u64::try_from(crossing_size).unwrap_or(u64::MAX) > cap,
         "实测：{crossing} 条 = {crossing_size} 字节，仍未超过上限 {cap} —— 撞线档位不在 {crossing}"
     );
-
-    // ⑥ 撞线必须落在"一次真实长会话真的会达到"的量级里。
-    //    三人 × 5 轮/秒 = 15 条编辑/秒 ⇒ 一小时约 5.4 万条。
-    //    若撞线档位比这还小，那么"一小时三人协同"当场就不成立 —— 那是更严重的问题。
+    // 撞线点必须落在"真实长会话真的会达到"的量级里 —— 否则"要有上界"这个动机就不成立。
     assert!(
-        u64::try_from(crossing).unwrap_or(u64::MAX) > 54_000,
-        "撞线档位只有约 {crossing} 条，**不到一小时三人协同的编辑量**（约 5.4 万条）—— \
-         一小时的重连补发必然失败，这不是「天花板很远」而是「现在就用不了」"
+        u64::try_from(crossing).unwrap_or(u64::MAX) < 1_000_000,
+        "撞线档位 {crossing} 远在百万条之外 —— 上界的动机需要重新推导"
     );
 
+    let per_op = encoded_size(&pool, 1_000) / 1_000;
     println!(
-        "全量补发实测：1000 条 = {small} 字节 ⇒ 每条约 {} 字节；\
-         由**真实编码**确认的撞线档位 = {crossing} 条（{crossing_size} 字节 > {MAX_FRAME_BYTES}；\
-         {lo} 条 = {lo_size} 字节仍在限内）。以三人 5 轮/秒（15 条编辑/秒）计，\
-         约 {} 分钟后重连补发会撞线。",
-        small / 1_000,
+        "补发上界实测：每条约 {per_op} 字节；\
+         {DEFAULT_BACKFILL_LIMIT} 条（默认）= {default_page} 字节（帧上限的 1/8 以内）；\
+         {MAX_BACKFILL_LIMIT} 条（上限）= {max_page} 字节（帧上限的一半以内）。\
+         动机证据：**不设上界**时 {crossing} 条（{crossing_size} 字节）就会撞上 {MAX_FRAME_BYTES}，\
+         按三人 5 轮/秒计约 {} 分钟。",
         crossing / 15 / 60
     );
 }

@@ -364,6 +364,197 @@ fn room_join_backfills_only_what_the_client_lacks() {
     assert_eq!(response.recent_ops.len(), 2);
 }
 
+// ---------------------------------------------------------------------------
+// 补发分页（CHG-2026-001 / 协议 0.2.0）
+// ---------------------------------------------------------------------------
+
+/// **补发按条数上界切页，并用 `has_more` 说清"这只是第一页"**（CHG-2026-001）。
+///
+/// # 这条判据守的是什么
+///
+/// 协议 0.2.0 之前 `recent_ops` / `ops` 的语义是"**全部**缺失 op"，装进一个帧；
+/// 实测约 132,364 条 = 16,777,278 字节 > `MAX_FRAME_BYTES`（16 MiB），
+/// 那一刻客户端**一条也拿不到**（"重连之后项目空了"）。
+///
+/// 修法是加上界 + 显式的截断标志。于是有两条**协议不变量**必须由判据钉住：
+///
+/// 1. 一页**不超过**房间的上界；
+/// 2. `has_more` 必须**如实**反映"还有没有"（少了它，客户端分不出
+///    "补发完了"与"被截断了"，只能静默丢掉半份历史）；
+/// 3. 每页至少推进一条 —— 否则客户端会反复取到同一页（下面用循环补齐来验）。
+///
+/// 夹具把上界设成 **4**：这样 11 条 op 就能造出三页，判据在毫秒级验证机制，
+/// 而不必真的造 8192 条（那会让判据变慢，而"太慢所以被摘掉"是判据最常见的死法）。
+#[test]
+fn backfill_is_paged_and_says_so() {
+    const PAGE: usize = 4;
+    let mut room = ClientRoom::with_backfill_limit("room-1", project(), PAGE);
+    assert_eq!(
+        room.backfill_limit(),
+        PAGE,
+        "上界必须可查询（判据与运维都要用）"
+    );
+
+    // 造 11 条 op（1 条建轨 + 10 条插入）⇒ 3 页。
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let seeds: Vec<draftlink_model::Op> = std::iter::once(ok(alice.set_track(video_track())))
+        .chain((0..10).map(|index| {
+            ok(alice.insert_clip(
+                clip(&format!("c{index}"), "v1", 0, 1_000_000),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ))
+        }))
+        .collect();
+    for op in &seeds {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        });
+    }
+
+    // 全新的客户端：第一页恰好 PAGE 条，且**如实**说还有更多。
+    let mut bob = ClientSession::new("room-1", "bob", project());
+    let first = room
+        .join(&bob.join_request())
+        .unwrap_or_else(|e| unreachable!("加入必须成功：{e}"));
+    assert_eq!(
+        first.recent_ops.len(),
+        PAGE,
+        "一页不得超过房间的上界 {PAGE}"
+    );
+    assert!(first.has_more, "还有 7 条没发 ⇒ has_more 必须为真");
+
+    // 手工翻页直到最后：每页 ≤ PAGE，且最后一页 has_more 必须为假。
+    for op in &first.recent_ops {
+        let _ = bob.apply_remote(op);
+    }
+    let mut pages = 1usize;
+    loop {
+        let response = room
+            .pull(&crate::message::PullOpsRequest {
+                room_id: "room-1".to_string(),
+                actor: "bob".to_string(),
+                have: bob.have(),
+            })
+            .unwrap_or_else(|e| unreachable!("拉取必须成功：{e}"));
+        assert!(
+            response.ops.len() <= PAGE,
+            "第 {pages} 页给出了 {} 条，超过上界 {PAGE}",
+            response.ops.len()
+        );
+        if response.ops.is_empty() {
+            assert!(
+                !response.has_more,
+                "服务端说还有更多、却一条都没给出 —— 每页至少推进一条是协议不变量"
+            );
+            break;
+        }
+        for op in &response.ops {
+            let _ = bob.apply_remote(op);
+        }
+        pages = pages.saturating_add(1);
+        if !response.has_more {
+            break;
+        }
+        assert!(pages < 100, "翻页没有收敛（每页都该至少推进一条）");
+    }
+    assert_eq!(
+        bob.confirmed_ops("room-1").len(),
+        seeds.len(),
+        "翻完所有页之后必须拿到**全部** {} 条 op",
+        seeds.len()
+    );
+    assert!(
+        pages >= 3,
+        "11 条 op、上界 {PAGE} ⇒ 至少要 3 页，实际 {pages} 页"
+    );
+}
+
+/// **客户端必须自己循环补齐，而不是拿一页就停**（CHG-2026-001 的消费者义务）。
+///
+/// 这条与上一条的分工：上一条验**服务端**切页与 `has_more` 如实；这一条验
+/// **客户端**真的会循环 —— 否则"分页"就从"安全上界"退化成"静默丢半份历史"。
+#[test]
+fn client_loops_until_the_backfill_is_complete() {
+    const PAGE: usize = 3;
+    let mut room = ClientRoom::with_backfill_limit("room-1", project(), PAGE);
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let seeds: Vec<draftlink_model::Op> = std::iter::once(ok(alice.set_track(video_track())))
+        .chain((0..7).map(|index| {
+            ok(alice.insert_clip(
+                clip(&format!("c{index}"), "v1", 0, 1_000_000),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ))
+        }))
+        .collect();
+    for op in &seeds {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        });
+    }
+
+    // 用一条**直连房间**的传输（不经过 wire）：本判据只关心"循环补齐"这件事，
+    // 线格式另有 `wire` / `net` 两组判据（少一层能让判据聚焦，也更快）。
+    let mut link = DirectLink { room: &mut room };
+    let mut bob = ClientSession::new("room-1", "bob", project());
+    let backfilled = bob
+        .pull_missing(&mut link)
+        .unwrap_or_else(|e| unreachable!("拉取必须成功：{e}"));
+    assert_eq!(
+        backfilled,
+        seeds.len(),
+        "客户端必须循环到补齐全部 { } 条（一次只拿一页的话会是 {PAGE} 条）",
+        seeds.len()
+    );
+    assert_eq!(bob.confirmed_ops("room-1").len(), seeds.len());
+    // 与**另一个**独立补齐的客户端对比，而不是与 alice：alice 是本端作者，
+    // 她的 op 先进 `pending`（乐观意图），只有收到服务端回声才会进"已确认状态" ——
+    // 拿她当基准会把"乐观意图与已确认状态本来就是两件事"误判成分歧（夹具错误）。
+    let mut carol = ClientSession::new("room-1", "carol", project());
+    let carol_backfilled = carol
+        .pull_missing(&mut DirectLink { room: &mut room })
+        .unwrap_or_else(|e| unreachable!("carol 拉取必须成功：{e}"));
+    assert_eq!(carol_backfilled, seeds.len());
+    assert_eq!(
+        carol.confirmed_fingerprint(),
+        bob.confirmed_fingerprint(),
+        "两个各自分页补齐的客户端必须收敛到同一状态（分页不得引入顺序依赖）"
+    );
+}
+
+/// 直接读一个房间的 `Transport`（只实现本判据要用的 `pull_ops`）。
+struct DirectLink<'a> {
+    room: &'a mut ClientRoom,
+}
+
+impl crate::transport::Transport for DirectLink<'_> {
+    fn join(
+        &mut self,
+        request: crate::message::JoinRoomRequest,
+    ) -> crate::error::SyncResult<crate::message::JoinRoomResponse> {
+        self.room.join(&request)
+    }
+
+    fn push_ops(
+        &mut self,
+        _request: crate::message::PushOpsRequest,
+    ) -> crate::error::SyncResult<crate::message::PushOpsResponse> {
+        unreachable!("本判据只用到 pull_ops")
+    }
+
+    fn pull_ops(
+        &mut self,
+        request: crate::message::PullOpsRequest,
+    ) -> crate::error::SyncResult<crate::message::PullOpsResponse> {
+        self.room.pull(&request)
+    }
+}
+
 #[test]
 fn room_membership_records_role_and_write_decision_in_audit() {
     let mut room = ClientRoom::new("room-1", project());

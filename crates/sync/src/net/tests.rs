@@ -194,6 +194,103 @@ fn two_clients_over_separate_connections_share_one_room() {
     assert!(alice.frames_received() > 0 && bob.frames_received() > 0);
 }
 
+/// **真实 socket 上"超过一页"的补发必须能补齐**（CHG-2026-001）。
+///
+/// # 为什么必须在真 socket 上再验一遍
+///
+/// 进程内的分页判据（`tests::backfill_is_paged_and_says_so`）验的是"服务端切页 +
+/// `has_more` 如实"；`wire/tests.rs` 验的是"标志过字节不变"。**两者都绿而链路仍可能断**：
+/// 真正跑起来的路径是"客户端循环 → 每次请求过 TCP → 服务端重新切页"，而
+/// `TcpTransport` 是**一问一答**的（每条连接一次请求一次响应）。分页把这个模式变成了
+/// **同一连接上的多次往返**，这正是最容易出事的地方（B-37/B-38 都是连接生命周期问题）。
+///
+/// 夹具把上界设成 **3** 条，这样十来条 op 就能造出多页 —— 判据既快又真的过了 socket。
+#[test]
+fn a_backfill_larger_than_one_page_completes_over_tcp() {
+    const PAGE: usize = 3;
+    let project = Project::empty("proj-net", "网络测试");
+    let mut room = ClientRoom::with_backfill_limit("room-net", project, PAGE);
+    // 建轨用骨架的引导 op（轨道 id 是 `track-video-1` / `track-audio-1`），
+    // 而 `clip()` 造的片段挂在 `track-video-1` 上 —— **必须对齐**，否则插入会因为
+    // "目标轨道不存在"被暂缓，于是 audit 里只有建轨那两条是 Applied，
+    // 判据会以"分页坏了"的形态失败（失败的是夹具，不是实现）。
+    let mut seeds: Vec<draftlink_model::Op> = Vec::new();
+    let bootstrap = draftlink_model::skeleton_timeline("bootstrap");
+    seeds.extend(crate::confirmed_ops_of(&bootstrap, "room-net"));
+    let mut seed = ClientSession::new("room-net", "seeder", Project::empty("proj-net", "网络测试"));
+    for index in 0..8 {
+        seeds.push(
+            seed.insert_clip(
+                clip(&format!("clip-{index}")),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            )
+            .unwrap_or_else(|e| unreachable!("插入失败：{e}")),
+        );
+    }
+    for op in &seeds {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "seeder".to_string(),
+            ops: vec![op.clone()],
+        });
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("{e}"));
+    let addr = serve(listener, room).unwrap_or_else(|e| unreachable!("{e}"));
+
+    // 新客户端：加入只拿第一页，剩下的靠**循环 pull** 补齐（都在同一条连接上）。
+    let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut session = ClientSession::new(
+        "room-net",
+        "latecomer",
+        Project::empty("proj-net", "网络测试"),
+    );
+    let joined = transport
+        .join(join_request("latecomer"))
+        .unwrap_or_else(|e| unreachable!("加入失败：{e}"));
+    assert_eq!(
+        joined.recent_ops.len(),
+        PAGE,
+        "加入只该拿一页（上界 {PAGE}）"
+    );
+    assert!(
+        joined.has_more,
+        "还有 {} 条没发 ⇒ has_more 必须为真",
+        seeds.len().saturating_sub(PAGE)
+    );
+    for op in &joined.recent_ops {
+        let _ = session.apply_remote(op);
+    }
+
+    let rest = session
+        .pull_missing(&mut transport)
+        .unwrap_or_else(|e| unreachable!("循环补齐失败：{e}"));
+    assert_eq!(
+        rest,
+        seeds.len().saturating_sub(PAGE),
+        "循环 pull 必须把剩下的 {} 条全部补齐（真实 socket 上的多次往返）",
+        seeds.len().saturating_sub(PAGE)
+    );
+    assert_eq!(session.confirmed_ops("room-net").len(), seeds.len());
+    for index in 0..8 {
+        assert!(
+            session
+                .compose()
+                .timeline
+                .clips
+                .contains_key(&format!("clip-{index}")),
+            "分页补齐之后仍然看不到 clip-{index}"
+        );
+    }
+    // 真的过了 socket（而不是走了某条进程内近路）。
+    assert!(
+        transport.frames_sent() >= 3,
+        "分页必然要多次往返（join + 至少两轮 pull），实际只发了 {} 帧",
+        transport.frames_sent()
+    );
+}
+
 /// **端到端的三端协同**：三个 `TcpTransport` 连同一个服务端，并发插入后全部收敛。
 ///
 /// 这条把 `wire_link::cluster` 的三端判据搬到**真实 socket** 上：
