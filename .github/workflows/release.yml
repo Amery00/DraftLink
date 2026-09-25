@@ -49,10 +49,10 @@ permissions:
   actions: read
 
 env:
-  RUST_VERSION: "1.83.0"
+  RUST_VERSION: "1.98.1"
   NODE_VERSION: "24.14.0"
   PNPM_VERSION: "11.8.0"
-  PROTOC_VERSION: "28.3"
+  PROTOC_VERSION: "29.6"
   # 发布必须跑全量属性例数（PR 阶段为 64）
   PROPTEST_CASES: "4096"
   PERF_REGRESSION_THRESHOLD: "5"

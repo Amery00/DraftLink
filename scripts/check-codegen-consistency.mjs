@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /**
  * check-codegen-consistency.mjs
  * ============================================================================
@@ -421,6 +421,146 @@ if (!existsSync(contractsReadmePath)) {
       "pass",
       chgFiles.length === 0 ? "阶段 0 允许为空（已确认 README.md 存在且格式可解析）" : "全部已索引",
       lines,
+    );
+  }
+}
+
+// ===========================================================================
+// [5] 工作流 env 的版本 pin：.github/workflows/*.yml + rust-toolchain.toml
+//     ↔ versions.lock.toml
+//
+//     为什么必须有这一条：`pr-gate.yml` 的注释写着「工具链版本的真值在
+//     versions.lock.toml……此处与它保持一致，不一致会被 codegen-consistency job
+//     抓出来」。**在本检查项存在之前，那句话是假的** —— 本脚本只比对
+//     `toolchain.versions.json`，从不读工作流。实测后果：三个工作流的
+//     `PROTOC_VERSION` 写着 `28.3`，而真相源早已是 `29.6`，漂了整整一个阶段
+//     没人发现（是首次真实 CI 运行才顺带暴露的）。
+//
+//     一句话：**凡是"文档声称某处会被校验"的地方，都必须真的有一条校验**，
+//     否则那句声称本身就是缺陷来源。
+// ===========================================================================
+const WORKFLOW_ENV_FIELDS = [
+  { env: "RUST_VERSION", lockPath: ["toolchain", "rust"] },
+  { env: "NODE_VERSION", lockPath: ["toolchain", "node"] },
+  { env: "PNPM_VERSION", lockPath: ["toolchain", "pnpm"] },
+  { env: "PROTOC_VERSION", lockPath: ["codegen", "protoc"] },
+];
+const workflowsDir = join(REPO_ROOT, ".github", "workflows");
+if (lock) {
+  const pinProblems = [];
+  const pinLines = [];
+
+  // ① 三个工作流的 env 块
+  const wfFiles = existsSync(workflowsDir)
+    ? readdirSync(workflowsDir)
+        .filter((n) => /\.ya?ml$/i.test(n))
+        .sort()
+    : [];
+  for (const f of wfFiles) {
+    const text = stripBom(readFileSync(join(workflowsDir, f), "utf8"));
+    for (const field of WORKFLOW_ENV_FIELDS) {
+      const m = text.match(new RegExp(`^[ \\t]*${field.env}[ \\t]*:[ \\t]*"([^"]*)"`, "m"));
+      if (!m) continue;
+      const expected = lock[field.lockPath[0]]?.[field.lockPath[1]];
+      if (expected === undefined) continue;
+      const declared = m[1];
+      if (normalizeVersion(declared) !== normalizeVersion(String(expected))) {
+        pinProblems.push(`${f}: ${field.env}="${declared}" 与 versions.lock.toml 的 ${expected} 不一致`);
+        pinLines.push(`  ✗ ${f.padEnd(20)} ${field.env.padEnd(15)} ${declared.padEnd(9)} ≠ lock ${expected}`);
+      } else {
+        pinLines.push(`  ✓ ${f.padEnd(20)} ${field.env.padEnd(15)} ${declared}`);
+      }
+    }
+  }
+
+  // ② rust-toolchain.toml 的 channel（第四处 pin：它决定"在仓库目录里裸跑 cargo"用哪个版本）
+  const toolchainToml = readText("rust-toolchain.toml");
+  if (toolchainToml) {
+    const m = toolchainToml.match(/^[ \t]*channel[ \t]*=[ \t]*"([^"]*)"/m);
+    const expected = lock.toolchain?.rust;
+    if (m && expected !== undefined) {
+      if (normalizeVersion(m[1]) !== normalizeVersion(String(expected))) {
+        pinProblems.push(`rust-toolchain.toml: channel="${m[1]}" 与 versions.lock.toml 的 ${expected} 不一致`);
+        pinLines.push(`  ✗ rust-toolchain.toml   channel         ${m[1].padEnd(9)} ≠ lock ${expected}`);
+      } else {
+        pinLines.push(`  ✓ rust-toolchain.toml   channel         ${m[1]}`);
+      }
+    }
+  }
+
+  if (pinProblems.length === 0) {
+    record(
+      "[5] 工作流/工具链 pin ↔ 版本真相源",
+      ".github/workflows/*.yml 的 env + rust-toolchain.toml ↔ versions.lock.toml",
+      "pass",
+      `三个工作流的 4 个版本 env + rust-toolchain.toml 的 channel 全部与真相源一致`,
+      pinLines,
+    );
+  } else {
+    record(
+      "[5] 工作流/工具链 pin ↔ 版本真相源",
+      ".github/workflows/*.yml 的 env + rust-toolchain.toml ↔ versions.lock.toml",
+      "fail",
+      `${pinProblems.length} 处漂移：${pinProblems.join("；")}`,
+      [
+        ...pinLines,
+        "修法：以 versions.lock.toml 为唯一真相源，同步三个工作流的 env 与 rust-toolchain.toml；",
+        "      版本级改动需要 ADR（docs/adr/）—— 例：ADR-0007（Rust 1.83.0 → 1.98.1）。",
+      ],
+    );
+  }
+}
+
+// ===========================================================================
+// [6] ADR 索引：docs/adr/NNNN-*.md ⊆ docs/adr/README.md 的索引表
+//
+//     为什么要有这一条：`docs/adr/README.md` 自己写着「新增 ADR 时必须同步更新本表，
+//     否则视为 PR 不完整」。实测：**0002–0006 五条 ADR 全都没登记**（表里只有 0001）。
+//     又是"规则存在、机制不存在"。
+//
+//     不做的事：不校验状态与日期字段的准确性（那需要解析每家 ADR 的自由格式，
+//     收益低而误报多）。只守一件事：**每条 ADR 都在索引里出现过**。
+// ===========================================================================
+const adrDir = join(REPO_ROOT, "docs", "adr");
+const adrReadmePath = join(adrDir, "README.md");
+if (!existsSync(adrReadmePath)) {
+  record(
+    "[6] ADR 索引",
+    "docs/adr/README.md",
+    "fail",
+    "缺少 docs/adr/README.md —— ADR 没有索引页（无法回答「我们做过哪些决策」）",
+  );
+} else {
+  const adrReadme = stripBom(readFileSync(adrReadmePath, "utf8"));
+  const adrFiles = existsSync(adrDir)
+    ? readdirSync(adrDir)
+        .filter((n) => /^\d{4}-.+\.md$/.test(n) && !n.startsWith("0000-"))
+        .sort()
+    : [];
+  const adrLines = [];
+  const adrMissing = [];
+  for (const f of adrFiles) {
+    const id = f.slice(0, 4);
+    // 索引里可以是 `[0007](0007-....md)` 或裸编号，两种写法都接受。
+    const indexed = adrReadme.includes(f) || adrReadme.includes(`[${id}]`) || adrReadme.includes(`| ${id} `);
+    if (!indexed) adrMissing.push(f);
+    adrLines.push(`  ${indexed ? "✓" : "✗"} ${f}${indexed ? "" : "   ← 未索引！"}`);
+  }
+  if (adrMissing.length > 0) {
+    record(
+      "[6] ADR 索引",
+      "docs/adr/NNNN-*.md ⊆ docs/adr/README.md 索引",
+      "fail",
+      `${adrMissing.length} 条 ADR 未登记：${adrMissing.join(", ")}`,
+      [...adrLines, "修法：在 docs/adr/README.md §8 的索引表里补行（编号 / 标题 / 状态 / 日期）。"],
+    );
+  } else {
+    record(
+      "[6] ADR 索引",
+      "docs/adr/NNNN-*.md ⊆ docs/adr/README.md 索引",
+      "pass",
+      `${adrFiles.length} 条 ADR 全部已登记`,
+      adrLines,
     );
   }
 }

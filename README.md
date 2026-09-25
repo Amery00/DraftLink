@@ -70,7 +70,7 @@ DraftLink 的内核只有一份工程模型（`crates/model`）：客户端、�
 
 ### 2. 搭环境（工具链第一天就锁死）
 
-工具链版本的**唯一真相源**是 [`versions.lock.toml`](versions.lock.toml)（Rust 1.83.0 / Node 24.14.0 / pnpm 11.8.0 / protoc 28.3 / FFmpeg 7.1）。
+工具链版本的**唯一真相源**是 [`versions.lock.toml`](versions.lock.toml)（Rust 1.98.1 / Node 24.14.0 / pnpm 11.8.0 / protoc 29.6 / FFmpeg 7.1）。
 
 ```powershell
 # 先看会做什么（不改任何东西）

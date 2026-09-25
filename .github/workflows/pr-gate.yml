@@ -52,10 +52,10 @@ permissions:
 env:
   # 工具链版本的真值在 versions.lock.toml（手册 §1.2 唯一版本真相源）；
   # 此处与它保持一致，不一致会被 codegen-consistency job 抓出来。
-  RUST_VERSION: "1.83.0"
+  RUST_VERSION: "1.98.1"
   NODE_VERSION: "24.14.0"
   PNPM_VERSION: "11.8.0"
-  PROTOC_VERSION: "28.3"
+  PROTOC_VERSION: "29.6"
   # L2 属性测试在 PR 阶段限时/限例数（§4.1「L2 属性（限时）」）
   PROPTEST_CASES: "64"
   CARGO_TERM_COLOR: always

@@ -92,7 +92,7 @@ evidence-D0-0.1.0-20260115-1430-zhang.zip
   "projection_version": "0.0.0",
   "os": "Windows 11 23H2 (26100.2314)",
   "deployment": "pilot",
-  "toolchain": { "rust": "1.83.0", "node": "24.14.0", "protoc": "28.3", "ffmpeg": "7.1" }
+  "toolchain": { "rust": "1.98.1", "node": "24.14.0", "protoc": "29.6", "ffmpeg": "7.1" }
 }
 ```
 

@@ -107,5 +107,18 @@ docs/adr/NNNN-<kebab-case-短标题>.md
 | 编号 | 标题 | 状态 | 日期 |
 |---|---|---|---|
 | [0001](0001-record-architecture-decisions.md) | 用 ADR 记录架构决策 | accepted | 2026-01-01 |
+| [0002](0002-sequence-vs-timed-track-truth.md) | 序列型轨道以「顺序」为真相，时间型轨道以「位置」为真相 | accepted | 阶段 0 |
+| [0003](0003-projector-must-not-compute-time.md) | 投影器不许自己算时间 | accepted | 阶段 0 |
+| [0004](0004-codegen-committed-and-verified.md) | proto 生成物入仓，并由 CI 校验一致性 | accepted | 阶段 0 |
+| [0005](0005-ordered-containers-only.md) | 状态容器一律用 BTreeMap / BTreeSet，禁止 HashMap / HashSet | accepted | 阶段 0 |
+| [0006](0006-rational-time-no-float.md) | 时间量用有理数，全项目禁止浮点时间运算 | accepted | 阶段 0 |
+| [0007](0007-rust-toolchain-1-98-for-edition2024.md) | Rust 工具链从 1.83.0 提到 1.98.1（依赖图已要求 edition2024） | accepted | 2026-09-25 |
 
 > 新增 ADR 时必须同步更新本表，否则视为 PR 不完整。
+>
+> **这条规则现在由机器守着**：`node scripts/check-codegen-consistency.mjs` 的检查项 **[6]**
+> 会列出任何"存在但未登记"的 ADR 并让退出码变 1。加这条检查的原因很直接 ——
+> 本表此前只有 0001，而 0002–0006 五条 ADR 全都存在且都没登记：
+> **一句没人检查的规则，等于没有规则**。同样地，检查项 **[5]** 守着三个工作流的
+> 版本 env 与 `rust-toolchain.toml`（`pr-gate.yml` 早就声称"不一致会被抓出来"，
+> 而当时没有任何代码在读它）。

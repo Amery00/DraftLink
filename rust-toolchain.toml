@@ -1,7 +1,7 @@
 # 手册 §1.2：Rust 工具链第一天锁死，三端（客户端 / 服务端 / SimClient）构建一致。
 # 升级必须走 ADR（docs/adr/），并同步更新 CI 与自托管 Runner 镜像。
 [toolchain]
-channel = "1.83.0"
+channel = "1.98.1"
 components = ["rustfmt", "clippy", "rust-src"]
 targets = [
   "x86_64-pc-windows-msvc",

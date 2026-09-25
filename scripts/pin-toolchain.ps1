@@ -7,10 +7,10 @@
     to exactly the toolchain versions declared in versions.lock.toml, and verifies each one.
 
     Pinned items (the single source of truth is versions.lock.toml at the repo root):
-        Rust      1.83.0     rustup toolchain install 1.83.0 (components rustfmt/clippy/rust-src)
+        Rust      1.98.1     rustup toolchain install 1.98.1 (--component rustfmt --component clippy --component rust-src)
         Node      24.14.0    via fnm / nvm / winget, whichever is available; matches .node-version
         pnpm      11.8.0     corepack prepare pnpm@11.8.0 --activate (preferred), else npm -g
-        protoc    28.3       fixed archive pulled from the private artifact registry
+        protoc    29.6       fixed archive pulled from the private artifact registry
                              (never a package-manager "latest")
         FFmpeg    7.1        NEVER downloaded from a distribution: only a SELF-BUILT LGPL
                              build pulled from the private artifact registry.
@@ -379,7 +379,7 @@ elseif ($script:SkipVerify) {
         ("run: powershell -ExecutionPolicy Bypass -File scripts/pin-toolchain.ps1 ; if rustup itself is missing, install it from https://rustup.rs first")
 }
 elseif ($script:DryRun) {
-    Write-WouldRun ("rustup toolchain install " + $ver.rust + " --profile minimal --component rustfmt clippy rust-src")
+    Write-WouldRun ("rustup toolchain install " + $ver.rust + " --profile minimal --component rustfmt --component clippy --component rust-src")
     Add-Result "rust" "would-change" ($L.wouldRun + " " + $ver.rust)
 }
 else {
@@ -390,7 +390,9 @@ else {
     }
     else {
         Write-Info ("rustup toolchain install " + $ver.rust + " ...")
-        $r = Invoke-External "rustup" @("toolchain", "install", $ver.rust, "--profile", "minimal", "--component", "rustfmt", "clippy", "rust-src")
+        # 组件必须**逐个**给出：--component rustfmt clippy rust-src 会让 rustup 把 clippy / rust-src 当成额外的**工具链名**，报 invalid toolchain name: 'clippy'。
+        # 这条命令此前从未在真实环境跑过（G-15），是照搬 rustup 文档写的 —— 实测（本机 1.98.1 安装）当场复现了该错误。
+        $r = Invoke-External "rustup" @("toolchain", "install", $ver.rust, "--profile", "minimal", "--component", "rustfmt", "--component", "clippy", "--component", "rust-src")
         if ($r.ExitCode -ne 0) {
             Fail-Step "rust" $stepRust ("rustup install failed (exit " + $r.ExitCode + "): " + $r.Output) `
                 "check network / internal mirror reachability; confirm RUSTUP_DIST_SERVER points at the org mirror"
