@@ -47,7 +47,7 @@ Rust（prost/tonic）、TypeScript（UI 类型）、以及人读的契约文档�
 - `proto/gen` 的 diff 出现在 PR 里，评审者能一眼看到"协议真的变了"，而不是去翻生成器。
 - 生成物会在多处仓库里产生噪音 diff —— 这是**刻意的代价**：噪音换来的是"协议变更必须显式"。
 - 触碰 `proto/`（或 model 字段、投影映射规则）的 PR **必须**附带
-  `docs/contracts/CHG-*.md` 变更单，由 CI 强制检查（`.github/workflows/contract-change`）。
+  `docs/contracts/CHG-*.md` 变更单，由 CI 强制检查（`.github/workflows/contract-change.yml`）。
 
 ## 被否决的替代方案
 

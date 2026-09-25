@@ -5,6 +5,7 @@
 #
 # 门禁内容（严格对齐 §4.1「PR」行）：
 #   L1 单元 + L2 属性（限时）+ L3 时序回放 + 三端构建 + 生成物一致性校验
+#   + 文档引用一致性（G-31）
 #
 # ⏱ 总预算 **< 15 分钟**（§4.1 时长预算）。
 #   **超时即视为流程缺陷，必须优化** —— 不是"慢"，是缺陷。
@@ -15,6 +16,7 @@
 # 📌 与 scripts/ 的对应关系（不要引用不存在的脚本）：
 #   · scripts/check-codegen-consistency.mjs  ← codegen-consistency / pr-policy
 #   · scripts/check-pr-template.mjs          ← pr-policy
+#   · scripts/check-doc-links.mjs            ← docs-links
 #   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
 #     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
 #
@@ -25,6 +27,10 @@
 #   · G-13：tests/timeline-scenarios/scenarios/ 为空 → test-l3 会以"用例库为空"失败。
 #           这是**故意设计**：空用例库不允许被当作通过（§4.2 规则 4 测试必须可复现）。
 #   · G-09：尚无 Cargo.lock → 不使用 --locked；补入仓后应逐步加上以固定依赖版本。
+#
+# ✅ 本机可验证性：docs-links 只依赖 node（不碰网络、不碰工具链），已在本地真实跑到
+#    PASS（34 个 Markdown / 567 条引用）。其余 job 在本机跑不了的原因见 G-10 / G-32 ——
+#    "CI 里有这条"与"这条真的能跑"是两件事，能本地跑的那条就本地跑。
 # ============================================================================
 
 name: PR 门禁
@@ -402,3 +408,27 @@ jobs:
 
       - name: 生成物一致性（不带 --require-gen 的快速档）
         run: node scripts/check-codegen-consistency.mjs
+
+  # --------------------------------------------------------------------------
+  # 9) docs-links：每一条指向本地文件的相对引用都必须存在（G-31 的机械化）
+  # --------------------------------------------------------------------------
+  docs-links:
+    name: docs-links（文档引用一致性）
+    runs-on: ubuntu-22.04
+    # 纯文本扫描，没有编译没有网络 —— 给它 5 分钟不是预算，是"如果超了就是缺陷"
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装固定版本 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 文档引用一致性校验
+        # 为什么这是门禁而不是"文档洁癖"：一份**被引用却不存在**的文档，
+        # 读者会以为"文档丢了"，而不是"还没写" —— 前者让人去找，后者让人去写。
+        # 第一版脚本只查 `[x](path)` 形式的链接，结果一条悬空引用都没查到，
+        # 而 G-31 说的那两处恰好全在反引号里：查了个寂寞。现在两类都查。
+        # 只判"目标是否存在"；不查 #锚点、不查 http 可达性（理由见脚本头部注释）。
+        run: node scripts/check-doc-links.mjs

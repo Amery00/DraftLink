@@ -118,7 +118,7 @@
 | **投影出口**（`export_draft`） | **已实现（B0）**：把合成视图投影成剪映草稿并**原子写**到 `draft_content.json`；素材映射缺失**报错并点名片段**（绝不"跳过片段然后说导出成功"）；提示与版本戳原样回流。**仍未做**：真实草稿目录探测与真实剪映打开验证（VS-05/G-11） |
 | `tauri` / `tauri-build` 依赖 | **已引入（B0）**：`tauri` v2.11.6，**只开 `wry` 特性**（不引 tray/protocol-asset/native-tls —— 依赖面越窄，三端构建越稳） |
 | Tauri 窗口与 IPC 管道接线 | **已完成（B0，关闭 G-41）**：`build.rs` 运行 `tauri_build::build()`；`main.rs` 用 `tauri::Builder` + `manage(Mutex<ShellState>)` + `draftlink_ipc_handler!()`；**21 条命令**全部注册。实测 `cargo build` 产出 14.2 MB 可执行文件 |
-| 应用图标 | **占位图**（`src/bin/gen_icons.rs` 生成的合法 32×32 ICO）。真图标待设计交付（G-49） |
+| 应用图标 | **占位图**（`apps/desktop/src-tauri/src/bin/gen_icons.rs` 生成的合法 32×32 ICO）。真图标待设计交付（G-49） |
 | **窗口的人工验证** | **未做**（G-48）：二进制能构建，但**没有人在真实窗口里点过** —— "窗口能开""`invoke` 拿得到数据""事件到达前端"这三件事还没有证据 |
 | 与 `packages/ui` 的联调 | **未做**（UI 侧已能渲染 demo 工程 + 单测） |
 | 预览合成（WS3） | B2 阶段 |

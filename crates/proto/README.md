@@ -28,7 +28,7 @@ cargo build -p draftlink-proto --features codegen
 生成后：
 
 1. 把 `src/lib.rs` 里 `GENERATED` 改成 `true`，并打开 `pub mod v1 { include!(...) }`；
-2. 生成 TS 类型到 `packages/ui/src/model/generated/`（阶段 0 手写，正式方案见手册 §1.2）；
+2. 生成 TS 类型到 `packages/ui/src/model/`（阶段 0 手写，尚无 `generated/` 子目录；正式方案见手册 §1.2）；
 3. 跑 `node scripts/check-codegen-consistency.mjs` 确认三者一致；
 4. 若本次改动触碰了字段/op 类型/投影映射规则 → **必须先有 `docs/contracts/CHG-*.md` 变更单**（§3）。
 

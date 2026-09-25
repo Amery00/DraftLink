@@ -97,6 +97,7 @@ pnpm -r test
 
 # ---------- 一致性与可复现性 ----------
 node scripts/check-codegen-consistency.mjs                   # 版本 + 生成物 + 契约文档索引
+node scripts/check-doc-links.mjs                             # 文档相对引用全部存在（G-31）
 node scripts/verify-provenance.mjs --selftest                # 投影记录格式校验（自检样例）
 
 # ---------- 工具链环境（换机器/首次开工） ----------

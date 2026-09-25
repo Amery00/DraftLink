@@ -53,6 +53,7 @@ DraftLink 的内核只有一份工程模型（`crates/model`）：客户端、�
 | `docs/adr/` | 架构决策记录 | 文档 |
 | `docs/contracts/` | 契约文档与变更单 | 文档 |
 | `docs/process/` | 流程落地清单（日常循环、分级、取证、发布、已知缺口） | 文档 |
+| `docs/postmortems/` | D0 复盘报告归档位（**唯一**归档处；未登记 = 未归档） | 文档 |
 | `scripts/` | 工具链固定与一致性校验脚本 | Node/PowerShell |
 
 > ⚠️ 上表是**目标结构**。阶段 0 的真实状态以
@@ -97,6 +98,7 @@ cargo test --workspace --lib --bins                          # L1 单元
 $env:PROPTEST_CASES=64; cargo test --workspace --test proptest # L2 属性（快档）
 pnpm -r typecheck; pnpm -r test                               # TS
 node scripts/check-codegen-consistency.mjs                    # 生成物/版本一致性
+node scripts/check-doc-links.mjs                              # 文档相对引用全部存在（G-31）
 ```
 
 ### 5. 提 PR
@@ -146,7 +148,7 @@ node scripts/check-codegen-consistency.mjs                    # 生成物/版本
 | 仓库治理（CODEOWNERS / PR / issue / ADR / 契约变更单模板） | `packages/ui` 未跑 typecheck/test（无依赖无网络）（G-04） |
 | CI/CD 四条流水线定义 | 流水线**未在真实 GitHub 环境运行过**（G-10）；自托管 GPU Runner 不存在（G-11） |
 | 一致性校验脚本（真实可跑，退出码 0/1/2 已验证） | `crates/media` 代理/波形/缩略图未实现（G-06）；`crates/server` 仅内存实现（G-07） |
-| 流程文档（日常循环 / 分级 / 取证 / 发布 / 缺口） | `Cargo.toml` 声明的 `crates/proto`（空目录、无 manifest）与 `apps/desktop/src-tauri` 尚不存在 → `cargo` 无法运行（G-08）；`pnpm-workspace.yaml` 引用的 `apps/desktop/web` 不存在（G-24） |
+| 流程文档（日常循环 / 分级 / 取证 / 发布 / 缺口） | `Cargo.toml` 声明的 `crates/proto`（空目录、无 manifest）与 `apps/desktop/src-tauri` 尚不存在 → `cargo` 无法运行（G-08）；`pnpm-workspace.yaml` 引用的前端目录不存在（`apps/desktop/` 下并无 `web/`）（G-24） |
 
 **判据口径**：阶段 0 的完成标志不是"文档写完"，而是**纵切骨架跑通并被 CI 覆盖**
 （一个空时间线 + 两个客户端能实时同步"移动一个片段"）。
