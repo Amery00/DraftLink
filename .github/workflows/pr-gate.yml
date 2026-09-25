@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -124,7 +124,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -160,7 +160,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -213,7 +213,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -264,7 +264,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装固定版本 Node
         uses: actions/setup-node@v4
@@ -314,7 +314,7 @@ jobs:
       matrix:
         os: [windows-2022, macos-14, ubuntu-22.04]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -369,7 +369,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装固定版本 Node
         uses: actions/setup-node@v4
@@ -414,7 +414,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装固定版本 Node
         uses: actions/setup-node@v4
@@ -441,7 +441,7 @@ jobs:
     # 纯文本扫描，没有编译没有网络 —— 给它 5 分钟不是预算，是"如果超了就是缺陷"
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装固定版本 Node
         uses: actions/setup-node@v4

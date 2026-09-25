@@ -72,7 +72,7 @@ jobs:
       model_version: ${{ steps.v.outputs.model_version }}
       projection_version: ${{ steps.v.outputs.projection_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -114,7 +114,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v4
@@ -154,7 +154,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -170,7 +170,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -198,7 +198,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -230,7 +230,7 @@ jobs:
     runs-on: [self-hosted, windows, gpu]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -269,7 +269,7 @@ jobs:
     runs-on: [self-hosted, windows, gpu]
     timeout-minutes: 540
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -319,7 +319,7 @@ jobs:
     runs-on: ${{ matrix.runner_labels }}
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -369,7 +369,7 @@ jobs:
     runs-on: ${{ matrix.runner_labels }}
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
         if: runner.os == 'Linux'
         uses: ./.github/actions/tauri-linux-deps
@@ -450,7 +450,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 下载全部已构建产物
         uses: actions/download-artifact@v4
@@ -492,7 +492,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 下载投影回归报告
         uses: actions/download-artifact@v4
         with:
@@ -533,7 +533,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: 生成变更日志草稿（面向用户语言）
@@ -581,7 +581,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 核对回滚预案（清单 1.5）
         run: |
           set -euo pipefail
@@ -639,7 +639,7 @@ jobs:
       url: https://github.com/${{ github.repository }}/releases
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 发布前逐条核对清单（缺一不发）
         run: |
