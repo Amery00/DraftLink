@@ -24,7 +24,7 @@
 //! | `wall_clock_seen_ms` | ✅（仅记录/审计，**不参与顺序**） |
 //! | `version_vector.<actor>.lamport` | ✅（该副本观测到的该 actor 最大 lamport） |
 //! | `all_replicas_equal` | ✅（各副本 + 服务端的状态指纹逐字节相等） |
-//! | `pending_intents` / `acked_intents` / `rejected_intents` | ⚠️ **部分**（见下方 G-57：取值来自真实的 `ClientSession`，但本人的 op 在交付阶段就走"服务端回声"路径被确认了，因此对**服务端裁决**这一层仍然失明） |
+//! | `pending_intents` / `acked_intents` / `rejected_intents` | ✅（**只认服务端的回复**：接受 → `acknowledge`；带回了拒绝原因 → `refuse_intent`；两者都没有 → 留在 pending。G-57 后半已修好，`S2-06` 因此会红） |
 //! | `offline_ops_created` / `offline_ops_merged` | ✅（来自 [`ClientSession`] 的离线记账） |
 //!
 //! **判定表已全部实现**（B0 收尾）。曾经未实现的那五项依赖 `draftlink-sync` 的
@@ -1065,6 +1065,10 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
     // 它与 `accepted_keys` **不是**同一个集合，而这个区别恰好是 B-44 的形状：
     // 一条 op 可以被"接受"（客户端据此清掉待确认）却不"生效"（对状态无贡献）。
     let mut served_keys: BTreeSet<OpKey> = BTreeSet::new();
+    // 服务端**首轮就判为 Rejected** 的那些实例：它们**必须**带回一条修复项
+    //（「拒绝必须可见」，§1.2）。这不是判据本身，而是内核不变量在驱动侧的检查点 ——
+    // 少了它，"被拒绝却没有原因"这件事会伪装成"夹具没找到原因"。
+    let mut must_have_notice: BTreeSet<OpKey> = BTreeSet::new();
     let mut server_repairs: Vec<draftlink_model::RepairNotice> = Vec::new();
     {
         let stat = stats
@@ -1113,6 +1117,9 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                     if status == OpStatus::Duplicate {
                         stat.duplicates_skipped = stat.duplicates_skipped.saturating_add(1);
                     }
+                    if status == OpStatus::Rejected {
+                        must_have_notice.insert(key.clone());
+                    }
                 } else if status == OpStatus::Applied {
                     // 重试之后真的生效了：把首轮的"被暂缓"升级成"生效" ——
                     // 服务端确实应用了它，只是晚了一步。
@@ -1155,43 +1162,45 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                 ))
             })?;
             // 本地创建的 op（`actor == 本副本`）走**乐观意图**路径：
-            // 先记来源（在线/离线），再由服务端确认把它从 pending 摘掉。
+            // 先记来源（在线/离线），状态照旧逐条回放。
             // 远端 op 走"服务端回声"路径：直接并入已确认状态。
             //
-            // ⚠️ **这里仍是 L3 对服务端裁决失明的最后一环**（G-57 的剩余部分）。
-            // `ClientSession::apply_remote` 的语义是"服务端已确认"，它会**无条件**
-            // 把该 op 从待确认队列里摘掉。于是本人那条 op 在交付阶段就被"自己确认"了
-            //（B-24 的同一条纪律），`pending_intents` 随之为 0 —— 无论服务端回复了什么。
+            // ⚠️ **本人的 op 不走 `apply_remote`**（G-57 的后半，本轮修好）。
+            // `ClientSession::apply_remote` 的语义是"服务端已确认"：它会**无条件**
+            // 把该 op 从待确认队列里摘掉并记一笔 `acked`。于是本地编辑自己把自己
+            // 确认了（B-24 的同一条纪律），`pending_intents` 恒为 0 —— 无论服务端
+            // 回复了什么，`S2-06`（LWW 败者）与 B-44 那一类缺陷在 L3 里都看不出来。
             //
-            // 本轮试过把这一条改成"只在服务端回复已接受时才回声"，结果把**拒绝**路径
-            // 打坏了：被拒绝的 op 也拿不到回声，于是它既不在 pending 也不在 rejected
-            //（S1-07 当场判红）。正确做法是**把"状态回放"与"意图记账"分开**：
-            // 状态照旧逐条回放（这是 L3 判"收敛与到达顺序无关"的基础），
-            // 而意图记账只认服务端的回复（接受 → acknowledge；有拒绝原因 →
-            // remember_rejection；两者都没有 → 留在 pending）。
-            if instance.actor == *actor {
+            // 现在把两件事**分开**：
+            // - **状态回放**：`session.confirmed.apply(..)` —— 与远端 op 走同一条
+            //   内核路径、按 `delivery` 给的到达顺序，这是 L3 判"收敛与到达顺序无关"
+            //   的基础（少一次回放，那条判据就失去意义）；
+            // - **意图记账**：只认服务端的**回复**（下面那段 partition）。
+            let status = if instance.actor == *actor {
                 let offline = connectivity
                     .get(instance_id.as_str())
                     .copied()
                     .unwrap_or(instance.offline);
                 session.set_connected(!offline);
                 session.queue(instance.op.clone());
-            }
-            let outcome = session.apply_remote(&instance.op);
-            match outcome.status {
+                session.confirmed.apply(&instance.op).status
+            } else {
+                session.apply_remote(&instance.op).status
+            };
+            match status {
                 OpStatus::Applied => stat.applied_ops = stat.applied_ops.saturating_add(1),
                 OpStatus::Duplicate => {
                     stat.duplicates_skipped = stat.duplicates_skipped.saturating_add(1);
                 }
                 OpStatus::Rejected => stat.deferred = stat.deferred.saturating_add(1),
             }
-            stat.outcomes.insert(instance_id.clone(), outcome.status);
+            stat.outcomes.insert(instance_id.clone(), status);
             if let Some(ms) = instance.wall_clock_ms {
                 stat.wall_clock_seen_ms = stat.wall_clock_seen_ms.max(ms);
             }
             // 插入生效**当场**记下该片段解析到的锚点（见 `ReplicaStats::anchor_trace`）。
             // 必须在 apply 之后、下一条 op 之前取：回收窗口只会关闭，事后取不到。
-            if outcome.status == OpStatus::Applied {
+            if status == OpStatus::Applied {
                 if let Operation::InsertClip(ins) = &instance.op.kind {
                     let clip_id = ins.clip.clip_id.clone();
                     for (id, info) in draftlink_model::resolve_track_anchors(
@@ -1226,18 +1235,34 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
             session.acknowledge(&accepted_ids);
         }
         for op in refused_ops {
-            let Some(notice) = server_repairs
+            let notice = server_repairs
                 .iter()
                 .find(|notice| notice.op_id == op.id)
-                .cloned()
-            else {
-                return Err(schema_err(format!(
-                    "服务端没有接受 {actor} 的 op（{} seq {}），却没有给出任何修复项 —— \
-                     「拒绝必须可见」（§1.2）被破坏",
-                    op.id.clock.actor, op.id.clock.seq
-                )));
-            };
-            session.remember_rejection(op, notice);
+                .cloned();
+            match notice {
+                Some(notice) => {
+                    // 真被拒绝了（内核给了原因）⇒ 移出待确认队列并记下可见原因。
+                    // 走会话的**唯一**拒绝记账路径。
+                    let _ = session.refuse_intent(&op, notice);
+                }
+                None => {
+                    // **没有原因**：服务端既没接受、也没说为什么。
+                    //
+                    // 这正是 B-44 的症状，而它在客户端侧的表现就是**留在待确认队列里**
+                    //（客户端只能重试；"没被接受"与"还没送到"它分不出来）。
+                    // 因此这里**故意什么都不做** —— 让 `pending_intents` 如实报出来。
+                    //
+                    // 唯一的例外是"内核明明判了 Rejected 却没给原因"：那是
+                    // 「拒绝必须可见」被破坏，属于缺陷而不是待确认状态。
+                    if must_have_notice.contains(&op.key()) {
+                        return Err(schema_err(format!(
+                            "服务端把 {actor} 的 op（{} seq {}）判为 Rejected，\
+                             却没有给出任何修复项 —— 「拒绝必须可见」（§1.2）被破坏",
+                            op.id.clock.actor, op.id.clock.seq
+                        )));
+                    }
+                }
+            }
         }
         // 补回服务端上那些本副本尚未见到的 op（"只补发缺失"）。
         //

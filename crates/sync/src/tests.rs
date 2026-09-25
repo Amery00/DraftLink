@@ -883,6 +883,76 @@ fn a_new_op_whose_effect_was_already_done_is_still_accepted() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// 拒绝记账：唯一一条路径（`refuse_intent`，B-40 的同一条纪律）
+// ---------------------------------------------------------------------------
+
+/// **一条意图被拒绝：移出待确认队列 + 记下可见原因，两步一次做完**。
+///
+/// # 这条判据守的是什么
+///
+/// 线格式的推送响应只有 `{ accepted, repairs }` —— 客户端能直接知道"哪些被接受"，
+/// 而"哪些被拒绝"只能从**没出现在 `accepted` 里、却带回了修复项**推出来。
+/// 于是"拒绝"在客户端侧必然是两步。早先这两步散在调用点（外壳自己
+/// `pending.retain(..)` 再 `remember_rejection(..)`），而**散开的记账迟早会漏一半**
+/// —— B-40 就是这么来的：外壳直接 `rejected.push(..)`，绕过累计计数，
+/// `sync_status().rejected` 恒为 0 而明细里有记录。
+///
+/// 这条判据把"两步必须一起发生"钉死：**只做其中一步**（只摘队列、或只记原因）
+/// 都会被它判出来。
+#[test]
+fn refusing_an_intent_removes_it_from_pending_and_records_the_reason_in_one_step() {
+    let (mut alice, _room) = session_and_room("alice");
+
+    // 造一条待确认意图（在线编辑 → 进 pending）。
+    let op = ok(alice.insert_clip(
+        clip("c-refused", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    assert_eq!(alice.stats().pending, 1, "编排：它应当在待确认队列里");
+    assert_eq!(alice.stats().rejected, 0);
+
+    let removed = alice.refuse_intent(&op, rejection_notice(&op));
+    assert!(removed, "它本来就在待确认队列里，应当报告摘掉了");
+    assert_eq!(
+        alice.stats().pending,
+        0,
+        "被拒绝的意图**必须**离开待确认队列 —— 否则它会永远显示成「改了没生效」（阻塞）"
+    );
+    assert_eq!(
+        alice.stats().rejected,
+        1,
+        "被拒绝的意图必须计入累计拒绝数 —— 少了它，界面上就只剩明细而没有总数（B-40）"
+    );
+    assert_eq!(
+        alice.rejected.first().map(|(_, n)| n.rule.as_str()),
+        Some("undo_actor_mismatch"),
+        "明细里必须留下**内核给的那条**原因，而不是调用点自己编的一句话"
+    );
+
+    // 幂等：再拒一次同一条，不该凭空多出一条待确认意图要摘。
+    let again = alice.refuse_intent(&op, rejection_notice(&op));
+    assert!(!again, "同一条已经不在队列里，第二次应当报告「没摘到」");
+    assert_eq!(alice.stats().pending, 0, "重复拒绝不得改变待确认数");
+    assert_eq!(
+        alice.stats().rejected,
+        2,
+        "但累计拒绝数仍然递增 —— 服务端确实又裁决了一次（口径是「被拒了几次」）"
+    );
+}
+
+/// 内核会给出的那条拒绝原因（规则名不变，因为它已经登记进 `README` §1.7）。
+fn rejection_notice(op: &draftlink_model::Op) -> draftlink_model::RepairNotice {
+    draftlink_model::RepairNotice::with_diff(
+        op.id.clone(),
+        "undo_actor_mismatch",
+        "撤销只能作用于本人的操作，已忽略",
+        op.kind_name().to_string(),
+        "rejected",
+    )
+}
+
 /// 解开会话编辑的 `SyncResult`：测试里失败就该立刻炸，且要带上原因。
 fn ok(op: crate::error::SyncResult<draftlink_model::Op>) -> draftlink_model::Op {
     op.unwrap_or_else(|e| unreachable!("会话编辑不该失败：{e}"))

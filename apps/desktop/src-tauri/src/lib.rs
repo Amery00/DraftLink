@@ -460,9 +460,6 @@ impl ShellState {
 
         if outcome.status == draftlink_model::OpStatus::Rejected {
             // 永远不可能生效的编辑必须立刻移出待确认队列，并留下可见原因。
-            self.session
-                .pending
-                .retain(|item| item.intent.op.key() != key);
             let reason = outcome
                 .repairs
                 .first()
@@ -477,11 +474,11 @@ impl ShellState {
                     "rejected",
                 )
             });
-            // 走会话的**唯一**记账路径：它会同时递增累计计数并裁剪明细。
-            // 早先这里直接 `session.rejected.push(..)`，绕过了计数 ——
-            // 结果是 `sync_status().rejected` 恒为 0（而明细里有记录），
-            // 外壳单测当场判红。见 `ClientSession::remember_rejection`。
-            self.session.remember_rejection(op.clone(), notice);
+            // 走会话的**唯一**拒绝记账路径：它一次做完"移出待确认队列 + 记下可见原因"。
+            // 早先这里是两处手写步骤（`pending.retain(..)` 之后自己 push 明细），
+            // 结果绕过了累计计数 —— `sync_status().rejected` 恒为 0，而明细里有记录，
+            // 外壳单测当场判红。见 `ClientSession::refuse_intent` 与 B-40。
+            let _ = self.session.refuse_intent(op, notice);
             return Err(ShellError::Rejected { reason });
         }
 

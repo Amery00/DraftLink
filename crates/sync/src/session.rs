@@ -514,9 +514,8 @@ impl ClientSession {
             }
             OpStatus::Rejected => {
                 // 被拒绝：**不**静默丢弃，也不无限重试 —— 移出 pending，
-                // 记入 rejected 并带一条可见说明。
+                // 记入 rejected 并带一条可见说明（走唯一那条记账路径）。
                 if is_mine {
-                    self.pending.retain(|p| p.intent.op.key() != key);
                     let notice = outcome.repairs.first().cloned().unwrap_or_else(|| {
                         RepairNotice::with_diff(
                             op.id.clone(),
@@ -526,7 +525,7 @@ impl ClientSession {
                             "rejected",
                         )
                     });
-                    self.remember_rejection(op.clone(), notice);
+                    let _ = self.refuse_intent(op, notice);
                 }
             }
         }
@@ -594,6 +593,32 @@ impl ClientSession {
                 self.pending.push(item);
             }
         }
+    }
+
+    /// **一条意图被拒绝**：把它移出待确认队列，并记下可见原因。
+    ///
+    /// # 为什么需要它（这是 [`Self::acknowledge`] 的对称面）
+    ///
+    /// 线格式的推送响应只有 `{ accepted, repairs }`：客户端能直接知道"哪些被接受"，
+    /// 而"哪些被拒绝"只能从**没有出现在 `accepted` 里、却带回了修复项**推出来。
+    /// 于是"被拒绝"这件事在客户端侧是两步：**移出待确认队列 + 记下原因**。
+    ///
+    /// 早先这两步散在各个调用点（外壳自己 `pending.retain(..)` 之后再
+    /// `remember_rejection(..)`），而**散开的记账迟早会漏掉一半** ——
+    /// 这正是 B-40 的成因：外壳直接 `rejected.push(..)`，绕过了累计计数，
+    /// 于是明细里有记录而 `sync_status().rejected` 恒为 0。
+    ///
+    /// 因此这里把两步合成**唯一**一条路径：谁要拒一条意图，都必须走这个方法。
+    ///
+    /// 返回**是否真的摘掉了一条待确认意图**（对同一个 op 重复拒绝会返回 `false`，
+    /// 但计数与明细仍按"又收到一次拒绝"记录 —— 服务端确实又裁决了一次）。
+    pub fn refuse_intent(&mut self, op: &Op, notice: RepairNotice) -> bool {
+        let key = op.key();
+        let before = self.pending.len();
+        self.pending.retain(|item| item.intent.op.key() != key);
+        let removed = before != self.pending.len();
+        self.remember_rejection(op.clone(), notice);
+        removed
     }
 
     /// 待确认队列里的 op（按创建顺序）。
