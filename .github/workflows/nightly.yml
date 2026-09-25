@@ -236,6 +236,17 @@ jobs:
   perf-l4:
     name: perf-l4（L4 性能基准与基线对比）
     needs: [build-three-targets]
+    # ⚠️ 这条守卫是必需的，而不是"顺手加的条件"（第一次真实 CI 就撞上了）：
+    # 本 job 跑在 `[self-hosted, windows, gpu]` 上，而那个 runner **还不存在**（G-11，
+    # B2 才上）。没有守卫时，每次 push 它都会去排一个永远不会到来的 runner ⇒
+    # **整个 run 的状态永远停在 queued**（其余 job 全绿也没用）—— 门禁从"红"
+    # 变成"永远没跑完"，而后者更难发现、也更难解释。
+    # 与 longrun-l5 / jianying-matrix-l6 用同一形状的守卫：只在**明确要求**时跑
+    # （每周日的长跑窗口或手动 dispatch）。GPU runner 上线后，这条守卫仍是对的 ——
+    # 性能与长跑本来就不该在每次推送时跑。
+    if: >-
+      github.event_name == 'schedule' && github.event.schedule == '0 18 * * 0'
+      || (github.event_name == 'workflow_dispatch' && inputs.run_long_tests)
     runs-on: [self-hosted, windows, gpu]
     timeout-minutes: 60
     steps:
