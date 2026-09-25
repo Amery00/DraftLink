@@ -1116,6 +1116,174 @@ fn concurrent_insert_order_is_replica_independent_for_three_orders() {
 }
 
 // ---------------------------------------------------------------------------
+// 并发删除同一片段：墓碑元数据必须走 LWW（B-46）
+// ---------------------------------------------------------------------------
+
+/// **两人并发删除同一个片段时，墓碑的记名人不得取决于到达顺序**（B-46）。
+///
+/// # 这条判据守的是什么
+///
+/// 墓碑是**单调的**（没有"撤销删除"这个 op：删了就是删了），但它的**元数据**
+/// ——谁删的（`deleted_by`）、什么时候删的（`deleted_at`）、窗口多长——必须由一组
+/// **确定的**胜者决定。早先的实现是"先到者赢"（`Some(_) => Duplicate`），于是
+/// 谁的删除先到，谁的名字就写进墓碑。
+///
+/// 后果有两层，第二层更危险：
+///
+/// 1. `deleted_by` **在状态指纹里**（见 `Timeline::state_fingerprint` 的 `deleted:`），
+///    所以两端的状态按到达顺序发散 —— 这正是本判据直接断言的东西；
+/// 2. `deleted_at` 的逻辑时钟是**回收窗口**的开合基准（`resolve_anchor` 用
+///    `deleted lamport + recycle_window_ms`），而它在指纹**之外** —— 因此两端还可能
+///    对"窗口还开着吗"给出不同答案，进而对"某个插入能不能找回被删的片段"给出
+///    不同结论。那不是显示差异，是**派生位置分歧**。
+///
+/// 修法：按逻辑时钟全序（`(lamport, actor, seq)`）取最大者，与
+/// `place_clock` / `cut_clock` / 属性写入同一个惯用法。本判据同时钉住
+/// "胜者确实被覆盖"这件事是**可见的**（产出 `delete_tombstone_lww_overwrite`）。
+#[test]
+fn concurrent_deletes_of_the_same_clip_converge() {
+    // 两条并发删除：时钟 (1,"alice",1) 与 (1,"bob",1)，按全序 bob 更大。
+    let del = |actor: &str, lamport: u64, seq: u64, window_ms: u64| {
+        op(
+            cid(lamport, actor, seq),
+            Operation::DeleteClip(DeleteClipOp {
+                clip_id: "c1".to_string(),
+                policy: DeletePolicy::Recycle,
+                recycle_window_ms: window_ms,
+            }),
+        )
+    };
+
+    // 起点：一条片段。
+    let seed = skeleton_timeline("observer");
+    let c1 = insert_at("c1", 0, 1_000_000, Anchor::tail(), cid(1, "carol", 1));
+
+    // 三种到达顺序：alice→bob、bob→alice，以及"先来一条更新的"。
+    let forward = [del("alice", 1, 2, 1_000), del("bob", 1, 3, 30_000)];
+    let backward = [del("bob", 1, 3, 30_000), del("alice", 1, 2, 1_000)];
+
+    let mut fingerprints = Vec::new();
+    let mut timelines = Vec::new();
+    for order in [forward.as_slice(), backward.as_slice()] {
+        let mut store = seed.clone();
+        assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+        for o in order {
+            // 两条删除都必须**被处理**：一条生效、另一条按 LWW 判幂等（旧写入被丢弃）。
+            let status = store.apply(o).status;
+            assert!(
+                status == OpStatus::Applied || status == OpStatus::Duplicate,
+                "并发删除只能有两种处置：生效或被 LWW 丢弃，实际是 {status:?}"
+            );
+        }
+        fingerprints.push(store.state_fingerprint());
+        timelines.push(store.timeline.clone());
+    }
+
+    assert_eq!(
+        fingerprints.first(),
+        fingerprints.get(1),
+        "同一组删除 op 的两种到达顺序得到了不同状态指纹 —— 墓碑元数据按到达顺序定，\
+         而 `deleted_by` 在指纹里（B-46）"
+    );
+
+    // 胜者是时钟更大的那一条（bob 的），**与到达顺序无关**。
+    for timeline in &timelines {
+        let clip = timeline
+            .clips
+            .get("c1")
+            .unwrap_or_else(|| unreachable!("c1 必须还在片段表里（墓碑是软删除，条目不删）"));
+        let tombstone = clip
+            .tombstone
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("c1 必须已被删除"));
+        assert_eq!(
+            tombstone.deleted_by, "bob",
+            "墓碑的记名人不是时钟更大的那条删除 —— LWW 没有生效"
+        );
+        // 回收窗口也随胜者一起确定（它在指纹之外，所以必须单独断言）。
+        assert_eq!(
+            tombstone.recycle_window_ms, 30_000,
+            "回收窗口跟着败者走 —— 两端会因此对「窗口还开着吗」给出不同答案"
+        );
+    }
+
+    // "墓碑被更新的删除改名"必须**可见**（§1.2）：只算最终状态的话，
+    // "静默改写"的实现会全部通过。
+    let mut store = seed;
+    assert_eq!(store.apply(&c1).status, OpStatus::Applied);
+    assert_eq!(store.apply(&forward[0]).status, OpStatus::Applied);
+    let overwrite = store.apply(&forward[1]);
+    assert_eq!(overwrite.status, OpStatus::Applied);
+    assert!(
+        overwrite
+            .repairs
+            .iter()
+            .any(|notice| notice.rule == "delete_tombstone_lww_overwrite"),
+        "墓碑被更新的删除改名，却没有产出可见的修复项：{:?}",
+        overwrite.repairs
+    );
+    assert!(
+        overwrite
+            .repairs
+            .iter()
+            .any(|notice| notice.rule == "delete_tombstoned"),
+        "生效的删除必须留下 delete_tombstoned 记录"
+    );
+}
+
+/// 同一条删除重复投递（幂等命中）**不得**产出"墓碑被改写"的记录。
+///
+/// 「同一条 op 再来一次」与「另一条更新的删除」是两件事：前者的正确处置是静默幂等
+/// （重复投递不该制造噪音），后者才需要可见的改写记录。混在一起会让最需要安静的那条
+/// 路径变成噪音源，而噪音会让用户对真正的提示失去敏感（§1.2 的同一条道理）。
+#[test]
+fn replayed_delete_is_idempotent_and_not_reported_as_an_overwrite() {
+    let mut store = skeleton_timeline("observer");
+    assert_eq!(
+        store
+            .apply(&insert_at(
+                "c1",
+                0,
+                1_000_000,
+                Anchor::tail(),
+                cid(1, "carol", 1)
+            ))
+            .status,
+        OpStatus::Applied
+    );
+    let del = op(
+        cid(2, "alice", 1),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "c1".to_string(),
+            policy: DeletePolicy::Eager,
+            recycle_window_ms: 0,
+        }),
+    );
+    assert_eq!(store.apply(&del).status, OpStatus::Applied);
+
+    let replay = store.apply(&del);
+    assert_eq!(
+        replay.status,
+        OpStatus::Duplicate,
+        "同一条删除重投必须是幂等命中"
+    );
+    assert!(
+        replay.repairs.is_empty(),
+        "幂等命中不得产出修复噪音：{:?}",
+        replay.repairs
+    );
+    assert_eq!(
+        store
+            .timeline
+            .clips
+            .get("c1")
+            .and_then(|clip| clip.tombstone.as_ref())
+            .map(|tombstone| tombstone.deleted_by.as_str()),
+        Some("alice")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 回收窗口：按逻辑 tick 关闭（不是 wall clock）
 // ---------------------------------------------------------------------------
 

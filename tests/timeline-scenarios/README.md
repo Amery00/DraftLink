@@ -189,6 +189,7 @@ Anchor 对象：
 | `move_applied` | 移动正常生效 |
 | `anchor_self_reference_normalized` | 锚点指向自己 ⇒ 归一化为轨道端点 |
 | `delete_tombstoned` | 片段被删除（`eager` 或 `recycle`） |
+| `delete_tombstone_lww_overwrite` | 墓碑已存在，但本次删除的时钟**更新** ⇒ 墓碑改由本次写入记名（B-46；只有这种"另一条更新的删除"才报，同一条 op 重投是静默幂等） |
 | `property_lww_overwrite` | 属性被更新的写入覆盖 |
 | `project_property_not_applied` | 工程级属性未生效（需走变更单） |
 | `track_created` / `track_index_replaced` / `track_kind_changed` | 轨道的结构性变更 |

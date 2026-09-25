@@ -318,6 +318,29 @@ impl RoomDirectory {
         Ok(handle)
     }
 
+    /// 某个房间当前的"正在使用它的连接数"（诊断用）。
+    ///
+    /// 房间不在内存里时返回 `None`。
+    ///
+    /// # 为什么需要这个诊断口径
+    ///
+    /// **连接关闭是服务端线程观察到的事件**：客户端 `drop(socket)` 只是发起，
+    /// 服务端的连接线程要读到 EOF 才会经 RAII 归还 `open` 计数。因此任何
+    /// "关掉连接之后就断言房间可回收"的判据，如果不等这个计数归零，测的就是
+    /// **服务端线程什么时候被调度**，而不是回收本身 —— 那样的判据是 flaky 的
+    /// （实测：`eviction_respects_the_idle_step_threshold` 偶发失败，门禁随机变红）。
+    ///
+    /// 注意它**不刷新 `last_used_step`**（不像 [`Self::room`]），因此观测这一动作
+    /// 不会改变被观测的回收判定 —— 判据可以放心用它做同步。
+    #[must_use]
+    pub fn open_count(&self, room_id: &str) -> Option<usize> {
+        let state = lock_state(&self.state);
+        let handle = state.loaded.get(room_id)?;
+        // 锁中毒时返回 `None` 而不是 panic：这是诊断口径，不该把调用方拖下水。
+        let room = handle.lock().ok()?;
+        Some(room.open)
+    }
+
     /// 已加载（常驻内存）的房间数。
     pub fn loaded_count(&self) -> usize {
         lock_state(&self.state).loaded.len()

@@ -9,12 +9,14 @@
 //! - P3 插入不丢：任意插入序列 → 片段数等于成功插入数
 //! - P4 收敛可在"两端各自接收不同子集后补齐"的情况下达成（离线续编场景）
 //! - P5 时间运算精确性：有理数加法的结合律在模型中成立（无浮点漂移）
+//! - P7 并发删除同一片段：墓碑**元数据**（谁删的、窗口多长）与到达顺序无关（B-46）
 //!
 //! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
 
 use draftlink_model::{
-    envelope, skeleton_timeline, Anchor, Clip, DeletePolicy, InsertClipOp, LogicalClock,
-    MoveClipOp, Op, OpId, Operation, Rational, TimelineStore, SKELETON_ROOM,
+    envelope, skeleton_timeline, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp,
+    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Rational, TimelineStore,
+    SKELETON_ROOM,
 };
 use proptest::prelude::*;
 
@@ -211,6 +213,101 @@ proptest! {
 
         prop_assert_eq!(&a, &b, "正序与逆序必须收敛到同一状态");
         prop_assert_eq!(&a, &c, "正序与交错序必须收敛到同一状态");
+    }
+
+    /// P7：**并发删除同一片段的墓碑元数据与到达顺序无关**（B-46）。
+    ///
+    /// # 为什么 P1 抓不到它
+    ///
+    /// P1 的脚本里每个片段最多被删一次 —— 那样墓碑只有一条写入，谁先到都一样。
+    /// 要触发 B-46 必须**两条以上针对同一片段的删除**同时存在，而它们的时钟又不同。
+    /// 这不是"P1 不够强"，而是**输入空间**没覆盖到：夹具里从来没有过"两个人抢着删
+    /// 同一个片段"这种形态。
+    ///
+    /// 性质本身是"墓碑的记名人 = 时钟最大的那条删除，与到达顺序无关"。
+    /// 死亡顺序（`perm`）用一段整数数组描述，proptest 收缩后给出的最小反例
+    /// 就是两条删除互换位置 —— 也正是 S2-05 那个真实形态。
+    #[test]
+    fn p7_concurrent_deletes_converge_for_any_order(
+        actors in prop::collection::vec(0u8..3, 2..5),
+        perms in prop::collection::vec(0usize..4, 1..4),
+    ) {
+        const NAMES: [&str; 3] = ["alice", "bob", "carol"];
+
+        // 起点：一条片段。这里**不走脚本 DSL** —— 本性质要精确控制 opId
+        // （幂等键必须互不相同、lamport 必须各不相同），DSL 的表达力不够。
+        let seed = envelope(
+            OpId::new(LogicalClock::new(1, "seed", 1)),
+            SKELETON_ROOM,
+            "0.1.0",
+            Operation::InsertClip(Box::new(InsertClipOp {
+                clip: clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+                anchor: Anchor::tail(),
+                on_anchor_deleted: DeletePolicy::Recycle,
+            })),
+        );
+
+        // 一组"针对同一片段的并发删除"：actor 互不相同（幂等键不撞）、
+        // lamport 各不相同（全序里没有并列，胜者唯一）。
+        let mut ops: Vec<Op> = Vec::new();
+        let mut used: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (index, actor) in actors.iter().enumerate() {
+            let name = NAMES.get(usize::from(*actor)).copied().unwrap_or("alice");
+            if !used.insert(name) {
+                continue;
+            }
+            let lamport = u64::try_from(index).unwrap_or(0) + 2;
+            ops.push(envelope(
+                OpId::new(LogicalClock::new(lamport, name, 1)),
+                SKELETON_ROOM,
+                "0.1.0",
+                Operation::DeleteClip(DeleteClipOp {
+                    clip_id: "c1".to_string(),
+                    policy: DeletePolicy::Recycle,
+                    recycle_window_ms: lamport.saturating_mul(1_000),
+                }),
+            ));
+        }
+        prop_assume!(ops.len() >= 2);
+
+        let mut fingerprints: Vec<String> = Vec::new();
+        for perm in perms.iter().copied().chain(std::iter::once(0usize)) {
+            // 四种确定性的到达顺序；proptest 收缩出来的最小反例通常是
+            // "两条删除互换位置"，正是 swap(0, 1) 这一档。
+            let mut order: Vec<usize> = (0..ops.len()).collect();
+            match perm % 4 {
+                0 => order.reverse(),
+                1 => {
+                    if order.len() >= 2 {
+                        order.swap(0, 1);
+                    }
+                }
+                2 => order.rotate_left(1),
+                _ => {
+                    order.reverse();
+                    order.rotate_left(1);
+                }
+            }
+            let mut replica = skeleton_timeline("observer");
+            prop_assert_eq!(replica.apply(&seed).status, OpStatus::Applied);
+            for index in order {
+                if let Some(o) = ops.get(index) {
+                    let _ = replica.apply(o);
+                }
+            }
+            let _ = replica.drain_deferred();
+            fingerprints.push(replica.state_fingerprint());
+        }
+
+        let first = fingerprints.first().cloned().unwrap_or_default();
+        for (index, fingerprint) in fingerprints.iter().enumerate() {
+            prop_assert_eq!(
+                fingerprint,
+                &first,
+                "第 {} 种到达顺序得到了不同的状态指纹 —— 墓碑元数据按到达顺序定（B-46）",
+                index
+            );
+        }
     }
 
     /// P2：幂等。任意 op 重复投递任意次，状态不变。

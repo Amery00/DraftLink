@@ -476,23 +476,54 @@ fn apply_delete(
     let Some(clip) = timeline.clips.get_mut(&del.clip_id) else {
         return OpStatus::Rejected;
     };
-    let already = clip.tombstone.clone();
-    match already {
-        // 已删除：幂等。语义一致地重复删除不报"新修复"，避免制造收敛噪声。
-        Some(_) => return OpStatus::Duplicate,
-        None => {
-            clip.tombstone = Some(Tombstone {
-                deleted_by: op.actor().to_string(),
-                deleted_at: op.id.clock.clone(),
-                recycle_window_ms: match del.policy {
-                    DeletePolicy::Eager => 0,
-                    DeletePolicy::Recycle => del.recycle_window_ms,
-                },
-                // 策略显式记录（不要靠 recycle_window_ms 反推意图，见 types.rs 的说明）。
-                policy: del.policy,
+    let candidate = Tombstone {
+        deleted_by: op.actor().to_string(),
+        deleted_at: op.id.clock.clone(),
+        recycle_window_ms: match del.policy {
+            DeletePolicy::Eager => 0,
+            DeletePolicy::Recycle => del.recycle_window_ms,
+        },
+        // 策略显式记录（不要靠 recycle_window_ms 反推意图，见 types.rs 的说明）。
+        policy: del.policy,
+    };
+
+    // 墓碑是**单调的**（没有"撤销删除"这个 op：一旦删了就是删了），
+    // 但它的**元数据**（谁删的、什么时候删的、回收窗口多长）必须走 **LWW**
+    // —— 与 `place_clock` / `cut_clock` / 属性写入同一个惯用法。
+    //
+    // # 这里曾经是"先到者赢"，那是一个真实的收敛缺陷（B-46）
+    //
+    // 旧实现是 `Some(_) => return Duplicate`：**谁的删除先到，谁的名字就写进墓碑**。
+    // 两端并发删除同一片段时，实测一端得到 `deleted:alice`、另一端得到
+    // `deleted:bob` —— 而 `deleted_by` 在状态指纹里（见 `Timeline::state_fingerprint`
+    // 的 `deleted:` 字段），于是**状态按到达顺序发散**。
+    //
+    // 后果不止是显示：`deleted_at` 的逻辑时钟是**回收窗口**的开合基准
+    //（`resolve_anchor` 用 `deleted lamport + recycle_window_ms`），而它在指纹之外，
+    // 所以两端可能对"窗口还开着吗"给出不同答案 ⇒ **派生位置分歧**（S0-07 / S1-06
+    // 守的正是这条语义）。按 LWW 定一个确定性的胜者同时解决这两件事。
+    let replaced = match clip.tombstone.clone() {
+        Some(existing) => {
+            if op.id.clock <= existing.deleted_at {
+                // 幂等命中，或是败给一条更新的删除：不改状态，也不制造修复噪音。
+                return OpStatus::Duplicate;
+            }
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "delete_tombstone_lww_overwrite".to_string(),
+                message: format!(
+                    "片段 {} 已被 {} 删除，本次删除的时钟更新，墓碑改由本次写入记名",
+                    del.clip_id, existing.deleted_by
+                ),
+                before: format!("deleted_by={}", existing.deleted_by),
+                after: format!("deleted_by={}", op.actor()),
             });
+            true
         }
-    }
+        None => false,
+    };
+    clip.tombstone = Some(candidate);
+
     repairs.push(RepairNotice {
         op_id: op.id.clone(),
         rule: "delete_tombstoned".to_string(),
@@ -503,7 +534,11 @@ fn apply_delete(
                 del.recycle_window_ms
             ),
         },
-        before: format!("clip={}", del.clip_id),
+        before: if replaced {
+            format!("clip={}（已被他人删除）", del.clip_id)
+        } else {
+            format!("clip={}", del.clip_id)
+        },
         after: "deleted".to_string(),
     });
 

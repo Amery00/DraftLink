@@ -162,6 +162,31 @@ fn start(
     (addr, directory)
 }
 
+/// 等**服务端**真的察觉到某条连接已关闭（`open` 计数归还为 0）。
+///
+/// # 为什么每条"关掉连接 → 断言可回收"的判据都必须先调用它
+///
+/// `drop(socket)` 只表示**客户端**不再用了；服务端的连接线程要读到 EOF 才会经 RAII
+/// 归还 `open`。少了这一步，判据测的是"服务端线程什么时候被调度" —— 那是 flaky 的
+/// （实测：`eviction_respects_the_idle_step_threshold` 偶发失败，门禁随机变红，
+/// 而"随机变红的门禁"会直接导致"先合并再说"）。
+///
+/// 超时即判失败：那说明连接关闭没被察觉，或计数没归还（B-43 的形态）—— 两种都是缺陷，
+/// 不是"再等等就好了"。
+fn wait_until_connection_released(directory: &RoomDirectory, room_id: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if directory.open_count(room_id) == Some(0) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    unreachable!(
+        "{room_id} 的 `open` 计数在 10 秒内没有归还 —— 连接关闭没有被服务端察觉，\
+         或计数没有归还（两者都会让「回收悄悄失效」）"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 1) 主判据：回收前后状态逐字节相同
 // ---------------------------------------------------------------------------
@@ -188,6 +213,8 @@ fn evicting_a_room_then_reloading_it_preserves_the_state_exactly() {
     pull(&mut transport, &mut session, "room-keep", "alice");
     let fingerprint_before = session.confirmed_fingerprint();
     drop(transport);
+    // 先等**服务端**察觉到连接已关闭，再断言回收。
+    wait_until_connection_released(&directory, "room-keep");
 
     assert_eq!(directory.loaded_count(), 1, "房间应当在内存里");
 
@@ -248,6 +275,8 @@ fn only_idle_rooms_are_evicted() {
             "clip-idle",
         );
     }
+    // room-idle 的连接已 drop，但要等**服务端**察觉到才能断言它可回收。
+    wait_until_connection_released(&directory, "room-idle");
 
     assert_eq!(directory.loaded_count(), 2, "两个房间都应当在内存里");
 
@@ -311,6 +340,9 @@ fn eviction_respects_the_idle_step_threshold() {
     let (mut transport, mut session) = connect(addr, "room-thresh", "alice");
     seed_tracks(&mut transport, &mut session, "room-thresh", "alice");
     drop(transport);
+    // 步数是**服务端**在请求路径上推进的：必须等它察觉到连接已关闭，
+    // 否则"第 3 步放掉"会因为 `open` 还没归零而随机不成立（这条判据曾经就 flaky）。
+    wait_until_connection_released(&directory, "room-thresh");
     assert_eq!(directory.loaded_count(), 1);
 
     // 阈值是 3 步：前两步不该放掉。
@@ -487,6 +519,7 @@ fn a_room_keeps_one_directory_across_reloads() {
     pull(&mut transport, &mut session, "room-stable", "alice");
     let fingerprint = session.confirmed_fingerprint();
     drop(transport);
+    wait_until_connection_released(&directory, "room-stable");
 
     // 反复"回收 → 重载"多次。
     for round in 0..5 {
@@ -506,6 +539,9 @@ fn a_room_keeps_one_directory_across_reloads() {
             "第 {round} 轮回收重载之后丢了片段"
         );
         drop(transport);
+        // 每一轮都要真的等到连接被服务端释放，否则"回收重载"可能压根没发生
+        //（判据仍然会过，但测的东西弱了一层 —— 那正是"看起来对"与"真的对"的差别）。
+        wait_until_connection_released(&directory, "room-stable");
     }
 
     // 目录数仍然只有一个。

@@ -1,0 +1,77 @@
+{
+  "id": "S2-05",
+  "title": "同一片段被并发删除：墓碑元数据走 LWW，且两条删除都必须被确认",
+  "source": "WS2-02 / §1.2 / B-45",
+  "schema_version": 1,
+  "notes": "alice 与 bob **并发删除同一个片段**。这条用例的主判据是 **B-45**：墓碑是单调的（没有「撤销删除」这个 op），但它的**元数据**（谁删的、什么时候删的、回收窗口多长）必须由一组确定的胜者决定。旧实现是「先到者赢」，于是两端分别得到 deleted:alice 与 deleted:bob —— 而 deleted_by 在状态指纹里，状态就按**到达顺序**发散了（all_replicas_equal 当场判红）。更隐蔽的是 deleted_at 的逻辑时钟是**回收窗口**的开合基准（resolve_anchor 用 deleted lamport + recycle_window_ms），它在指纹之外，所以两端还可能对「窗口还开着吗」给出不同答案 ⇒ 派生位置分歧。\n\n它还顺带钉住两件事：①「两条删除都算生效」时的可见记录（delete_tombstoned ×2 + delete_tombstone_lww_overwrite ×1）；②两端各自的意图都必须被服务端确认（acked = 1、pending = 0）。\n\n⚠️ **注意这条用例不再经过 B-44 的代码路径**：B-45 修好之后，第二条删除的时钟更大，因此它是**生效**（覆盖墓碑）而不是「效果幂等」—— 于是它不会走进 ClientRoom::push 里那条「裁决过但未生效」的分支。B-44 的形态由 S2-06（迟到的旧写入）覆盖；而 S2-06 目前**能过但不是有效的判据**（原因见 known-gaps 的 G-57：L3 的意图记账仍被交付阶段的「服务端回声」路径提前清空）。这两件事必须分开记，否则会以为 B-44 已经被 L3 守住了。\n\n期望值推导（**按规则推导，不照抄实现**）：\n- 两条删除的时钟是 (1,alice,1) 与 (1,bob,1)，按逻辑时钟全序 bob 更大。因此 LWW 的胜者是 bob 的删除，与到达顺序无关 ⇒ 三端最终都是 deleted:bob（all_replicas_equal 为 true）。\n- alice 副本按 s1→s2 到达：s1 先写墓碑、s2 时钟更新 ⇒ **两条都生效** ⇒ duplicates_skipped = 0、delete_tombstoned = 2（第二条额外产出 delete_tombstone_lww_overwrite = 1）。\n- bob 副本按 s2→s1 到达：s2 写墓碑、s1 时钟更旧 ⇒ 第二条被判幂等 ⇒ duplicates_skipped = 1、delete_tombstoned = 1、delete_tombstone_lww_overwrite = 0。\n- world 口径 applied_ops = |{s1, s2}| = 2（各在至少一个副本上生效过）。\n- 服务端按 step 展开顺序收到 s1→s2，与 alice 副本同序 ⇒ 它也不跳过任何一条（全局 duplicates_skipped = 0，全局口径即服务端口径）。\n- 两端各只有**自己**那一条在待确认队列里（远端 op 走回声路径），被接受后 pending = 0、acked = 1、rejected = 0。\n- 片段被删除后不再是存活片段 ⇒ order.v1 为空。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [
+    {
+      "clip_id": "c1",
+      "track_id": "v1",
+      "asset_id": "asset-a",
+      "source_in": { "num": 0, "den": 1 },
+      "source_out": { "num": 3000, "den": 1 },
+      "anchor": { "clip_id": "", "before": true, "fallback_anchor": "" }
+    }
+  ],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "c1",
+        "policy": "eager",
+        "recycle_window_ms": 0
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "c1",
+        "policy": "eager",
+        "recycle_window_ms": 0
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2"],
+    "bob": ["s2", "s1"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": [] },
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "clip.c1.deleted", "eq": true },
+      { "path": "order.v1", "eq": [] },
+      { "path": "applied_ops", "eq": 2 },
+      { "path": "duplicates_skipped", "eq": 0 },
+      { "actor": "alice", "path": "duplicates_skipped", "eq": 0 },
+      { "actor": "bob", "path": "duplicates_skipped", "eq": 1 },
+      { "actor": "alice", "path": "acked_intents", "eq": 1 },
+      { "actor": "bob", "path": "acked_intents", "eq": 1 },
+      { "actor": "alice", "path": "pending_intents", "eq": 0 },
+      { "actor": "bob", "path": "pending_intents", "eq": 0 },
+      { "actor": "alice", "path": "rejected_intents", "eq": 0 },
+      { "actor": "bob", "path": "rejected_intents", "eq": 0 },
+      { "path": "repair.delete_tombstoned", "gte": 1 },
+      { "actor": "alice", "path": "repair.delete_tombstoned", "eq": 2 },
+      { "actor": "bob", "path": "repair.delete_tombstoned", "eq": 1 },
+      { "actor": "alice", "path": "repair.delete_tombstone_lww_overwrite", "eq": 1 },
+      { "actor": "bob", "path": "repair.delete_tombstone_lww_overwrite", "eq": 0 }
+    ]
+  }
+}

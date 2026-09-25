@@ -24,7 +24,7 @@
 //! | `wall_clock_seen_ms` | ✅（仅记录/审计，**不参与顺序**） |
 //! | `version_vector.<actor>.lamport` | ✅（该副本观测到的该 actor 最大 lamport） |
 //! | `all_replicas_equal` | ✅（各副本 + 服务端的状态指纹逐字节相等） |
-//! | `pending_intents` / `acked_intents` / `rejected_intents` | ✅（来自 [`ClientSession`]，即真实的乐观意图队列） |
+//! | `pending_intents` / `acked_intents` / `rejected_intents` | ⚠️ **部分**（见下方 G-57：取值来自真实的 `ClientSession`，但本人的 op 在交付阶段就走"服务端回声"路径被确认了，因此对**服务端裁决**这一层仍然失明） |
 //! | `offline_ops_created` / `offline_ops_merged` | ✅（来自 [`ClientSession`] 的离线记账） |
 //!
 //! **判定表已全部实现**（B0 收尾）。曾经未实现的那五项依赖 `draftlink-sync` 的
@@ -39,10 +39,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use draftlink_model::{
     envelope, resolve_track_anchors, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp,
-    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Project, PropertyValue, Rational,
-    SetPropertyOp, SetTrackOp, TimelineStore, Track, TrackKind, TrimClipOp, UndoOp,
+    LogicalClock, MoveClipOp, Op, OpId, OpKey, OpStatus, Operation, Project, PropertyValue,
+    Rational, SetPropertyOp, SetTrackOp, TimelineStore, Track, TrackKind, TrimClipOp, UndoOp,
 };
-use draftlink_sync::ClientSession;
+use draftlink_sync::message::PushOpsRequest;
+use draftlink_sync::{ClientRoom, ClientSession};
 use json::Json;
 
 use super::ROOT;
@@ -1003,18 +1004,136 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
         sessions.insert(actor.clone(), session);
         stats.insert(actor.clone(), ReplicaStats::default());
     }
-    stores.insert(
-        SERVER_REPLICA.to_string(),
-        TimelineStore::new(case.timeline.project.clone(), "server"),
-    );
+    // ---------------------------------------------------------------------
+    // 服务端：**走真实的 `ClientRoom::push`**（G-57 的修法）
+    // ---------------------------------------------------------------------
+    //
+    // # 为什么不能用裸 `TimelineStore` 代表服务端
+    //
+    // "接受哪些 op / 拒绝哪些 / 幂等怎么回"这套**裁决与回执策略**住在
+    // `ClientRoom::push` 里 —— 而它正是 B-44 的藏身处。用一个裸 store 直接 `apply`，
+    // 等于把这一整层排除在 L3 的覆盖面之外；更糟的是它让
+    // `pending_intents` / `acked_intents` / `rejected_intents` 这三条断言
+    // 变成"夹具照单全收"的读数（旧版本在客户端侧把队列里的**全部**意图一次性
+    // `acknowledge`，根本不问服务端接受了什么）。
+    //
+    // 现在的顺序是：**服务端先按 step 展开顺序逐条 `push` → 客户端再只确认
+    // 服务端真的接受了的那些**。于是"服务端裁决"真的进了 L3 的判定里。
+    let room_id = format!("room-{}", case.id);
+    let mut server_room = ClientRoom::new(room_id.clone(), case.timeline.project.clone());
     stats.insert(SERVER_REPLICA.to_string(), ReplicaStats::default());
 
-    // 服务端副本先装上初始时间线（它是"世界真相"的持有者）。
-    if let Some(store) = stores.get_mut(SERVER_REPLICA) {
-        for op in &case.initial_ops {
-            let _ = store.apply(op);
+    // 初始时间线也必须**走 op** 进权威副本 —— "op 是唯一修改入口"对初始状态同样成立
+    //（绕过它会让服务端的 `seen` 与状态脱节，而那正是"重投一次就多一份"的经典成因）。
+    {
+        let actor = case
+            .initial_ops
+            .first()
+            .map(|op| op.actor().to_string())
+            .unwrap_or_else(|| "bootstrap".to_string());
+        let _ = server_room
+            .push(&PushOpsRequest {
+                room_id: room_id.clone(),
+                actor,
+                ops: case.initial_ops.clone(),
+            })
+            .map_err(|e| schema_err(format!("服务端装载初始时间线失败：{e}")))?;
+    }
+
+    // 逐条投递全部实例（每条一次 `push`：真实链路上 op 就是逐条到达的），
+    // **并重试到不动点**。
+    //
+    // # 为什么必须"看响应"而不是"看 `seen`"
+    //
+    // 客户端能观察到的事实只有一件：**服务端回复了哪些 opId 为已接受**
+    // （`PushOpsResponse.accepted`）。用 `store.seen` 当判据是错的 —— `seen` 只表示
+    // "服务端就这条 op 表决过"，而"是否把表决结果告诉客户端"是另一件事：
+    // B-44 的第一版实现里，效果幂等的 op **在 `seen` 里却不在 `accepted` 里**，
+    // 客户端因此永远清不空待确认队列。判据必须落在客户端能观察到的那一侧。
+    //
+    // # 为什么必须重试
+    //
+    // 真实客户端会反复推送仍未确认的 op（`flush_to` 每次回声后都会再推一遍）。
+    // 只看第一次投递的结果，会把"先暂缓、依赖补上后重放成功"误判成"被拒绝"
+    //（S1-05 正是这个形态）。因此：反复推，直到某一轮**没有任何新的接受**为止 ——
+    // 那时仍未接受的 op，就是"客户端会一直重试、而服务端一直不接受"的那一类。
+    let mut accepted_keys: BTreeSet<OpKey> = BTreeSet::new();
+    // 服务端**真的把效果落进状态**的那些 op（`OpStatus::Applied`）。
+    //
+    // 这才是客户端 `pull` / `join` 能拿到的集合 —— `ClientRoom::pull` 只补发
+    // `Applied`（正确：对状态无贡献的 op 传过去只会让接收端多做一次幂等判定）。
+    // 它与 `accepted_keys` **不是**同一个集合，而这个区别恰好是 B-44 的形状：
+    // 一条 op 可以被"接受"（客户端据此清掉待确认）却不"生效"（对状态无贡献）。
+    let mut served_keys: BTreeSet<OpKey> = BTreeSet::new();
+    let mut server_repairs: Vec<draftlink_model::RepairNotice> = Vec::new();
+    {
+        let stat = stats
+            .get_mut(SERVER_REPLICA)
+            .ok_or_else(|| schema_err("内部错误：服务端统计未建立"))?;
+        let mut outstanding: Vec<usize> = (0..case.instances.len()).collect();
+        for round in 0..=SERVER_RETRY_ROUNDS {
+            let attempted = outstanding.len();
+            let mut next: Vec<usize> = Vec::new();
+            for index in outstanding {
+                let Some(instance) = case.instances.get(index) else {
+                    continue;
+                };
+                let outcome = server_room
+                    .push(&PushOpsRequest {
+                        room_id: room_id.clone(),
+                        actor: instance.actor.clone(),
+                        ops: vec![instance.op.clone()],
+                    })
+                    .map_err(|e| schema_err(format!("服务端推送失败：{e}")))?;
+                let key = instance.op.key();
+                let accepted_now = outcome
+                    .response
+                    .accepted
+                    .iter()
+                    .any(|id| id == &instance.op.id);
+                if accepted_now {
+                    accepted_keys.insert(key.clone());
+                }
+                let status = outcome
+                    .statuses
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(OpStatus::Rejected);
+                if status == OpStatus::Applied {
+                    stat.applied_ops = stat.applied_ops.saturating_add(1);
+                    served_keys.insert(key.clone());
+                    record_anchor_trace(stat, &server_room.store.timeline, &instance.op);
+                }
+                if round == 0 {
+                    // 首轮处置是这条实例的**到达处置**（诊断口径），保持原样。
+                    stat.outcomes.insert(instance.id.clone(), status);
+                    // 服务端的幂等计数也必须记：`duplicates_skipped` 的语义是
+                    // "该副本**收到**但被判幂等的投递次数"，服务端同样收到并裁决。
+                    // 只记首轮 —— 重试是同一个夹具在模拟客户端的重推，不是新的投递。
+                    if status == OpStatus::Duplicate {
+                        stat.duplicates_skipped = stat.duplicates_skipped.saturating_add(1);
+                    }
+                } else if status == OpStatus::Applied {
+                    // 重试之后真的生效了：把首轮的"被暂缓"升级成"生效" ——
+                    // 服务端确实应用了它，只是晚了一步。
+                    stat.outcomes.insert(instance.id.clone(), OpStatus::Applied);
+                }
+                server_repairs.extend(outcome.response.repairs);
+                if !accepted_now {
+                    next.push(index);
+                }
+            }
+            // 一轮下来**没有任何新的接受** ⇒ 剩下的永远不会被接受
+            //（服务端已经拿到了全部 op，重试只是重复同样的表决）。
+            if next.len() == attempted {
+                break;
+            }
+            outstanding = next;
         }
     }
+    let _ = server_room.store.drain_deferred();
+
+    stores.insert(SERVER_REPLICA.to_string(), server_room.store.clone());
 
     let by_id: BTreeMap<&str, &StepInstance> =
         case.instances.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -1038,6 +1157,18 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
             // 本地创建的 op（`actor == 本副本`）走**乐观意图**路径：
             // 先记来源（在线/离线），再由服务端确认把它从 pending 摘掉。
             // 远端 op 走"服务端回声"路径：直接并入已确认状态。
+            //
+            // ⚠️ **这里仍是 L3 对服务端裁决失明的最后一环**（G-57 的剩余部分）。
+            // `ClientSession::apply_remote` 的语义是"服务端已确认"，它会**无条件**
+            // 把该 op 从待确认队列里摘掉。于是本人那条 op 在交付阶段就被"自己确认"了
+            //（B-24 的同一条纪律），`pending_intents` 随之为 0 —— 无论服务端回复了什么。
+            //
+            // 本轮试过把这一条改成"只在服务端回复已接受时才回声"，结果把**拒绝**路径
+            // 打坏了：被拒绝的 op 也拿不到回声，于是它既不在 pending 也不在 rejected
+            //（S1-07 当场判红）。正确做法是**把"状态回放"与"意图记账"分开**：
+            // 状态照旧逐条回放（这是 L3 判"收敛与到达顺序无关"的基础），
+            // 而意图记账只认服务端的回复（接受 → acknowledge；有拒绝原因 →
+            // remember_rejection；两者都没有 → 留在 pending）。
             if instance.actor == *actor {
                 let offline = connectivity
                     .get(instance_id.as_str())
@@ -1074,21 +1205,52 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                 }
             }
         }
-        // 交付列表跑完后，回到在线状态并清空待确认队列
+        // 交付列表跑完后，回到在线状态
         //（真实客户端在"重连"后才推送；用例的 `delivery` 是到达顺序，不是推送时机）。
         session.set_connected(true);
-        // 服务端确认：把队列里的意图标为已确认（服务端在 `stores` 里同步应用）。
-        let pending: Vec<Op> = session.pending_ops();
-        if !pending.is_empty() {
-            let accepted: Vec<draftlink_model::OpId> =
-                pending.iter().map(|op| op.id.clone()).collect();
-            session.acknowledge(&accepted);
+        // **服务端确认（G-57 修正）：只确认服务端真的接受了的那些意图。**
+        //
+        // 旧版本在这里把队列里的**全部**意图一次性 `acknowledge`（注释写的是
+        // "服务端在 `stores` 里同步应用"）—— 于是 `pending_intents` /
+        // `acked_intents` / `rejected_intents` 测的是夹具的照单全收，
+        // 而不是服务端的裁决。B-44 正好住在被漏掉的那一层里。
+        //
+        // 现在：被接受的 → 从 pending 摘掉；服务端**没有**接受的 → **留在 pending**
+        // 并记一条**服务端给出的**拒绝原因（"暂缓"不是"送达"，但它确实还没被接受）。
+        let (accepted_ops, refused_ops): (Vec<Op>, Vec<Op>) = session
+            .pending_ops()
+            .into_iter()
+            .partition(|op| accepted_keys.contains(&op.key()));
+        if !accepted_ops.is_empty() {
+            let accepted_ids: Vec<OpId> = accepted_ops.iter().map(|op| op.id.clone()).collect();
+            session.acknowledge(&accepted_ids);
+        }
+        for op in refused_ops {
+            let Some(notice) = server_repairs
+                .iter()
+                .find(|notice| notice.op_id == op.id)
+                .cloned()
+            else {
+                return Err(schema_err(format!(
+                    "服务端没有接受 {actor} 的 op（{} seq {}），却没有给出任何修复项 —— \
+                     「拒绝必须可见」（§1.2）被破坏",
+                    op.id.clock.actor, op.id.clock.seq
+                )));
+            };
+            session.remember_rejection(op, notice);
         }
         // 补回服务端上那些本副本尚未见到的 op（"只补发缺失"）。
+        //
+        // ⚠️ **只能补"服务端真的生效过"的那些**（`served_keys`）。早先这里是
+        // "全部实例里本副本没见过的"，于是它会把一条**服务端从未回复已接受**的 op
+        // 也塞进已确认状态 —— 那既不是真实链路的行为（`pull` 只补发 `Applied`），
+        // 又恰好会**掩盖 B-44**：败者的意图明明没被确认，却被这一步顺手塞进了
+        // `seen`（顺带把它从待确认队列里摘掉），于是"零阻塞"看起来是成立的。
         let server_ops: Vec<Op> = case
             .instances
             .iter()
-            .map(|i| i.op.clone())
+            .filter(|instance| served_keys.contains(&instance.op.key()))
+            .map(|instance| instance.op.clone())
             .filter(|op| !session.confirmed.seen.contains(&op.key()))
             .collect();
         for op in &server_ops {
@@ -1097,39 +1259,32 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
         stores.insert(actor.clone(), session.confirmed.clone());
     }
 
-    // 服务端：接受全部实例（任意顺序），代表世界真相。
-    {
-        let Some(server) = stores.get_mut(SERVER_REPLICA) else {
-            return Err(schema_err("内部错误：服务端副本未建立"));
-        };
-        let Some(stat) = stats.get_mut(SERVER_REPLICA) else {
-            return Err(schema_err("内部错误：服务端统计未建立"));
-        };
-        for instance in &case.instances {
-            let outcome = server.apply(&instance.op);
-            if outcome.status == OpStatus::Applied {
-                stat.applied_ops = stat.applied_ops.saturating_add(1);
-                if let Operation::InsertClip(ins) = &instance.op.kind {
-                    let clip_id = ins.clip.clip_id.clone();
-                    for (id, info) in
-                        draftlink_model::resolve_track_anchors(&server.timeline, &ins.clip.track_id)
-                    {
-                        if id == clip_id {
-                            stat.anchor_trace.insert(id, info);
-                        }
-                    }
-                }
-            }
-            stat.outcomes.insert(instance.id.clone(), outcome.status);
-        }
-        let _ = server.drain_deferred();
-    }
-
     Ok(Replay {
         stores,
         stats,
         sessions,
     })
+}
+
+/// 服务端副本的重试轮数上限。
+///
+/// 真实客户端会反复推送未确认的 op，因此"服务端最终接受了吗"必须用重试之后的结果判定。
+/// 上限只是防御性的：**一轮没有新的接受即停止**（那时剩下的永远不会被接受），
+/// 正常情况下一两轮就收敛。
+const SERVER_RETRY_ROUNDS: usize = 8;
+
+/// 插入生效**当场**记下该片段解析到的锚点（`ReplicaStats::anchor_trace`）。
+///
+/// 必须在 apply 之后、下一条 op 之前取：回收窗口只会关闭，事后取不到。
+fn record_anchor_trace(stat: &mut ReplicaStats, timeline: &draftlink_model::Timeline, op: &Op) {
+    if let Operation::InsertClip(ins) = &op.kind {
+        let clip_id = ins.clip.clip_id.clone();
+        for (id, info) in draftlink_model::resolve_track_anchors(timeline, &ins.clip.track_id) {
+            if id == clip_id {
+                stat.anchor_trace.insert(id, info);
+            }
+        }
+    }
 }
 
 /// 每个 step 实例在该副本上的**连接状态**（`connection` 字段的落点）。
