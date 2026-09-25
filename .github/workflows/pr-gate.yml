@@ -72,6 +72,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
 
       - name: 安装固定版本 Rust 工具链
         uses: dtolnay/rust-toolchain@master
@@ -111,7 +114,7 @@ jobs:
         # clippy 配置在根 Cargo.toml 的 [workspace.lints.clippy]：
         # unwrap_used / expect_used / panic / todo / unimplemented / float_arithmetic 均为 deny
         # —— 协同内核里 panic 与浮点进入模型都是潜在数据事故（§5.2 D0）
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   # --------------------------------------------------------------------------
   # 2) test-l1：L1 单元测试
@@ -122,6 +125,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
 
       - name: 安装固定版本 Rust 工具链
         uses: dtolnay/rust-toolchain@master
@@ -144,7 +150,7 @@ jobs:
           if [ ! -f Cargo.toml ]; then
             echo "::error::缺少根 Cargo.toml"; exit 1
           fi
-          cargo test --workspace --lib --bins --all-features
+          cargo test --workspace --lib --bins
 
   # --------------------------------------------------------------------------
   # 3) test-l2：L2 属性测试（限时 / 限例数）
@@ -155,6 +161,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
 
       - name: 安装固定版本 Rust 工具链
         uses: dtolnay/rust-toolchain@master
@@ -184,7 +193,7 @@ jobs:
           for m in $manifests; do
             if grep -q 'proptest' "$m"; then
               echo "::group::proptest in $m"
-              cargo test --manifest-path "$m" --all-features -- --nocapture
+              cargo test --manifest-path "$m" -- --nocapture
               echo "::endgroup::"
               ran=1
             fi
@@ -205,6 +214,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
 
       - name: 安装固定版本 Rust 工具链
         uses: dtolnay/rust-toolchain@master
@@ -239,9 +251,9 @@ jobs:
         # 时序测试失败必须能输出可回放的事件日志；随手重跑才过 = 测试基建缺陷（§4.2 规则 4）。
         run: |
           if [ -f tests/timeline-scenarios/Cargo.toml ]; then
-            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml --all-features -- --nocapture
+            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml -- --nocapture
           else
-            cargo test --workspace --test 'timeline*' --all-features -- --nocapture
+            cargo test --workspace --test 'timeline*' -- --nocapture
           fi
 
   # --------------------------------------------------------------------------
@@ -303,6 +315,9 @@ jobs:
         os: [windows-2022, macos-14, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
 
       - name: 安装固定版本 Rust 工具链
         uses: dtolnay/rust-toolchain@master
@@ -328,7 +343,7 @@ jobs:
           if [ ! -f Cargo.toml ]; then
             echo "::error::缺少根 Cargo.toml"; exit 1
           fi
-          cargo build --workspace --all-features
+          cargo build --workspace
 
       - name: 安装固定版本 Node
         uses: actions/setup-node@v4
@@ -366,6 +381,14 @@ jobs:
         with:
           version: ${{ env.PROTOC_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: 编译 codegen 特性（保持这条工具路径不腐坏）
+        # 本仓**唯一**的 cargo feature 是 draftlink-proto 的 `codegen`，它是工具特性
+        # （重新生成入仓的 proto 产物），不是产品特性。此前每个 job 都用 --all-features，
+        # 等于让每次构建都重新生成入库产物、并因此要求 protoc 处处可用；现在只在这里
+        # 显式编译它 —— 这个 job 已经装了 protoc（版本同 versions.lock.toml）。
+        env:
+          PROTOC: protoc
+        run: cargo build -p draftlink-proto --features codegen
 
       - name: 校验 proto 定义本身可编译
         run: |

@@ -155,11 +155,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: L1 单元测试（清单 1.1）
-        run: cargo test --workspace --lib --bins --all-features
+        run: cargo test --workspace --lib --bins
 
   l2-property:
     name: L2 属性（收敛性/幂等性/合法性）
@@ -168,6 +171,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -177,7 +183,7 @@ jobs:
           ran=0
           for m in $manifests; do
             if grep -q 'proptest' "$m"; then
-              cargo test --manifest-path "$m" --all-features -- --nocapture
+              cargo test --manifest-path "$m" -- --nocapture
               ran=1
             fi
           done
@@ -193,6 +199,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -207,9 +216,9 @@ jobs:
       - name: L3 时序回放全量（清单 1.1）
         run: |
           if [ -f tests/timeline-scenarios/Cargo.toml ]; then
-            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml --all-features -- --nocapture
+            cargo test --manifest-path tests/timeline-scenarios/Cargo.toml -- --nocapture
           else
-            cargo test --workspace --test 'timeline*' --all-features -- --nocapture
+            cargo test --workspace --test 'timeline*' -- --nocapture
           fi
 
   # --------------------------------------------------------------------------
@@ -222,6 +231,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -233,7 +245,7 @@ jobs:
       - name: 运行 L4 基准
         run: |
           if [ -f crates/model/benches/timeline_bench.rs ] || [ -f benches/timeline_bench.rs ]; then
-            cargo bench --workspace --all-features
+            cargo bench --workspace
           else
             echo "::warning::未找到基准用例（缺口 G-06/G-11）"
           fi
@@ -258,6 +270,9 @@ jobs:
     timeout-minutes: 540
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -305,6 +320,9 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -352,6 +370,9 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Tauri 的 Linux 系统库（仅 Linux 需要）
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/tauri-linux-deps
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -394,9 +415,9 @@ jobs:
           echo "构建 ${{ matrix.target }} ……"
           if [ "${{ matrix.target }}" = "server-image" ]; then
             # 服务端镜像：构建后打标签
-            cargo build --release --workspace --all-features
+            cargo build --release --workspace
           else
-            cargo build --release --workspace --all-features
+            cargo build --release --workspace
           fi
           echo "真实打包（Tauri MSI / DMG / OCI 镜像）在 B4 交付阶段接入"
 

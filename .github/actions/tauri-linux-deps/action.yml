@@ -1,0 +1,46 @@
+# DraftLink · Tauri 的 Linux 系统库（复合 action）
+#
+# # 为什么需要它：一个只在真实 CI 上才会露出来的缺口
+#
+# 本仓的 workspace 里有 `apps/desktop/src-tauri`（tauri v2 + `wry`）。在 Linux 上，
+# tauri 依赖链会走到 `gdk-sys` / `gtk-sys` / `webkit2gtk-sys`，它们需要**系统库**
+# 而不是 crates —— 第一次真实 CI 运行给出的原话是：
+#
+#     error: failed to run custom build command for `gdk-sys v0.18.2`
+#       Package gdk-3.0 was not found in the pkg-config search path.
+#
+# 三条 ubuntu job（lint-rust / test-l1 / test-l2 / test-l3 / 三端构建的 linux 那一格）
+# 全部红在这里。本机看不出来 —— 因为本机是 Windows。
+#
+# # 为什么做成复合 action 而不是每个 job 抄一遍
+#
+# 五处 × 两条工作流 = 十份需要保持一致的系统库清单。清单一旦分叉，
+# 症状是"某个 job 莫名其妙地红、别的都绿"，而那是最难查的一类。
+# **一处定义**是本仓的纪律（§1.1），这里照办。
+#
+# # 为什么 `--no-install-recommends`
+#
+# 不加会把 X11 桌面栈的一大票推荐包拖进来（CI 上几百 MB 的下载与解包），
+# 而我们只需要编译期的那几个 `-dev` 包。
+name: Tauri Linux 系统库
+description: 在 Linux runner 上装齐 tauri/wry 需要的系统库（webkit2gtk / gtk / appindicator 等）
+
+runs:
+  using: composite
+  steps:
+    - name: 安装 Tauri 的 Linux 依赖
+      shell: bash
+      run: |
+        # 版本说明：ubuntu-22.04 上 webkit2gtk 的 4.1 系列才被 tauri v2 接受
+        # （4.0 是 tauri v1 时代的）。这里不锁小版本：系统库的语义由发行版保证，
+        # 而"三端一致"针对的是我们的构建产物与工具链（versions.lock.toml），
+        # 不是 runner 镜像里的系统库版本 —— 后者本来就随镜像滚动。
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libwebkit2gtk-4.1-dev \
+          libgtk-3-dev \
+          libayatana-appindicator3-dev \
+          librsvg2-dev \
+          patchelf \
+          libssl-dev \
+          libxdo-dev

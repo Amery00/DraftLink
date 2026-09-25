@@ -9,29 +9,55 @@
 packages:
   - "packages/*"
 
-# 允许执行安装脚本的依赖（pnpm 11 默认全部阻止，避免供应链风险）。
+# 允许执行安装脚本的依赖（pnpm 11 默认阻止全部构建脚本，避免供应链风险）。
 #
-# `esbuild` 必须在这里：它的 postinstall 负责落地**平台专用二进制**
+# `esbuild` 必须放行：它的 postinstall 负责落地**平台专用二进制**
 # （`@esbuild/win32-x64/esbuild.exe`）。不放行的话 `pnpm install` 看起来成功，
 # 但 vite / vitest 一启动就报"找不到 esbuild" —— 这种"装完了却不能跑"
-# 是最难查的一类环境问题，所以在这里显式写清楚，而不是等到 CI 上才发现。
+# 是最难查的一类环境问题。
 #
-# ⚠️ 踩过的坑：这里曾有一行 `allowBuilds:` 占位符（值是
-# `set this to true or false`）。它与 `onlyBuiltDependencies` **不是同一个键**，
-# 两者并存会引出 "ignored builds: esbuild" 的告警，而告警里**完全没提**那个占位符，
-# 于是排查方向被误导到"pnpm 版本"上。教训：**别在配置文件里留占位符**，
-# 它比缺那一行更贵 —— 缺一行会报错，占位符只会误导。
+# ⚠️ 键名必须是 **`allowBuilds`**（映射：包名 → 布尔），**不是** `onlyBuiltDependencies`：
+# pnpm 11 移除了 `onlyBuiltDependencies` / `onlyBuiltDependenciesFile` /
+# `neverBuiltDependencies` / `ignoredBuiltDependencies` / `ignoreDepScripts`，
+# 统一改用 `allowBuilds`。而被移除的键是**静默忽略**的 —— 留着它不会报错，
+# 只会让放行悄悄失效（依据：https://pnpm.io/zh/blog/releases/11.0
+# 的「`allowBuilds` 取代了旧的构建设置」）。
+#
+# ⚠️ 值必须是布尔，**不能是占位符**。本文件这里曾出现占位值
+# `set this to true or false`，而 pnpm 11 的 `strictDepBuilds` 默认为 `true`
+# ⇒ 有构建脚本未被放行时**直接失败（退出码 1）**：
+#     ERR_PNPM_IGNORED_BUILDS: Ignored build scripts: esbuild@0.25.12
+# 当年那条注释把原因记成"`allowBuilds` 不是 pnpm 的键"——**那是误诊**：
+# 键是对的，错的是值。诊断错了修法就会往错方向走（去修已经被移除的
+# `onlyBuiltDependencies`），于是同一个坑原地复发。
+# 教训：**配置项的错，先查该版本对应的文档，再改文件**。
 #
 # 纪律：**只放行确实需要构建脚本的包**。每加一个都要有"为什么非它不可"的理由。
-onlyBuiltDependencies:
-  - esbuild
+allowBuilds:
+  esbuild: true
 
 # `pnpm run` 默认先做一次依赖状态校验（必要时隐式跑 install）。
-# 本机的供应链策略（`minimumReleaseAge`）会把 `pnpm-lock.yaml` 里锁定的
-# rollup 4.63.5 及其平台包判为"发布时间太新"，于是**每次** `pnpm run ...` 都先失败在
-# "锁文件里有被策略拒绝的条目"上 —— 表现为"连 typecheck 都跑不起来"，
-# 极易被误判成"前端依赖坏了"（实际依赖装得完全正确，二进制也都在）。
+# 供应链策略（`minimumReleaseAge`，pnpm 11 默认为 1440 分钟 = 1 天）会把
+# `pnpm-lock.yaml` 里锁定的 rollup 4.63.5 及其平台包判为"发布时间太新"，
+# 于是**每次** `pnpm run ...` 都先失败在"锁文件里有被策略拒绝的条目"上 ——
+# 表现为"连 typecheck 都跑不起来"，极易被误判成"前端依赖坏了"
+# （实际依赖装得完全正确，二进制也都在）。
 #
 # 关掉的是**前置校验**，不是校验本身：CI 仍应显式跑
 # `pnpm install --frozen-lockfile` 来验证依赖树。本地开发不该被它挡住。
 verifyDepsBeforeRun: false
+
+# 供应链策略的「最小发布年龄」与**已入库的传递依赖**冲突时的处置。
+#
+# 背景：CI 跑的是 `pnpm install --frozen-lockfile`，它会做一次 policy 校验；
+# 锁文件里有 2 个条目发布于 24 小时窗口内，于是报
+# `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` 并让整个 ui-typecheck job 失败。
+# 本机此前用 `verifyDepsBeforeRun: false` 绕过的是**本地前置校验**，
+# 那不是 CI 走的那条路 —— 所以这个坑一直到第一次真实 CI 才露出来。
+#
+# 处置：把那两个**已经锁定、已经评审过**的传递依赖显式排除，而**不是**关掉策略本身 ——
+# 新引入的依赖仍然受最小发布年龄保护。它们升级时要重新审一遍这个列表。
+#   为什么是这两个：vitest → vite → browserslist / baseline-browser-mapping 这条链。
+minimumReleaseAgeExclude:
+  - baseline-browser-mapping@2.11.26
+  - browserslist@4.29.1
