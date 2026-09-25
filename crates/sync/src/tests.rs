@@ -748,6 +748,141 @@ fn dedup_set_never_drops_a_legitimate_op_out_of_order() {
     assert!(!dedup.insert(&three), "重复投递 seq=3");
 }
 
+// ---------------------------------------------------------------------------
+// 零阻塞：**同字段竞争**下的"已裁决"必须都算已接受（B-44）
+// ---------------------------------------------------------------------------
+
+/// **"想做的是已经做过的事"也必须回复已接受**（B-44）。
+///
+/// # 这条判据守的是什么
+///
+/// `OpStatus::Duplicate` 有**两个**来源，而服务端必须对两者一视同仁：
+///
+/// 1. 同一条 op 重复投递（幂等命中）；
+/// 2. 这条 op 想做的是**已经做过的事** —— 重复删除同一个片段、
+///    在同一字段的 LWW 竞争里败给一条更新的写入。它的键**从未进过
+///    `applied`**（状态本来就是它想要的样子，没有任何字段被改写）。
+///
+/// 第一版只判 `applied`，于是第 2 类既不生效、也不被回复成已接受 ——
+/// 客户端于是把它**永远**留在待确认队列里。界面上表现为"我这次编辑一直没被确认"，
+/// 而"没被确认"与"还没送到"是两件事（§1.2 修复必须可见的反面）。
+/// 直接后果：**B1 的"零阻塞"判据在真实并发下不成立。**
+///
+/// # 为什么既有判据抓不到它（这一点比缺陷本身更值得记）
+///
+/// 已经有的那条"三类并发编辑"判据（`mixed_edit_kinds_still_converge...`）
+/// 让三端对同一片段做**不同类**的编辑（裁剪 / 移动 / 删除）。那三类各有独立的
+/// 决胜时钟（`cut_clock` / `place_clock` / 墓碑），谁也压不过谁 ——
+/// 三条**全部 `Applied`**。于是"零阻塞"这条断言从来没有在真正的竞争下被检查过：
+/// 它检查的是"三个人各干各的"，而不是"三个人抢同一个字段"。
+#[test]
+fn a_new_op_whose_effect_was_already_done_is_still_accepted() {
+    let (mut alice, mut room) = session_and_room("alice");
+
+    // 起点：alice 插入一条片段并推上去（作为后续争抢的目标）。
+    let insert = ok(alice.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let seeded = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![insert.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("插入推送失败：{e}"));
+    assert_eq!(
+        seeded.response.accepted,
+        vec![insert.id.clone()],
+        "起点插入必须生效"
+    );
+
+    // bob 与 carol **并发**删除同一个片段：两条不同的 op，效果完全相同。
+    let mut bob = ClientSession::new("room-1", "bob", project());
+    let mut carol = ClientSession::new("room-1", "carol", project());
+    for session in [&mut bob, &mut carol] {
+        let _ = session.apply_remote(&insert);
+    }
+    let bob_delete = ok(bob.delete_clip("c1", DeletePolicy::Eager, 0));
+    let carol_delete = ok(carol.delete_clip("c1", DeletePolicy::Eager, 0));
+    assert_ne!(
+        bob_delete.id, carol_delete.id,
+        "两条删除必须是**不同的** op（否则测的是幂等重复投递，不是同字段竞争）"
+    );
+
+    // bob 先到：它是第一个删除，必须生效。
+    let first = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "bob".to_string(),
+            ops: vec![bob_delete.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("bob 推送失败：{e}"));
+    assert_eq!(
+        first.response.accepted,
+        vec![bob_delete.id.clone()],
+        "第一条删除必须生效"
+    );
+    bob.acknowledge(&first.response.accepted);
+    assert_eq!(bob.stats().pending, 0, "bob 的删除应当已确认");
+
+    // carol 后到：效果是"已经删过了" —— **仍然必须被回复成已接受**。
+    let second = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "carol".to_string(),
+            ops: vec![carol_delete.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("carol 推送失败：{e}"));
+    assert_eq!(
+        second.response.accepted,
+        vec![carol_delete.id.clone()],
+        "「想做的是已经做过的事」没有被回复成已接受 —— carol 的待确认队列永远清不空，\
+         于是「零阻塞」在真实并发下不成立"
+    );
+    carol.acknowledge(&second.response.accepted);
+    assert_eq!(
+        carol.stats().pending,
+        0,
+        "服务端裁决过、审计流里也有它，客户端却仍然把它算作未确认"
+    );
+
+    // 幂等重复投递（同一个 opId 再投一次）也必须仍然被接受。
+    let again = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "carol".to_string(),
+            ops: vec![carol_delete.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("carol 重复推送失败：{e}"));
+    assert_eq!(
+        again.response.accepted,
+        vec![carol_delete.id.clone()],
+        "重复投递必须仍然回复已接受（否则重连后 pending 归零这条判据达不到）"
+    );
+
+    // 但"目标还不存在"（被暂缓）的那一类**不能**被回复成已接受：
+    // 它要留在客户端待确认队列里等依赖到达。否则改动会被静默丢弃。
+    let mut dave = ClientSession::new("room-1", "dave", project());
+    let orphan = ok(dave.set_property(
+        "never-inserted",
+        "opacity",
+        serde_json::json!({ "v": "0.5" }),
+    ));
+    let deferred = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "dave".to_string(),
+            ops: vec![orphan.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("dave 推送失败：{e}"));
+    assert!(
+        deferred.response.accepted.is_empty(),
+        "目标不存在的 op 被回复成已接受了 —— 它还没生效，客户端不该把它摘掉（暂缓 ≠ 送达）"
+    );
+}
+
 /// 解开会话编辑的 `SyncResult`：测试里失败就该立刻炸，且要带上原因。
 fn ok(op: crate::error::SyncResult<draftlink_model::Op>) -> draftlink_model::Op {
     op.unwrap_or_else(|e| unreachable!("会话编辑不该失败：{e}"))

@@ -557,6 +557,53 @@ fn no_codec_failures_during_three_way_sync() {
     );
 }
 
+/// **三端抢同一个字段：败者不得永远卡在"未确认"**（B-44 的三端形态）。
+///
+/// # 与上面那条"三类并发编辑"的分工（这正是它抓不到 B-44 的原因）
+///
+/// `mixed_edit_kinds_still_converge_across_three_clients` 让三端对同一片段做
+/// **不同类**的编辑（裁剪 / 移动 / 删除）。那三类各有独立的决胜时钟
+/// （`cut_clock` / `place_clock` / 墓碑），谁也压不过谁 —— 三条**全部 `Applied`**。
+/// 因此那条判据里的 `assert_no_blocking` 实际上只检查了"三个人各干各的"。
+///
+/// 本判据让三端做**同一类**编辑（都删除同一个片段）。第一条生效，后两条的
+/// 效果是"已经做过的事"（`OpStatus::Duplicate`）。第一版服务端只把"曾经生效过"
+/// 的键回复成已接受，于是后两条既不生效也不被确认 —— 两个人永远停在待确认状态。
+#[test]
+fn concurrent_same_field_edits_do_not_leave_anyone_blocked() {
+    let mut cluster = Cluster::new();
+
+    // 起点：一个三端都看得到的片段。
+    let _ = cluster.local_insert("alice", "clip-shared", "track-video-1", 0);
+    assert_eq!(cluster.flush("alice"), 1, "起点插入必须生效");
+    for actor in ACTORS {
+        let _ = cluster.pull(actor);
+    }
+    cluster.assert_sees(&["clip-shared"], "插入同步之后");
+
+    // 三端**并发**删除同一个片段（三条不同的 op，效果相同）。
+    for actor in ACTORS {
+        let _ = cluster
+            .session_mut(actor)
+            .delete_clip("clip-shared", DeletePolicy::Eager, 0);
+    }
+    for actor in ["carol", "bob", "alice"] {
+        assert_eq!(
+            cluster.flush(actor),
+            1,
+            "{actor} 的删除没有被回复成已接受 —— 它会**永远**停在待确认队列里\
+             （界面上表现为「我这次编辑一直没被确认」，而零阻塞正是 B1 的判据之一）"
+        );
+    }
+    for actor in ACTORS {
+        let _ = cluster.pull(actor);
+    }
+
+    cluster.assert_converged("三端并发删除同一片段之后");
+    cluster.assert_no_blocking("三端并发删除同一片段之后");
+    cluster.assert_wire_was_used();
+}
+
 /// 三人协同的**编辑类型不只插入**：移动 / 裁剪 / 删除也要能收敛。
 ///
 /// 只测插入会漏掉一大类风险：`MoveClipOp` / `TrimClipOp` / `DeleteClipOp`
