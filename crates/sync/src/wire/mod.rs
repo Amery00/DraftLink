@@ -925,5 +925,85 @@ pub fn pull_response_from_wire(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Presence（WS2-03）：光标 / 视口广播
+// ---------------------------------------------------------------------------
+//
+// 这组转换**早该有**而一直没有：`proto/draftlink/timeline.proto` 的 `Cursor` 与
+// `op.proto` 的 `PresenceFrame` 从阶段 0 起就在契约里，但没有任何代码把它们
+// 接到线格式上 —— 也就是"契约里有、实际到不了对端"（与 G-51 同一类形态）。
+// 现在补齐**载荷**的转换；"presence 走哪条网络帧"仍缺一个帧标签（G-59）。
+
+/// 本地 `Cursor` → wire。
+///
+/// **空串 ⇄ `None`** 沿用本仓的既有约定（K-02）：proto3 的字符串字段没有
+/// "缺失"这个概念，用空串表达"没聚焦任何轨道"。反过来（[`cursor_from_wire`]）
+/// 也把空串还原成 `None` —— 四个方向都要一致，否则"没聚焦"与"聚焦到空 id"
+/// 会变成两个不同的状态，而它们本来就该是同一个。
+#[must_use]
+pub fn cursor_to_wire(cursor: &crate::message::Cursor) -> v1::Cursor {
+    v1::Cursor {
+        actor: cursor.actor.clone(),
+        focus_track_kind: cursor.focus_track_kind.map_or(0, track_kind_to_wire),
+        focus_track_id: cursor.focus_track_id.clone().unwrap_or_default(),
+        playhead: Some(rational_to_wire(cursor.playhead)),
+        at: cursor.at.as_ref().map(clock_to_wire),
+    }
+}
+
+/// wire → 本地 `Cursor`。
+pub fn cursor_from_wire(value: &v1::Cursor) -> SyncResult<crate::message::Cursor> {
+    // 空 `actor` 会让 presence 无法归属（`latest` 按 actor 索引），必须报错而不是收下。
+    if value.actor.is_empty() {
+        return Err(SyncError::Backend {
+            message: "Cursor.actor 为空：presence 帧无法归属到任何人".to_string(),
+        });
+    }
+    let playhead = value.playhead.as_ref().ok_or_else(|| SyncError::Backend {
+        message: "Cursor.playhead 缺失：光标位置是必填的".to_string(),
+    })?;
+    Ok(crate::message::Cursor {
+        actor: value.actor.clone(),
+        focus_track_kind: if value.focus_track_kind == 0 {
+            None
+        } else {
+            Some(track_kind_from_wire(value.focus_track_kind)?)
+        },
+        focus_track_id: if value.focus_track_id.is_empty() {
+            None
+        } else {
+            Some(value.focus_track_id.clone())
+        },
+        playhead: rational_from_wire(playhead)?,
+        // `at` 是**可选的观测时钟**：缺失不是一个错误（presence 不参与顺序判定），
+        // 因此这里不报错 —— 但也不能凭空造一个（那会让"没有时钟"与"时钟为零"混淆）。
+        at: value.at.as_ref().map(clock_from_wire).transpose()?,
+    })
+}
+
+/// 本地 `PresenceFrame` → wire。
+#[must_use]
+pub fn presence_frame_to_wire(frame: &crate::message::PresenceFrame) -> v1::PresenceFrame {
+    v1::PresenceFrame {
+        room_id: frame.room_id.clone(),
+        cursor: Some(cursor_to_wire(&frame.cursor)),
+        sent_at_unix_ms: frame.sent_at_unix_ms,
+    }
+}
+
+/// wire → 本地 `PresenceFrame`。
+pub fn presence_frame_from_wire(
+    value: &v1::PresenceFrame,
+) -> SyncResult<crate::message::PresenceFrame> {
+    let cursor = value.cursor.as_ref().ok_or_else(|| SyncError::Backend {
+        message: "PresenceFrame.cursor 缺失：没有光标就没有可广播的内容".to_string(),
+    })?;
+    Ok(crate::message::PresenceFrame {
+        room_id: value.room_id.clone(),
+        cursor: cursor_from_wire(cursor)?,
+        sent_at_unix_ms: value.sent_at_unix_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests;

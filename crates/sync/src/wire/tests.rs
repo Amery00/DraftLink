@@ -725,6 +725,90 @@ fn backfill_has_more_survives_the_wire_in_both_directions() {
     }
 }
 
+/// **Presence 载荷往返**（WS2-03）：`Cursor` 的可选字段四方向都保真。
+///
+/// # 为什么这组转换此前根本不存在（值得记一笔）
+///
+/// `proto/draftlink/timeline.proto` 的 `Cursor` 与 `op.proto` 的 `PresenceFrame`
+/// 从阶段 0 起就在契约里，但**没有任何代码把它们接到线格式** ——
+/// 也就是"契约里有、实际到不了对端"。这与 G-51（wire 契约有名无实）是同一类形态，
+/// 只不过那一处已经修好，这一处一直没人走到。
+///
+/// 判据的重点是 `focus_track_kind` / `focus_track_id` / `at` 这三个**可选**字段：
+/// proto3 没有"缺失"这个概念（枚举默认 0、字符串默认空串），因此空串 ⇄ `None` 的
+/// 约定必须在**四个方向**都一致（K-02）。少了任何一边，"没聚焦"与"聚焦到空 id"
+/// 就会变成两个不同状态 —— 而它们本来就该是同一个。
+#[test]
+fn presence_payload_round_trips_through_bytes() {
+    // ① 全字段齐全的光标。
+    let full = crate::message::Cursor {
+        actor: "alice".to_string(),
+        focus_track_kind: Some(TrackKind::Sequence),
+        focus_track_id: Some("track-video-1".to_string()),
+        playhead: Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367)),
+        at: Some(clock(7, "alice", 3)),
+    };
+    let frame = crate::message::PresenceFrame {
+        room_id: "room-1".to_string(),
+        cursor: full.clone(),
+        sent_at_unix_ms: 1_768_487_400_000,
+    };
+    let bytes = encode(&presence_frame_to_wire(&frame));
+    let decoded: v1::PresenceFrame = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let back = presence_frame_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        back, frame,
+        "PresenceFrame 过字节必须逐字段不变（含除不尽的一帧 100100/3）"
+    );
+
+    // ② 可选字段全为 `None` 的光标：空串必须还原成 `None`（而不是 `Some(\"\")`）。
+    let bare = crate::message::Cursor {
+        actor: "bob".to_string(),
+        focus_track_kind: None,
+        focus_track_id: None,
+        playhead: Rational::ZERO,
+        at: None,
+    };
+    let bare_wire: v1::Cursor =
+        decode(&encode(&cursor_to_wire(&bare))).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        bare_wire.focus_track_id, "",
+        "空串是 proto3 表达「没有」的方式"
+    );
+    let bare_back = cursor_from_wire(&bare_wire).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        bare_back, bare,
+        "四个方向都必须把空串与 None 视为同一个状态（K-02）"
+    );
+
+    // ③ 缺 `playhead` 必须报错而不是取默认值（0 是一个**合法**位置，
+    //    凭空补 0 会让"没有位置"伪装成"位置在开头"）。
+    let mut missing_playhead: v1::Cursor =
+        decode(&encode(&cursor_to_wire(&bare))).unwrap_or_else(|e| unreachable!("{e}"));
+    missing_playhead.playhead = None;
+    assert!(
+        cursor_from_wire(&missing_playhead).is_err(),
+        "Cursor.playhead 缺失时必须报错"
+    );
+
+    // ④ 空 `actor` 必须报错：presence 按 actor 索引，无归属的光标无处安放。
+    let mut anonymous: v1::Cursor =
+        decode(&encode(&cursor_to_wire(&bare))).unwrap_or_else(|e| unreachable!("{e}"));
+    anonymous.actor = String::new();
+    assert!(
+        cursor_from_wire(&anonymous).is_err(),
+        "Cursor.actor 为空时必须报错"
+    );
+
+    // ⑤ 缺 `cursor` 的 presence 帧必须报错（没有光标就没有可广播的内容）。
+    let mut headless: v1::PresenceFrame = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    headless.cursor = None;
+    assert!(
+        presence_frame_from_wire(&headless).is_err(),
+        "PresenceFrame.cursor 缺失时必须报错"
+    );
+}
+
 /// 泛型编解码通路（`encode` / `decode`）在真实消息上可用。
 #[test]
 fn generic_encode_decode_works_on_real_messages() {

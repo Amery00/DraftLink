@@ -11,7 +11,9 @@
 //! - 幂等去重（[`DedupSet`]，同一 `(actor, seq)` 只生效一次）；
 //! - 离线续编与重连合并（WS2-02「断网 30 分钟改动 100% 合并」）；
 //! - 乐观本地意图与「已确认状态 + 未确认意图」的合成查询（UI 幽灵态的基础）；
-//! - `PresenceFrame` 广播通道（20fps 预算，可丢帧且不影响正确性）。
+//! - `PresenceFrame` 广播通道（20fps 预算，可丢帧且不影响正确性）—— 见 [`presence`]。
+//!   **已知剩余**：presence **帧的载荷**已能过线格式（[`wire`]），但"它走哪条网络帧"
+//!   还需要一个新的帧标签 ⇒ 属协议变更，单独登记为 `known-gaps.md` 的 G-59。
 //!
 //! sync **不做**派生与合法性修复 —— 那是 `crates/model` 的职责；
 //! 修复回执走 `draftlink_model::RepairNotice` 原样透传。
@@ -39,6 +41,7 @@ pub mod message;
 pub mod multi_room;
 pub mod net;
 pub mod op_json;
+pub mod presence;
 pub mod room;
 pub mod session;
 #[cfg(test)]
@@ -57,6 +60,7 @@ pub use message::{
     PushOpsRequest, PushOpsResponse,
 };
 pub use multi_room::{MultiRoom, RoomPolicy, RoomRegistry};
+pub use presence::{PresenceBudget, PresenceChannel, PublishOutcome};
 pub use room::{backend_error, AuditEntry, ClientRoom, Member, PushOutcome, Role, SERVER_ACTOR};
 pub use session::{
     confirmed_ops_of, ClientSession, Origin, PendingIntent, RemoteOutcome, SessionStats,
