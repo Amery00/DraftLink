@@ -40,9 +40,11 @@
 //! `PersistentRoom` —— 这是刻意的：驱动要验的是**协议语义**，不是某个实现的内部结构。
 
 pub mod error;
+pub mod registry;
 pub mod storage;
 
 pub use error::{ServerError, ServerResult};
+pub use registry::{EvictionPolicy, LoadedRoom, RoomDirectory};
 pub use storage::{FileStorage, PersistentRoom, Storage, META_FILE, META_SCHEMA_VERSION, OPS_FILE};
 
 // 服务端的核心实现住在 `draftlink-sync` 里（`room` 模块）：房间、成员、审计、
