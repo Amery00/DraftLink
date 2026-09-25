@@ -28,7 +28,7 @@
   "bundle": {
     "active": true,
     "targets": ["msi", "dmg"],
-    "icon": ["icons/icon.ico", "icons/icon.icns"],
+    "icon": ["icons/icon.ico", "icons/icon.png", "icons/icon.icns"],
     "copyright": "DraftLink",
     "category": "Video",
     "shortDescription": "协同剪辑时间线",

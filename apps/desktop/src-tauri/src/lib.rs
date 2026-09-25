@@ -40,6 +40,13 @@ pub mod journal;
 pub mod project_file;
 pub mod sha256;
 
+// 图标资产的判据（**只在测试里编译**）。见 `icon_tests.rs` 的模块文档：
+// 它守两件事 ——「tauri.conf.json 声明的图标存在且结构合法」与
+// 「非 Windows 构建期真正要读的 icons/icon.png 也在」（后者**不在配置里**，
+// 正是它被漏掉的原因）。
+#[cfg(test)]
+mod icon_tests;
+
 /// 当前墙钟时间（Unix 毫秒）。
 ///
 /// **只用于取证包的到达溯源**（规范 §4 的 `received_at_unix_ms`），
