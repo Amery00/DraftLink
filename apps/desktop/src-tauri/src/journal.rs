@@ -394,20 +394,26 @@ fn read_ops(path: &Path) -> Result<JournalContents, JournalError> {
         // - 引入溯源之前：一条**裸 op**。
         // 只认新形状的话，升级一次就会把旧日志判成"损坏" —— 而"读得回来"正是
         // 崩溃恢复日志唯一的存在理由（宁可溯源是 `unknown`，也不能读不出 op）。
-        let (op_value, prov) = match parsed.get("op") {
-            Some(inner) => {
-                let source = parsed
-                    .get("source")
-                    .and_then(json::Json::as_str)
-                    .map(Source::from_tag)
-                    .unwrap_or(Source::Unknown);
+        //
+        // 判定要求 `op` 与 `source` **同时**存在，而不是只看 `op`：op 的顶层键是
+        // `id` / `room_id` / `model_version` / `kind` / `payload`，今天没有 `op`，
+        // 但"将来某个 payload 字段叫 op"并不是不可能的 —— 那时只看 `op` 会把一条
+        // **旧记录**判成新形状，进而解析出一个不存在的外壳 op（表现为"日志损坏"）。
+        let (op_value, prov) = match (parsed.get("op"), parsed.get("source")) {
+            (Some(inner), Some(source)) => {
                 let received_at_unix_ms = parsed
                     .get("received_at_unix_ms")
                     .and_then(json::Json::as_u64)
                     .unwrap_or(0);
-                (inner, Provenance::new(received_at_unix_ms, source))
+                (
+                    inner,
+                    Provenance::new(
+                        received_at_unix_ms,
+                        Source::from_tag(source.as_str().unwrap_or_default()),
+                    ),
+                )
             }
-            None => (&parsed, Provenance::unknown()),
+            _ => (&parsed, Provenance::unknown()),
         };
         let op = match crate::project_file::op_from_json(op_value) {
             Ok(op) => op,
