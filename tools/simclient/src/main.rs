@@ -12,8 +12,12 @@
 //! 2. **确定性**：`--seed` 相同 → 操作序列、派生摘要、状态指纹、事件日志**字节级相同**。
 //!    随机数用自研 SplitMix64（workspace 里没有 rand，也不引入新依赖），
 //!    所有集合遍历都走 `BTreeMap`/`Vec` 的确定顺序。
-//! 3. **阶段 0 不做网络**：`Transport` 只是一个接口占位，本地内存实现仅负责登记 op，
-//!    **不模拟**并发、乱序、重连与离线合并 —— 真传输在 **B1（WS2-02）** 接。
+//! 3. **本机器人暂不接网络**：`Transport` 在这里只是接口 + 本地内存实现（只负责登记 op），
+//!    **不模拟**并发、乱序、重连与离线合并。
+//!    ⚠️ 注意这条的**理由**：真实 TCP 端点、真实服务端进程（`draftlink-server`）、
+//!    真实客户端路径（`ClientSession` + `TcpTransport`）现在都已具备 —— 缺的是
+//!    **这台机器人还没接上去**，因此它参与不了"三个客户端各是一个 OS 进程"的浸泡。
+//!    登记为 [`known-gaps.md`](../../docs/process/known-gaps.md) 的 **G-69**。
 //!    把"本地内存"说成"已同步"是自欺，会让长跑测试给出假的安全感。
 //!
 //! # 用法
@@ -397,7 +401,7 @@ fn value_after(raw: &[String], index: &mut usize, flag: &str) -> Result<String, 
 
 /// 打印用法。
 fn print_usage() {
-    println!("DraftLink SimClient —— 无头测试机器人（阶段 0 不做网络，见 README）");
+    println!("DraftLink SimClient —— 无头测试机器人（本机器人暂不接网络，见 G-69 与 README）");
     println!();
     println!("用法：");
     println!("  simclient --room <id> --actor <name> --scenario <name> --seed <u64> [--steps <n>] [--log <path>] [--quiet]");

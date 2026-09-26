@@ -48,11 +48,13 @@ cargo run -p draftlink-simclient -- --scenario trim --seed 7 --steps 50 --log tr
 
 ## 阶段 0 的边界（**必须知道**，否则会得到假的安全感）
 
-1. **不做网络**。`Transport` trait 已经有接口，但实现只有 `LocalMemoryTransport`：
+1. **本机器人不做网络**。`Transport` trait 已经有接口，但实现只有 `LocalMemoryTransport`：
    它做幂等登记（同一 `(actor, seq)` 重复投递只登记一次）与 `pull`，**不模拟**并发连接、
    乱序到达、重连、离线合并、服务端权威时钟。
-   **真传输在 B1 接入（WS2-02）**，接口保持不变 —— 机器人的业务调用点长在 trait 上，
-   B1 换实现时不必改业务逻辑。
+   ⚠️ 这条的**理由**在 B1 变了：真实 TCP 端点、真实服务端进程（`draftlink-server`）、真实
+   客户端路径（`ClientSession` + `TcpTransport`）都已具备 —— 缺的是**这台机器人还没接上去**
+   （登记为 [`known-gaps.md`](../../docs/process/known-gaps.md) 的 **G-69**：两个参数即可，
+   `--connect <addr>` + `--seconds <n>`）。接口保持不变，因此换实现时不必改业务逻辑。
 2. **单客户端**。VS-03 要求的「3 客户端 8 小时长跑」是 B1 之后的事；
    本工具当前只验证「序列可复现 + 日志可回放 + 修复可见」。
 3. **随机数自研**（SplitMix64）。workspace 依赖表里没有 `rand`，且"不新增第三方依赖"是硬纪律；

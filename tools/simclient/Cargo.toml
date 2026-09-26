@@ -14,7 +14,11 @@ path = "src/main.rs"
 
 [dependencies]
 # 关键纪律：**复用**唯一一份工程模型（手册 §1.1），不重写模型、不重写派生引擎。
-# 阶段 0 不依赖 draftlink-sync：网络交互用本地内存 Transport 占位（B1 / WS2-02）。
+#
+# 仍然**不**依赖 `draftlink-sync`：网络交互用的是本文件里的 `LocalMemoryTransport`
+# ——一个**进程内**的假房间。这**不是**"B1 的传输还没做"（真实 TCP 端点、真实服务端
+# 进程、真实客户端路径在本轮都已具备），而是**这台机器人还没接上去**：它因此无法
+# 参与"三个客户端各是一个 OS 进程"的浸泡，见 `docs/process/known-gaps.md` 的 **G-69**。
 draftlink-model = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
