@@ -805,6 +805,8 @@ name = "draftlink-simclient"
 version = "0.1.0"
 dependencies = [
  "draftlink-model",
+ "draftlink-server",
+ "draftlink-sync",
  "proptest",
  "serde",
  "serde_json",

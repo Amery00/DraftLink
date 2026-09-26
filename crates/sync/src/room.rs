@@ -303,6 +303,7 @@ impl ClientRoom {
         let write_allowed = role.can_write();
 
         let mut accepted = Vec::new();
+        let mut refused = Vec::new();
         let mut repairs = Vec::new();
         let mut statuses = BTreeMap::new();
 
@@ -344,7 +345,12 @@ impl ClientRoom {
                 // 终局拒绝（`Refused`）同样**不**回复接受 —— 它没有生效。区别在审计流里：
                 // `Rejected` 是"还在等依赖"，`Refused` 是"重试也不会成立"，事后的取证
                 // 必须能分开这两件事（否则"改了没反应"到底是等还是被拒就无从判断）。
-                OpStatus::Rejected | OpStatus::Refused => {}
+                OpStatus::Rejected => {}
+                // 但**终局拒绝必须单独回传**（CHG-2026-003）：它既不进 `accepted`，
+                // 也**不会**随补发回来（补发只取生效过的 op，否则会变成每轮重发同一条
+                // 永远不生效的 op 的永动机）。少了这一句，发起端的待确认队列永久不归零 ——
+                // 而它连"为什么"都拿不到（B-51）。
+                OpStatus::Refused => refused.push(op.id.clone()),
             }
             repairs.extend(outcome.repairs.iter().cloned());
             statuses.insert(op.key(), status);
@@ -363,7 +369,11 @@ impl ClientRoom {
         let _ = self.store.drain_deferred();
 
         Ok(PushOutcome {
-            response: PushOpsResponse { accepted, repairs },
+            response: PushOpsResponse {
+                accepted,
+                refused,
+                repairs,
+            },
             statuses,
         })
     }

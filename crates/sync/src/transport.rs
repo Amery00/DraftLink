@@ -454,6 +454,7 @@ impl InMemoryTransport {
             self.held.extend(request.ops.iter().cloned());
             return Ok(PushOpsResponse {
                 accepted: Vec::new(),
+                refused: Vec::new(),
                 repairs: Vec::new(),
             });
         }
@@ -466,6 +467,7 @@ impl InMemoryTransport {
                 .extend(ordered.into_iter().map(|op| (steps, op)));
             return Ok(PushOpsResponse {
                 accepted: Vec::new(),
+                refused: Vec::new(),
                 repairs: Vec::new(),
             });
         }
@@ -546,6 +548,7 @@ impl Backend for NoBackend {
         // 已连接但没有对端：如实回"没送到"（op 留在待确认队列里等重连）。
         Ok(PushOpsResponse {
             accepted: Vec::new(),
+            refused: Vec::new(),
             repairs: Vec::new(),
         })
     }

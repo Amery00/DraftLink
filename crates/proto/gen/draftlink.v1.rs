@@ -354,6 +354,8 @@ pub struct PushOpsResponse {
     pub accepted: ::prost::alloc::vec::Vec<OpId>,
     #[prost(message, repeated, tag = "2")]
     pub repairs: ::prost::alloc::vec::Vec<RepairNotice>,
+    #[prost(message, repeated, tag = "3")]
+    pub refused: ::prost::alloc::vec::Vec<OpId>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RepairNotice {

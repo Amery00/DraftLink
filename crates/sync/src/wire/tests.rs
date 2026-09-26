@@ -32,6 +32,50 @@ fn op_id(lamport: u64, actor: &str, seq: u64) -> OpId {
     OpId::new(clock(lamport, actor, seq))
 }
 
+/// **终局拒绝的 id 列表过字节不漂**（CHG-2026-003）。
+///
+/// 推送响应此前**没有任何线格式判据** —— 也就是说，`accepted` / `repairs` 过 bytes
+/// 是否保真从来没被验证过。这个变更既然往响应里加了一列，就顺手把它补上：
+/// 这一列一旦漂了，症状是"意图挂着但没人知道为什么"，属于最难查的那一类。
+#[test]
+fn push_response_refused_ids_survive_the_wire_in_both_directions() {
+    let response = crate::message::PushOpsResponse {
+        accepted: vec![op_id(7, "alice", 3)],
+        refused: vec![op_id(60, "alice", 60), op_id(61, "bob", 2)],
+        repairs: Vec::new(),
+    };
+    let wire = push_response_to_wire(&response);
+    let back = push_response_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        back, response,
+        "终局拒绝的 id 列表必须逐字段往返（顺序也要一致：它是确定性输出）"
+    );
+
+    // 空列表也要能表达："没有终局拒绝"与"服务端没这个字段"在客户端侧降级相同，
+    // 因此这里只要求不炸、不造出东西来。
+    let empty = crate::message::PushOpsResponse {
+        accepted: Vec::new(),
+        refused: Vec::new(),
+        repairs: Vec::new(),
+    };
+    let back = push_response_from_wire(&push_response_to_wire(&empty))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back, empty);
+}
+
+/// **字节确定性**：同一份推送响应编两次必须逐字节相同（取证包与判据都依赖它）。
+#[test]
+fn push_response_encoding_is_byte_deterministic() {
+    let response = crate::message::PushOpsResponse {
+        accepted: vec![op_id(1, "alice", 1), op_id(2, "bob", 1)],
+        refused: vec![op_id(3, "carol", 1)],
+        repairs: Vec::new(),
+    };
+    let first = push_response_to_wire(&response).encode_to_vec();
+    let second = push_response_to_wire(&response).encode_to_vec();
+    assert_eq!(first, second, "同一条响应编两次必须逐字节相同");
+}
+
 fn envelope(kind: Operation) -> Op {
     Op {
         id: op_id(7, "alice", 3),

@@ -46,15 +46,42 @@ cargo run -p draftlink-simclient -- --scenario trim --seed 7 --steps 50 --log tr
 
 > 上面 `op` / `derived` 为节省篇幅做了删节；真实日志是完整、可回放的。
 
+## 接真实服务端（`--connect`，B1）
+
+```bash
+# 1) 起服务端（另一个进程）
+cargo run -p draftlink-server -- --dir ./run/rooms --bind 127.0.0.1:7878
+# 2) 三个客户端各自一个进程（这就是 VS-03 要的形态）
+cargo run -p draftlink-simclient -- --connect 127.0.0.1:7878 --room r1 --actor alice \
+      --scenario mixed --seed 1 --seconds 600 --throttle-ms 50 --settle-seconds 10 --quiet
+# …bob / carol 同一条命令换 --actor 与 --seed
+```
+
+`--connect` 走的是**与桌面端同一条**客户端路径（`ClientSession` + `TcpTransport`），
+因此它判得到桌面端会踩到的东西 —— 接上去的第一次运行就判出了 **B-51**
+（服务端"终局拒绝"没有回传通道 ⇒ 意图永久挂起），见
+[`CHG-2026-003`](../../docs/contracts/CHG-2026-003-refused-ops-must-be-reported.md)。
+
+**用法要点**：
+
+- `--seconds` 与 `--steps` 同时给时**先到者为准**；只给 `--seconds` 时**不限步数**
+  （默认 200 步会让"1 小时浸泡"在第 200 步就结束，而那种"看起来跑了很久"最贵）；
+- `--settle-seconds`：停止编辑之后**继续推拉**的窗口。并发浸泡靠它收敛到同一指纹；
+  它同时是"未确认意图的最后一次重试机会"（服务端的暂缓 op 可能这时才等到依赖）；
+- 摘要行是**一行、字段固定、可 grep** 的：`SIM_NET room=… actor=… rounds=… accepted=…
+  pulled=… repairs=… rejected=… pending=… elapsed_ms=… fingerprint=…`。
+  **`pending` 不为零 ⇒ 退出码非零**（零阻塞是 B1 的硬判据）；
+  `rejected>0` **不是失败**：生成器有 1/4 概率把属性写向工程本身（工程级设置属契约级，
+  内核判终局拒绝），而它已经被**当场结清并留下可见原因**；
+- 三个进程的**最终指纹必须相同**（拿 `SIM_NET` 行的 `fingerprint=` 直接比）。
+
 ## 阶段 0 的边界（**必须知道**，否则会得到假的安全感）
 
-1. **本机器人不做网络**。`Transport` trait 已经有接口，但实现只有 `LocalMemoryTransport`：
-   它做幂等登记（同一 `(actor, seq)` 重复投递只登记一次）与 `pull`，**不模拟**并发连接、
-   乱序到达、重连、离线合并、服务端权威时钟。
-   ⚠️ 这条的**理由**在 B1 变了：真实 TCP 端点、真实服务端进程（`draftlink-server`）、真实
-   客户端路径（`ClientSession` + `TcpTransport`）都已具备 —— 缺的是**这台机器人还没接上去**
-   （登记为 [`known-gaps.md`](../../docs/process/known-gaps.md) 的 **G-69**：两个参数即可，
-   `--connect <addr>` + `--seconds <n>`）。接口保持不变，因此换实现时不必改业务逻辑。
+1. **默认仍然是本地内存模式**（`LocalMemoryTransport`）：它做幂等登记（同一 `(actor, seq)`
+   重复投递只登记一次）与 `pull`，**不模拟**并发连接、乱序到达、重连、离线合并、服务端权威时钟。
+   ⚠️ 这条的**理由**在 B1 变了两次：先是真实 TCP 端点/真实服务端进程/真实客户端路径都已具备，
+   而"这台机器人还没接上去"（G-69）；**现在它已经接上去了**（`--connect`，见上一节）——
+   本地模式保留是因为"跑一次机器人"不该**必须**先有个服务端。
 2. **单客户端**。VS-03 要求的「3 客户端 8 小时长跑」是 B1 之后的事；
    本工具当前只验证「序列可复现 + 日志可回放 + 修复可见」。
 3. **随机数自研**（SplitMix64）。workspace 依赖表里没有 `rand`，且"不新增第三方依赖"是硬纪律；

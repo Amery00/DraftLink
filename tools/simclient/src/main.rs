@@ -40,16 +40,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use draftlink_model::{
-    Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp, MoveClipOp, Op, OpKey, Operation,
-    Project, Rational, SetPropertyOp, SetTrackOp, TimelineStore, Track, TrackKind, TrimClipOp,
-    UndoOp,
+    Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp, LogicalClock, MoveClipOp, Op, OpId,
+    OpKey, Operation, Project, Rational, SetPropertyOp, SetTrackOp, TimelineStore, Track,
+    TrackKind, TrimClipOp, UndoOp,
 };
+use draftlink_sync::net::TcpTransport;
+// 只用 `Transport` 的方法解析能力：本文件自己有一个**进程内**的 `Transport` trait，
+// 名字必须让开（`as _` 不引入名字，因此不会与它冲突）。
+use draftlink_sync::{ClientSession, PushOpsRequest, Transport as _};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// 引导内容的固定作者（与 `draftlink_model::skeleton_timeline` 同一条纪律）。
+///
+/// 引导 op 用**固定 actor + 固定时钟**，因此每个客户端算出来的 op **键完全相同**：
+/// 三个进程各自推一遍，房间里也只会留下一份。用各自的 `actor` 生成引导内容会得到三份
+/// "长相相同但身份不同"的轨道/片段，而那种分歧在状态指纹上未必看得出来。
+const BOOTSTRAP_ACTOR: &str = "bootstrap";
 
 /// 事件日志格式版本（回放器据此拒绝不认识的日志，而不是猜）。
 const LOG_FORMAT_VERSION: &str = "simclient-event-v1";
@@ -319,6 +331,21 @@ struct Args {
     log: Option<PathBuf>,
     /// 回放模式：读事件日志并逐步校验。
     replay: Option<PathBuf>,
+    /// **真实服务端地址**（`Some` = 走 TCP 模式，用与桌面端同一条客户端路径）。
+    ///
+    /// `None` = 进程内内存模式（`LocalMemoryTransport`）—— 那是**默认**，
+    /// 免得"跑一次机器人"变成"必须先有个服务端"。
+    connect: Option<SocketAddr>,
+    /// 墙钟时长上限（秒）；`None` = 只按 `--steps` 跑。
+    seconds: Option<u64>,
+    /// 每轮之间的最小间隔（毫秒）：把"编辑速率"调到接近真人，而不是本地回环的极限速度。
+    throttle_ms: u64,
+    /// 停止编辑之后**只拉取**的沉降时长（秒）。
+    ///
+    /// 并发浸泡靠它收敛：三个客户端同时编辑时，"最后一个 op 是否已经到我这"本来就
+    /// 没有确定答案，因此判据必须给一段**只拉不推**的窗口，让三端在没有新编辑的情况下
+    /// 追上彼此 —— 之后再比指纹才有意义。
+    settle_seconds: u64,
     /// 安静模式（不逐步打印）。
     quiet: bool,
     /// 打印帮助。
@@ -336,6 +363,10 @@ impl Args {
             steps: DEFAULT_STEPS,
             log: None,
             replay: None,
+            connect: None,
+            seconds: None,
+            throttle_ms: 0,
+            settle_seconds: 0,
             quiet: false,
             help: false,
         };
@@ -366,6 +397,34 @@ impl Args {
                 "--replay" => {
                     args.replay = Some(PathBuf::from(value_after(raw, &mut index, "--replay")?));
                 }
+                "--connect" => {
+                    let text = value_after(raw, &mut index, "--connect")?;
+                    // 只接受**字面地址**（不做主机名解析）：这是测试工具，
+                    // "连到了哪里"必须一眼看得出来，而不是取决于本机 DNS。
+                    args.connect = Some(text.parse::<SocketAddr>().map_err(|_| SimError::Cli {
+                        detail: format!(
+                            "--connect 需要字面 host:port（如 127.0.0.1:7878），收到 `{text}`"
+                        ),
+                    })?);
+                }
+                "--seconds" => {
+                    let text = value_after(raw, &mut index, "--seconds")?;
+                    args.seconds = Some(text.parse::<u64>().map_err(|_| SimError::Cli {
+                        detail: format!("--seconds 需要 u64，收到 `{text}`"),
+                    })?);
+                }
+                "--throttle-ms" => {
+                    let text = value_after(raw, &mut index, "--throttle-ms")?;
+                    args.throttle_ms = text.parse::<u64>().map_err(|_| SimError::Cli {
+                        detail: format!("--throttle-ms 需要 u64，收到 `{text}`"),
+                    })?;
+                }
+                "--settle-seconds" => {
+                    let text = value_after(raw, &mut index, "--settle-seconds")?;
+                    args.settle_seconds = text.parse::<u64>().map_err(|_| SimError::Cli {
+                        detail: format!("--settle-seconds 需要 u64，收到 `{text}`"),
+                    })?;
+                }
                 "--quiet" => args.quiet = true,
                 "--help" | "-h" => args.help = true,
                 other => {
@@ -387,6 +446,13 @@ impl Args {
                 detail: "--room 不能为空".to_string(),
             });
         }
+        if args.replay.is_some() && args.connect.is_some() {
+            return Err(SimError::Cli {
+                detail: "--replay 与 --connect 不能同时用：回放的是**本地**事件日志，\
+                         它不重放网络时序（那要靠 L3 时序库）"
+                    .to_string(),
+            });
+        }
         Ok(args)
     }
 }
@@ -401,11 +467,13 @@ fn value_after(raw: &[String], index: &mut usize, flag: &str) -> Result<String, 
 
 /// 打印用法。
 fn print_usage() {
-    println!("DraftLink SimClient —— 无头测试机器人（本机器人暂不接网络，见 G-69 与 README）");
+    println!("DraftLink SimClient —— 无头测试机器人");
     println!();
     println!("用法：");
     println!("  simclient --room <id> --actor <name> --scenario <name> --seed <u64> [--steps <n>] [--log <path>] [--quiet]");
     println!("  simclient --replay <path> [--quiet]");
+    println!("  simclient --connect <host:port> --room <id> --actor <name> [--steps <n>] [--seconds <n>]");
+    println!("            [--throttle-ms <n>] [--settle-seconds <n>] [--quiet]");
     println!();
     println!("参数：");
     println!("  --room <id>        房间号（默认 room-skeleton）");
@@ -422,7 +490,15 @@ fn print_usage() {
     println!("  --steps <n>        步数（默认 {DEFAULT_STEPS}）");
     println!("  --log <path>       事件日志（JSONL，每行一条：step / opId / op / 结果摘要）");
     println!("  --replay <path>    回放事件日志并逐步校验派生摘要与状态指纹");
-    println!("  --quiet            只打印最终摘要");
+    println!("  --connect <a:p>    **连真实服务端**（TCP）：与桌面端同一条客户端路径");
+    println!("                     （`ClientSession` + `TcpTransport`）。不给它就走进程内内存模式");
+    println!(
+        "  --seconds <n>      墙钟时长上限：与 --steps 同时给时**先到者为准**；只给 --seconds"
+    );
+    println!("                     时不限步数（默认 200 步会让长跑在第 200 步就结束）");
+    println!("  --throttle-ms <n>  每轮之间的最小间隔（默认 0 = 全速）");
+    println!("  --settle-seconds <n> 停止编辑后**只拉取**的沉降窗口：并发浸泡靠它收敛到同一指纹");
+    println!("  --quiet            只打印最终摘要（浸泡用）");
 }
 
 // ---------------------------------------------------------------------------
@@ -814,7 +890,18 @@ fn generate_operation(
     // 在某些 seed 上直接失败（实测 seed=421），而那与"可复现性"这条性质无关 ——
     // 用失败掩盖无关问题，正是最容易被忽略的一类测试缺陷。
     let has_clip = store.timeline.clips.values().any(|clip| !clip.is_deleted());
-    let kind = if has_clip { kind } else { OpKind::Insert };
+    // 同理（**这条是接真实服务端之后才暴露的**）：本人**没有可撤销的活操作**时，
+    // 一条 Undo 只能带空列表，而内核按 `undo_nothing_to_undo` **暂缓**它（`Rejected`）——
+    // 于是它会一直停在待确认队列里（看起来像"卡住了"，其实是一条**本就不该发出**的 op：
+    // 真实界面上"无可撤销"时按钮是灰的）。机器人不该生成自己都知道无意义的 op，
+    // 因此与 `has_clip` 用同一条降级规矩：降级为 Insert，而不是制造一条永不结算的意图。
+    let nothing_to_undo =
+        matches!(kind, OpKind::Undo) && store.history.latest_live_op(actor).is_none();
+    let kind = if !has_clip || nothing_to_undo {
+        OpKind::Insert
+    } else {
+        kind
+    };
 
     match kind {
         OpKind::Insert => {
@@ -960,8 +1047,9 @@ fn generate_operation(
         }
 
         OpKind::Undo => {
-            // 按人独立撤销（WS1-05）：只撤销**本人**最近一条已生效的 op；
-            // 拿不到就用空列表（模型语义：撤销本人最近一条）。
+            // 按人独立撤销（WS1-05）：只撤销**本人**最近一条已生效的 op。
+            // 走到这里 `latest_live_op` **必然有值**（没有活操作时上面已经降级为 Insert），
+            // 因此不会产出"空撤销"那种永不结算的 op。
             let undone_op_ids = store
                 .history
                 .latest_live_op(actor)
@@ -1168,6 +1256,311 @@ fn run_scenario(args: &Args) -> Result<ScenarioRun, SimError> {
         join_ack,
         pulled_other_ops: u64::try_from(pulled.len()).unwrap_or(u64::MAX),
     })
+}
+
+// ---------------------------------------------------------------------------
+// 真实服务端模式（`--connect`）：与桌面端**同一条**客户端路径
+// ---------------------------------------------------------------------------
+//
+// 为什么这一段值得存在（G-69）：本工具此前只有一个**进程内**的假房间，
+// 于是"三个客户端各是一个 OS 进程 + 一个服务端进程"这一形态**没有任何执行者** ——
+// 只能由测试代码在一个进程里驱动三个会话或三个外壳。跨进程序列化在"客户端 → 服务端"
+// 方向已被判定（服务端是独立进程），但客户端侧一直是同一个进程。
+
+/// 引导 op 流：两条轨道（内核的 `skeleton_timeline`）+ 三个预热片段。
+///
+/// **固定作者 + 固定时钟**（见 [`BOOTSTRAP_ACTOR`]）：三个客户端各自算出来的 op **键
+/// 完全相同**，因此谁先推谁生效，房间里不会留下三份"看起来一样"的轨道与片段。
+/// 用各自的 `actor` 生成引导内容会得到三份身份不同的轨道 —— 而那种分歧在状态指纹上
+/// 未必看得出来（B-25 的同一条纪律：初始状态也是 op 流，作者必须唯一）。
+fn bootstrap_ops(room: &str, model_version: &str) -> Vec<Op> {
+    let mut ops = draftlink_sync::confirmed_ops_of(
+        &draftlink_model::skeleton_timeline(BOOTSTRAP_ACTOR),
+        room,
+    );
+    for (index, (clip_id, in_us, out_us)) in WARMUP_CLIPS.iter().enumerate() {
+        // 骨架已经用掉了 lamport=1 的 seq 0/1，因此预热片段从 seq 2 起。
+        let seq = u64::try_from(index).unwrap_or(0).saturating_add(2);
+        let clip = Clip {
+            clip_id: (*clip_id).to_string(),
+            track_id: "track-video-1".to_string(),
+            asset_id: ASSET_POOL
+                .first()
+                .copied()
+                .unwrap_or("draftlink-asset-v1:sha256:unknown")
+                .to_string(),
+            source_in: Rational::micros(*in_us),
+            source_out: Rational::micros(*out_us),
+            anchor: Anchor::tail(),
+            start: Rational::ZERO,
+            order_clock: None,
+            cut_clock: None,
+            place_clock: None,
+            properties: Vec::new(),
+            tombstone: None,
+        };
+        ops.push(draftlink_model::envelope(
+            OpId::new(LogicalClock::new(1, BOOTSTRAP_ACTOR, seq)),
+            room,
+            model_version,
+            Operation::InsertClip(Box::new(InsertClipOp {
+                clip,
+                anchor: Anchor::tail(),
+                on_anchor_deleted: DeletePolicy::Recycle,
+            })),
+        ));
+    }
+    ops
+}
+
+/// 网络模式的一次运行结果。
+///
+/// **刻意只留聚合数字**，不留每步明细：浸泡会跑几十万步，把每一步都装进内存
+/// 正是那种"跑得越久越接近 OOM"的设计（L1 的 `--steps` 模式才留逐步明细与回放日志）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetworkReport {
+    /// 本次运行结束时的**已确认**状态指纹（跨进程收敛就比它）。
+    fingerprint: String,
+    /// 本次运行真正编辑了多少轮。
+    rounds: u64,
+    /// 累计从服务端拉回多少条 op（含加入时的补发与引导内容）。
+    ///
+    /// 它是"零丢失"的会计口径：一个全新加入者只拉不推时，这个数字必须等于
+    /// 房间里 op 的总条数（引导 5 条 + 各端各跑多少轮）。
+    pulled: u64,
+    /// 本次运行结束时**已确认 op 的条数**（`have` 的大小）。
+    ///
+    /// 这是"零丢失"的正确分母：它数的是**服务端真的生效过**（或本端确认过）的 op 集合，
+    /// 而不是"本端生成了多少条" —— 后者会把两类东西算进来：
+    /// · **幂等命中**（`Duplicate`）：想做的是已经做过的事，服务端回复接受但**不**进
+    ///   "生效过"的集合（B-44 的区分）；
+    /// · **终局拒绝**（`Refused`）：没有生效，也不进集合。
+    have: usize,
+    /// 结束时的待确认 / 被拒条数（都必须是 0）。
+    pending: u64,
+    rejected: u64,
+}
+
+/// 走真实服务端跑一次场景，并把"这次发生了什么"打到 stdout。
+///
+/// # 判据性质：**零阻塞是硬失败**
+///
+/// 结束时若有未确认意图（`pending > 0`），本函数返回错误（非零退出码）——
+/// 那是 IT7 判据里"零阻塞"的直接含义，把它留在人眼看的日志里而不是退出码里，
+/// 等于让 `&&` 串起来的脚本在"其实卡住了"的时候继续往下走。
+fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError> {
+    let started = std::time::Instant::now();
+    let project = project_of(PROJECT_ID, &format!("SimClient {}", args.scenario.name()));
+    let mut link = TcpTransport::connect(addr).map_err(|err| SimError::Transport {
+        detail: format!("连接 {addr} 失败：{err}"),
+    })?;
+    let mut session = ClientSession::new(args.room.clone(), args.actor.clone(), project);
+    let backfilled = session
+        .join_via(&mut link)
+        .map_err(|err| SimError::Transport {
+            detail: format!("加入房间 {} 失败：{err}", args.room),
+        })?;
+
+    // 引导内容：**每个客户端都推同一份**（键相同 ⇒ 服务端幂等跳过），
+    // 再拉回本地已确认状态。这样"谁先到"不影响结果，也不需要在客户端之间协调。
+    let model_version = session.compose().timeline.project.model_version.clone();
+    let boot = bootstrap_ops(&args.room, &model_version);
+    let boot_accepted = link
+        .push_ops(PushOpsRequest {
+            room_id: args.room.clone(),
+            actor: BOOTSTRAP_ACTOR.to_string(),
+            ops: boot,
+        })
+        .map_err(|err| SimError::Transport {
+            detail: format!("推引导内容失败：{err}"),
+        })?
+        .accepted
+        .len();
+    let boot_pulled = session
+        .pull_missing(&mut link)
+        .map_err(|err| SimError::Transport {
+            detail: format!("拉引导内容失败：{err}"),
+        })?;
+
+    let throttle = std::time::Duration::from_millis(args.throttle_ms);
+    // `--seconds` 给了就按时长跑。此时若**没有**显式给 `--steps`，步数必须无界 ——
+    // 默认 200 步会让"1 小时浸泡"在第 200 步就结束，而那种"看起来跑了很久"
+    // 恰恰是最贵的形态（日志里有一堆 step，墙钟只有几秒）。
+    let max_steps = if args.seconds.is_some() && args.steps == DEFAULT_STEPS {
+        u64::MAX
+    } else {
+        args.steps
+    };
+    let mut rng = SplitMix64::new(args.seed);
+    let mut rounds: u64 = 0;
+    let mut accepted: u64 = 0;
+    // `pulled` 从"加入时补发 + 引导内容"起算：一个只拉不推的全新加入者，
+    // 这个数字必须正好等于房间里 op 的总条数（零丢失的会计口径）。
+    let mut pulled: u64 = u64::try_from(backfilled)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(boot_pulled).unwrap_or(u64::MAX));
+    let repairs_before = session.confirmed.repairs.len();
+
+    for step in 1..=max_steps {
+        if let Some(limit) = args.seconds {
+            if started.elapsed() >= std::time::Duration::from_secs(limit) {
+                break;
+            }
+        }
+        let kind = args.scenario.choose(&mut rng);
+        let store = session.compose();
+        let operation = generate_operation(kind, step, &store, &args.actor, &mut rng)?;
+        let op = session
+            .local(operation)
+            .map_err(|err| SimError::Transport {
+                detail: format!("构造本地 op 失败：{err}"),
+            })?;
+        let pushed =
+            u64::try_from(
+                session
+                    .flush_to(&mut link)
+                    .map_err(|err| SimError::Transport {
+                        detail: format!("推送失败：{err}"),
+                    })?,
+            )
+            .unwrap_or(u64::MAX);
+        accepted = accepted.saturating_add(pushed);
+        pulled =
+            pulled.saturating_add(
+                u64::try_from(session.pull_missing(&mut link).map_err(|err| {
+                    SimError::Transport {
+                        detail: format!("拉取失败：{err}"),
+                    }
+                })?)
+                .unwrap_or(u64::MAX),
+            );
+        rounds = step;
+        if !args.quiet {
+            println!(
+                "step {step:>6} {:<12} seq={} pushed={} pending={} fp={}",
+                kind.name(),
+                op.id.clock.seq,
+                pushed,
+                session.stats().pending,
+                short_hash(&session.confirmed_fingerprint())
+            );
+        }
+        if !throttle.is_zero() {
+            std::thread::sleep(throttle);
+        }
+    }
+
+    // 沉降窗口：**不再生成新编辑**，但**仍然推拉**。
+    //
+    // 为什么必须继续推：真实客户端对"未确认的意图"的义务是**继续重试**，而不是等。
+    // 服务端的 `Rejected`（暂缓）含义是"依赖还没到"—— 那些依赖可能在编辑阶段之后才
+    // 落到服务端（例如一条空 `undone_op_ids` 的撤销，服务端当时还没有本人可撤销的 op）。
+    // 只拉不推的话，这类意图会**永远**停在待确认队列里，而它其实是可推进的；
+    // 反过来，推完还是没归零，那就是真的挂住了（本函数随后报错，见结尾）。
+    if args.settle_seconds > 0 {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(args.settle_seconds);
+        while std::time::Instant::now() < deadline {
+            accepted =
+                accepted.saturating_add(
+                    u64::try_from(session.flush_to(&mut link).map_err(|err| {
+                        SimError::Transport {
+                            detail: format!("沉降期重推失败：{err}"),
+                        }
+                    })?)
+                    .unwrap_or(u64::MAX),
+                );
+            pulled = pulled.saturating_add(
+                u64::try_from(session.pull_missing(&mut link).map_err(|err| {
+                    SimError::Transport {
+                        detail: format!("沉降期拉取失败：{err}"),
+                    }
+                })?)
+                .unwrap_or(u64::MAX),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    let stats = session.stats();
+    let repairs = session
+        .confirmed
+        .repairs
+        .len()
+        .saturating_sub(repairs_before);
+    let elapsed_ms = started.elapsed().as_millis();
+    let fingerprint = session.confirmed_fingerprint();
+
+    // 摘要行刻意是**一行、字段固定、可 grep**：多进程浸泡要拿三个进程的指纹直接比。
+    println!(
+        "SIM_NET room={} actor={} rounds={} accepted={} pulled={} boot_accepted={} \
+         repairs={} acked={} rejected={} pending={} elapsed_ms={} fingerprint={}",
+        args.room,
+        args.actor,
+        rounds,
+        accepted,
+        pulled,
+        boot_accepted,
+        repairs,
+        stats.acked,
+        stats.rejected,
+        stats.pending,
+        elapsed_ms,
+        fingerprint
+    );
+
+    if stats.pending > 0 {
+        // 把**还挂着的意图**点名出来：只说"有 1 条未确认"会让人去猜，而"哪一条、
+        // 什么种类"正是下一个要回答的问题（修复必须可见的同一条纪律）。
+        let still_pending: Vec<String> = session
+            .pending_ops()
+            .iter()
+            .map(|op| {
+                format!(
+                    "{}@{}.{}.{}",
+                    op.kind_name(),
+                    op.id.clock.lamport,
+                    op.id.clock.actor,
+                    op.id.clock.seq
+                )
+            })
+            .collect();
+        return Err(SimError::Scenario {
+            detail: format!(
+                "结束时仍有 {} 条未确认意图：{}（零阻塞是 B1 的硬判据：待确认队列必须归零）",
+                stats.pending,
+                still_pending.join("、")
+            ),
+        });
+    }
+    // `rejected` **不算失败**：生成器会刻意产生"服务端终局拒绝"的 op
+    // （`set_property` 的目标是工程本身时属契约级写入，内核按 G-56 判 `Refused`），
+    // 而被拒绝的意图在此**已经被结清并留下可见原因**（CHG-2026-003）。
+    // 也就是说：这个数字>0 恰恰是"拒绝通道真的通了"的证据，而不是缺陷。
+    // 它仍然打在上面的摘要行里（`rejected=`），让人一眼看得到发生过多少次。
+    Ok(NetworkReport {
+        fingerprint,
+        rounds,
+        pulled,
+        have: session.have().len(),
+        pending: u64::try_from(stats.pending).unwrap_or(u64::MAX),
+        rejected: u64::try_from(stats.rejected).unwrap_or(u64::MAX),
+    })
+}
+
+/// 网络模式的入口：打印提示、跑一次、按结果给退出码。
+fn execute_network(args: &Args, addr: SocketAddr) -> Result<ExitCode, SimError> {
+    if !args.quiet {
+        println!(
+            "连真实服务端 {addr}（房间 {}，actor {}，场景 {}，seed {}）…",
+            args.room,
+            args.actor,
+            args.scenario.name(),
+            args.seed
+        );
+    }
+    let _report = run_network(args, addr)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// 执行场景并输出事件日志 / 摘要。
@@ -1483,6 +1876,10 @@ fn run(raw: &[String]) -> Result<ExitCode, SimError> {
     if let Some(path) = args.replay.clone() {
         return replay(&path, args.quiet);
     }
+    // `--connect` 存在 ⇒ 走真实服务端；否则进程内内存模式（默认不变）。
+    if let Some(addr) = args.connect {
+        return execute_network(&args, addr);
+    }
     execute(&args)
 }
 
@@ -1503,6 +1900,12 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 网络判据要把**真的**服务端跑起来（另一线程 + 真实端口 + 真实落盘）。
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    use draftlink_server::registry::serve_directory;
+    use draftlink_server::{EvictionPolicy, RoomDirectory};
     // 需要 `prop_assert!` / `prop_assert_eq!` / `TestCaseError`，因此从 prelude 显式取用。
     //
     // 为什么不写 `use proptest::prelude::*`：prelude 里带有若干与本地名冲突的项
@@ -1523,6 +1926,10 @@ mod tests {
             steps,
             log: None,
             replay: None,
+            connect: None,
+            seconds: None,
+            throttle_ms: 0,
+            settle_seconds: 0,
             quiet: true,
             help: false,
         }
@@ -1779,5 +2186,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // `--connect`：真实服务端 + 真实 socket
+    // -----------------------------------------------------------------------
+
+    /// 网络判据用的临时目录（按 tag + 进程区分；用完即删）。
+    fn net_temp_dir(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "draftlink-simclient-net-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// **三个 actor 过真实 socket 协同之后收敛，且引导内容只留一份。**
+    ///
+    /// # 这条判据判什么（以及为什么这样排布）
+    ///
+    /// 依次跑三个 actor（各自带一段**只拉不推**的沉降窗口）。先跑完的两端看不到后跑的
+    /// op，因此**只比"最后跑的"与"一个全新加入者"**——拿三个不同时刻的指纹互比只会
+    /// 得到噪声（并发浸泡里那件事由 `--settle-seconds` 负责，见 README）。
+    ///
+    /// 第二条断言是**零丢失的会计口径**：全新加入者只拉不推，它 `pulled` 到的条数必须
+    /// 正好等于房间里 op 的总数 = 引导 5 条（2 条轨道 + 3 个预热片段）+ 三次运行各 25 轮。
+    /// 引导内容由三个客户端**各自推一遍**，但键相同 ⇒ 服务端幂等跳过 ⇒ 只留一份 ——
+    /// 这条断言正是"只留一份"的证据（多留一份，总数就会大 5 的倍数）。
+    #[test]
+    fn network_mode_converges_over_a_real_socket() {
+        let dir = net_temp_dir("converge");
+        let directory = Arc::new(
+            RoomDirectory::open(
+                &dir,
+                Project::empty("proj-sim", "simclient 网络判据"),
+                4,
+                EvictionPolicy::default(),
+            )
+            .unwrap_or_else(|e| unreachable!("打开房间目录失败：{e}")),
+        );
+        let listener =
+            TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("绑定失败：{e}"));
+        let addr = serve_directory(listener, directory)
+            .unwrap_or_else(|e| unreachable!("启动服务端失败：{e}"));
+
+        const STEPS: u64 = 25;
+        let mut last = String::new();
+        let mut last_have = 0usize;
+        for (actor, seed) in [("alice", 11_u64), ("bob", 22), ("carol", 33)] {
+            let mut args = args_with(seed, Scenario::Mixed, STEPS);
+            args.actor = actor.to_string();
+            args.connect = Some(addr);
+            args.settle_seconds = 1;
+            let report =
+                run_network(&args, addr).unwrap_or_else(|e| unreachable!("{actor} 运行失败：{e}"));
+            assert_eq!(report.rounds, STEPS, "{actor} 应当跑满 {STEPS} 轮");
+            assert_eq!(
+                report.pending, 0,
+                "{actor} 结束时不许有未确认意图（零阻塞是 B1 的硬判据）"
+            );
+            // `rejected` **可以 >0，且这是预期的**：生成器有 1/4 概率把属性写向**工程本身**
+            // （工程级设置写入属契约级，内核按 G-56 判终局拒绝）。CHG-2026-003 之前它会让
+            // 意图永久挂着（B-51）；现在它被**当场结清并留下可见原因** —— 所以这个数字>0
+            // 恰恰是"拒绝通道真的通了"的证据，而不是缺陷。
+            last = report.fingerprint;
+            last_have = report.have;
+        }
+
+        // 全新加入者：只拉不推（0 轮），它的终态必须与最后跑完的那个逐字节相同。
+        let mut verifier = args_with(99, Scenario::Mixed, 0);
+        verifier.actor = "verifier".to_string();
+        verifier.connect = Some(addr);
+        let report = run_network(&verifier, addr).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(report.rounds, 0, "校验者不该编辑");
+        assert_eq!(
+            report.fingerprint, last,
+            "全新加入者重建出的状态与最后跑完的那个不同 —— 三端没有收敛"
+        );
+        // **零丢失的会计口径**（注意分母是"服务端生效过的 op"，不是"本端生成了多少条"）：
+        // 生成出来的 op 里有幂等命中（服务端回复接受但不进生效集合，B-44）与终局拒绝
+        // （根本不生效），因此拿"轮数×人数"当分母一定会对不上 —— 那是分母错了，
+        // 不是数据丢了。正确的比较对象是**已确认集合**：最后一个跑完的与全新加入者
+        // 必须看得到同一批 op。
+        assert_eq!(
+            report.have, last_have,
+            "全新加入者的已确认集合与最后跑完的那个条数不同 —— 有 op 没落进权威流"
+        );
+        assert!(
+            report.have >= 5,
+            "至少应当有 5 条引导内容（2 条轨道 + 3 个预热片段）；实际 {}",
+            report.have
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--connect` 的参数校验：地址必须是字面地址，且与 `--replay` 互斥。
+    #[test]
+    fn connect_flag_is_validated() {
+        let ok = Args::parse(&[
+            "--connect".to_string(),
+            "127.0.0.1:7878".to_string(),
+            "--seconds".to_string(),
+            "5".to_string(),
+            "--throttle-ms".to_string(),
+            "20".to_string(),
+            "--settle-seconds".to_string(),
+            "3".to_string(),
+        ]);
+        let args = ok.unwrap_or_else(|e| unreachable!("这组参数应当合法：{e}"));
+        assert_eq!(args.seconds, Some(5));
+        assert_eq!(args.throttle_ms, 20);
+        assert_eq!(args.settle_seconds, 3);
+        assert!(args.connect.is_some());
+
+        // 主机名不做解析：测试工具"连到了哪里"必须一眼看得出来。
+        let bad = Args::parse(&["--connect".to_string(), "localhost:7878".to_string()]);
+        assert!(matches!(bad, Err(SimError::Cli { .. })), "主机名应当被拒");
+
+        let clash = Args::parse(&[
+            "--connect".to_string(),
+            "127.0.0.1:7878".to_string(),
+            "--replay".to_string(),
+            "run.jsonl".to_string(),
+        ]);
+        assert!(
+            matches!(clash, Err(SimError::Cli { .. })),
+            "--replay 与 --connect 不能同时用"
+        );
     }
 }

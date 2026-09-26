@@ -915,6 +915,91 @@ fn undo_cannot_touch_other_actors_work() {
 }
 
 #[test]
+fn an_undo_whose_target_cannot_be_inverted_is_refused_not_deferred() {
+    // **B-51 暴露的第二个同类实例**（做 G-69 时判出）：撤销一条**阶段 0 没有逆操作**的
+    // op（例如移动）时，内核此前返回 `Rejected`（暂缓）—— 但"这条 op 能不能求逆"是
+    // 载荷的**静态性质**，重试一万次也一样。按暂缓处理 ⇒ 意图永远挂在待确认队列里
+    // （用户看到"按了撤销，一直转圈"），与 G-56 / B-51 同一族。
+    //
+    // 判据要同时钉住两件事：状态是**终局拒绝**，以及**原因可见**。
+    let store = skeleton_timeline("alice");
+    // 取骨架的两条轨道（不然插入会因为"轨道不存在"被暂缓，而本判据要的是"真的生效过"）。
+    let mut timeline = store.timeline;
+    let mut history = store.history;
+    let mut repairs = Vec::new();
+
+    let ins = op(
+        cid(1, "alice", 1),
+        insert(
+            clip("c1", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let s = apply_with_history(&mut timeline, &mut history, &ins, &mut repairs);
+    assert_eq!(s, OpStatus::Applied);
+
+    let mv = op(
+        cid(2, "alice", 2),
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "c1".to_string(),
+            to_track_id: "track-video-1".to_string(),
+            to_anchor: Anchor::tail(),
+            to_start: Rational::micros(500_000),
+            keep_linkage: true,
+        })),
+    );
+    let s = apply_with_history(&mut timeline, &mut history, &mv, &mut repairs);
+    assert_eq!(s, OpStatus::Applied);
+
+    let undo = op(
+        cid(3, "alice", 3),
+        Operation::Undo(UndoOp {
+            actor: "alice".to_string(),
+            undone_op_ids: vec![mv.id.clone()],
+            redo: false,
+        }),
+    );
+    let s = apply_with_history(&mut timeline, &mut history, &undo, &mut repairs);
+    assert_eq!(
+        s,
+        OpStatus::Refused,
+        "撤不动是静态性质 ⇒ 必须是终局拒绝（暂缓会让意图永远挂着）"
+    );
+    assert!(
+        repairs.iter().any(|r| r.rule == "undo_not_invertible"),
+        "拒绝理由必须可见（用户要知道『这条操作阶段 0 撤不了』）"
+    );
+}
+
+#[test]
+fn an_undo_targeting_an_op_that_has_not_arrived_is_still_deferred() {
+    // 与上一条构成一对：**目标还没到**是可以重试的（乱序到达的常态），
+    // 因此它必须仍然是 `Rejected`（暂缓）—— 把它也判成终局拒绝，
+    // 会让"依赖稍后到达"的撤销**永久失效**。
+    let store = skeleton_timeline("alice");
+    let mut timeline = store.timeline;
+    let mut history = store.history;
+    let mut repairs = Vec::new();
+
+    let undo = op(
+        cid(1, "alice", 1),
+        Operation::Undo(UndoOp {
+            actor: "alice".to_string(),
+            // 这条 op 从未出现在 history 里（可能稍后到达）。
+            undone_op_ids: vec![cid(9, "alice", 9)],
+            redo: false,
+        }),
+    );
+    let s = apply_with_history(&mut timeline, &mut history, &undo, &mut repairs);
+    assert_eq!(
+        s,
+        OpStatus::Rejected,
+        "目标还没到 ⇒ 暂缓（重试可能成立），不是终局拒绝"
+    );
+}
+
+#[test]
 fn local_intent_is_separate_from_confirmed_state() {
     let mut store = skeleton_timeline("alice");
     let ins = op(

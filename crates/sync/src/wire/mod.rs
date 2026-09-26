@@ -862,6 +862,7 @@ pub fn push_request_from_wire(
 pub fn push_response_to_wire(response: &crate::message::PushOpsResponse) -> v1::PushOpsResponse {
     v1::PushOpsResponse {
         accepted: response.accepted.iter().map(op_id_to_wire).collect(),
+        refused: response.refused.iter().map(op_id_to_wire).collect(),
         repairs: response.repairs.iter().map(repair_to_wire).collect(),
     }
 }
@@ -873,6 +874,13 @@ pub fn push_response_from_wire(
     Ok(crate::message::PushOpsResponse {
         accepted: value
             .accepted
+            .iter()
+            .map(op_id_from_wire)
+            .collect::<SyncResult<Vec<_>>>()?,
+        // 缺字段（旧服务端）⇒ 空列表：语义是"没告诉我"，而不是"没有被拒绝"。
+        // 两种情况的降级相同（意图继续挂着），因此**不引入能力位**（见 CHG-2026-003 §5）。
+        refused: value
+            .refused
             .iter()
             .map(op_id_from_wire)
             .collect::<SyncResult<Vec<_>>>()?,

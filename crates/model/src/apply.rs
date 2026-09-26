@@ -810,8 +810,12 @@ fn apply_undo(
 
     // 逆操作栈：从最近一条开始逐条反向应用。
     let mut applied_any = false;
+    // "目标 op 还没到我这儿"—— 这是**可重试**的（乱序到达的常态），与下面那种
+    // "目标到了但撤不动"必须分开记，否则两类会被同一个 `Rejected` 淹没。
+    let mut missing_target = false;
     for target in &targets {
         let Some(original) = history.ops.get(target).cloned() else {
+            missing_target = true;
             continue;
         };
         let inverse = invert(&original);
@@ -855,8 +859,15 @@ fn apply_undo(
         }
         timeline.bump_revision();
         OpStatus::Applied
-    } else {
+    } else if missing_target {
+        // 目标 op 还没到（乱序到达的常态）⇒ **暂缓**：它到了之后重试就成立。
         OpStatus::Rejected
+    } else {
+        // 目标**到了**，但一条都撤不动（阶段 0 只有 `InsertClip` 有逆操作，见 [`invert`]）。
+        // 这是 op 载荷的**静态性质**：重试一万次结果一样。按暂缓处理的话，这条意图会
+        // **永远**停在待确认队列里（"按了撤销，按钮一直转圈"）—— 与 G-56 / B-51 同一族。
+        // 界面拿到的仍是一条可见原因（上面已经 push 了 `undo_not_invertible`）。
+        OpStatus::Refused
     }
 }
 

@@ -15,17 +15,21 @@ path = "src/main.rs"
 [dependencies]
 # 关键纪律：**复用**唯一一份工程模型（手册 §1.1），不重写模型、不重写派生引擎。
 #
-# 仍然**不**依赖 `draftlink-sync`：网络交互用的是本文件里的 `LocalMemoryTransport`
-# ——一个**进程内**的假房间。这**不是**"B1 的传输还没做"（真实 TCP 端点、真实服务端
-# 进程、真实客户端路径在本轮都已具备），而是**这台机器人还没接上去**：它因此无法
-# 参与"三个客户端各是一个 OS 进程"的浸泡，见 `docs/process/known-gaps.md` 的 **G-69**。
+# `draftlink-sync` 从 B1 末起是**必需**依赖：`--connect <addr>` 走的是真实客户端路径
+# （`ClientSession` + `TcpTransport`），也就是桌面端与 L5 夹具用的同一条路径。
+# 没有 `--connect` 时仍然只用本文件里的 `LocalMemoryTransport`（进程内假房间）——
+# 两条路都在，且**默许的那条仍然是本地的**（免得"跑一次机器人"变成"必须有个服务端"）。
 draftlink-model = { workspace = true }
+draftlink-sync = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# "过真实 socket"的判据要把**真的**服务端跑起来（`RoomDirectory` + `serve_directory`）。
+# 只在 dev 依赖里：机器人**运行路径**不依赖服务端 crate。
+draftlink-server = { workspace = true }
 
 [lints]
 workspace = true

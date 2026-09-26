@@ -169,6 +169,16 @@ pub struct PushOpsResponse {
     /// 被接受（含因幂等而跳过的）op 的 id。
     #[serde(default)]
     pub accepted: Vec<OpId>,
+    /// **终局拒绝**（`OpStatus::Refused`）的 op id（CHG-2026-003，协议 0.4.0）。
+    ///
+    /// 与 `accepted` 的分工：`accepted` = 服务端裁决过且**成立**；
+    /// `refused` = 裁决过且**永远不会成立**（重试无意义）；
+    /// **两者都不在** = 暂缓（`Rejected`），还在等依赖，客户端应当保留意图并重推。
+    ///
+    /// 没有这一列时，被终局拒绝的意图在发起端**永久挂起**（界面上是"改了没反应，
+    /// 也没说为什么"）—— 因为它既不进 `accepted`，也不会随补发回来。
+    #[serde(default)]
+    pub refused: Vec<OpId>,
     /// 被修复器改写过的 op 的可见化回执。
     #[serde(default)]
     pub repairs: Vec<RepairNotice>,

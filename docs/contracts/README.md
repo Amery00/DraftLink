@@ -104,6 +104,7 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 |---|---|---|---|---|---|
 | CHG-2026-001 | 补发分页：`recent_ops` / `ops` 由"全部缺失"改为"至多 N 条 + `has_more`"（`docs/contracts/CHG-2026-001-backfill-pagination.md`） | archived | 2026 | 2026-09-25 | 无 |
 | CHG-2026-002 | Presence 接入线格式：新增帧标签 4 + 加入房间的能力位（`docs/contracts/CHG-2026-002-presence-frame-tag.md`） | archived | 2026 | 2026-09-25 | 无 |
+| CHG-2026-003 | 推送响应新增 `refused`：**终局拒绝必须回传发起端**，否则意图永久挂起（`docs/contracts/CHG-2026-003-refused-ops-must-be-reported.md`） | archived | 2026 | 2026-09-26 | 无 |
 
 **消费者义务（由 CHG-2026-001 引入，所有实现方都必须遵守）**：
 
@@ -124,6 +125,19 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 >    消费者必须按 actor 取最新（LWW），**不得追加**（追加会让"别人的光标"无界增长）。
 > 3. presence 是**搭车**送达的：它走一问一答，收方的**下一次请求**才会带回别人的位置。
 >    不要把"没立刻收到"当成丢包。`frames` 允许为空 = 只收不发。
+
+**消费者义务（由 CHG-2026-003 引入，所有实现方都必须遵守）**：
+
+> 1. **服务端**：`PushOpsResponse.accepted` 只装"裁决过且成立"的 op；
+>    `PushOpsResponse.refused` 装"裁决过且**永远不会成立**"（`OpStatus::Refused`）的 op id；
+>    **两者都不在** = 暂缓（`Rejected`，还在等依赖）。三者必须如实分开填，不许把暂缓
+>    塞进 `refused`（那会让客户端的编辑被静默丢掉）。
+> 2. **客户端**：收到 `refused` 里的 id，必须**当场结清**对应意图（移出待确认队列 +
+>    留下可见原因），**不得**继续重试 —— 并且**不得**指望它会随补发回来：补发只取
+>    服务端生效过的 op（把终局拒绝塞进补发会变成每轮重发同一条永不生效 op 的永动机）。
+> 3. **不要用"有没有 `refused` 字段"判断服务端版本**：旧服务端的响应里该字段缺失 ⇒
+>    空列表，与"没有终局拒绝"在客户端侧**降级完全相同**（意图继续挂着），因此本变更
+>    **刻意不加能力位**（加一个没人会读的字段是 G-61 / G-68 那一族的形态）。
 
 ## 6. 相关文件
 

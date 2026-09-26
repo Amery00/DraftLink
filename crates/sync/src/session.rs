@@ -732,6 +732,51 @@ impl ClientSession {
         // 写在别处（例如让调用方自己 set）会多出一处真相，而它一旦漂移，
         // 后果是"对旧服务端发了新标签 ⇒ 连接被终止"。
         self.presence_supported = response.supports_presence;
+
+        // **采纳房间的工程参数**（G-67）：服务端是工程参数的权威，`JoinRoomResponse.snapshot`
+        // 就是它交给新客户端的唯一一份工程定义。此前这里把 snapshot 整个丢掉了 ——
+        // 于是加入方一直用自己那份**占位工程**，后果不只是"名字不对"：
+        //
+        // · 以**工程**为目标的 op（例如工程级属性写入：`target_id == project_id`）
+        //   会指向另一个 id。在服务端看来目标片段"还不存在" ⇒ **暂缓**
+        //   ⇒ 这条意图永久挂在待确认队列里（看起来像网络卡住，实为 id 对不上）；
+        // · 帧率/分辨率/色彩空间不同 ⇒ 两端对同一条 op 算出不同的派生位置。
+        //
+        // 为什么可以在这里直接改工程元数据（而不走 op）：工程**身份与参数**是房间级的
+        // 事实，服务端是唯一权威；时间线内容仍然只走 op。这与 `set_project_name` 的
+        // 例外是同一条理由（它不参与收敛判定，见那里的说明）。
+        //
+        // **参数不一致时拒绝加入**：帧率决定派生位置与投影时间码，悄悄采纳它等于让
+        // 用户看到的和权威的不一致以最难查的方式发生。宁可当场报错（调用方可见），
+        // 也不静默改语义。
+        {
+            let local = &self.confirmed.timeline.project;
+            let incoming = &response.snapshot;
+            let same_parameters = local.frame_rate == incoming.frame_rate
+                && local.resolution_width == incoming.resolution_width
+                && local.resolution_height == incoming.resolution_height
+                && local.color_space == incoming.color_space;
+            if !same_parameters {
+                return Err(SyncError::Backend {
+                    message: format!(
+                        "拒绝加入房间 {}：本端工程参数与房间不一致（帧率 {:?}→{:?}、分辨率 {}×{}→{}×{}、\
+                         色彩空间 {}→{}）。工程参数是房间级事实，静默采纳会让两端对同一条 op \
+                         算出不同的派生位置；请改用与房间一致的工程打开",
+                        response.room_id,
+                        local.frame_rate,
+                        incoming.frame_rate,
+                        local.resolution_width,
+                        local.resolution_height,
+                        incoming.resolution_width,
+                        incoming.resolution_height,
+                        local.color_space,
+                        incoming.color_space,
+                    ),
+                });
+            }
+            self.confirmed.timeline.project = response.snapshot.clone();
+        }
+
         let mut n = 0usize;
         for op in &response.recent_ops {
             let _ = self.apply_remote(op);
@@ -831,6 +876,33 @@ impl ClientSession {
         })?;
         let accepted = response.accepted.len();
         self.acknowledge(&response.accepted);
+
+        // **终局拒绝当场结清**（CHG-2026-003 / B-51）。
+        //
+        // 为什么不能"等补发"：补发只取服务端**生效过**的 op（那是 B-44 修出来的正确口径 ——
+        // `Refused` 会撤回 `seen`，把它塞进补发会让客户端每一轮都收到同一条永远不生效的
+        // op，变成永动机）。因此终局拒绝**只能在这次响应里**被告知；不知道的话，这条意图
+        // 就永久挂在待确认队列里（界面上是"改了没反应，也没说为什么"）。
+        //
+        // 记账走 `refuse_intent` 这条**唯一**的路径（移出队列 + 记可见原因一次做完）：
+        // 绕过它就漏掉累计计数，而那正是 B-40 的成因。
+        for id in &response.refused {
+            let Some(item) = self.pending.iter().find(|item| &item.intent.op.id == id) else {
+                // 已经不在待确认队列里（例如同一批里被接受过）⇒ 无需结清。
+                continue;
+            };
+            let op = item.intent.op.clone();
+            let notice = RepairNotice::with_diff(
+                op.id.clone(),
+                "server_refused_op",
+                "服务端**终局拒绝**了这条操作：它没有生效，**重试也不会变**。\
+                 请检查后重做（例如工程级设置写入属契约级变更，本阶段不接受）"
+                    .to_string(),
+                op.kind_name().to_string(),
+                "refused",
+            );
+            let _ = self.refuse_intent(&op, notice);
+        }
         Ok(accepted)
     }
 

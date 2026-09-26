@@ -695,6 +695,100 @@ fn rejected_op_is_visible_not_silently_dropped() {
 }
 
 #[test]
+fn a_terminally_refused_op_is_reported_and_settles_the_intent() {
+    // **B-51 / CHG-2026-003**：服务端**终局拒绝**的 op 必须在推送响应里被点名 ——
+    // 它既不进 `accepted`，也**不会**随补发回来（补发只取服务端生效过的 op，
+    // 否则会变成"每轮都收到同一条永远不生效的 op"的永动机）。少了这条通道，
+    // 发起端的意图就永久挂在待确认队列里：界面上是"改了没反应，也没说为什么"。
+    let (mut session, room) = session_and_room("alice");
+    let mut link = InMemoryTransport::connected_to(room);
+
+    // 工程级属性写入：内核按 G-56 判 `Refused`（终局拒绝，重试也不会成立）。
+    let target = project().project_id.clone();
+    let op = draftlink_model::envelope(
+        OpId::new(LogicalClock::new(60, "alice", 60)),
+        "room-1",
+        "0.1.0",
+        draftlink_model::Operation::SetProperty(draftlink_model::SetPropertyOp {
+            target_id: target,
+            key: "frame_rate".to_string(),
+            value: serde_json::json!({ "num": 30, "den": 1 }),
+        }),
+    );
+    session.queue(op.clone());
+    assert_eq!(session.stats().pending, 1, "本地编辑先乐观入队");
+
+    let accepted = session
+        .flush_to(&mut link)
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(accepted, 0, "终局拒绝的 op 不该被算作『已接受』");
+    assert_eq!(
+        session.stats().pending,
+        0,
+        "终局拒绝必须**当场结清**意图 —— 否则零阻塞（B1 硬判据）在真实客户端路径上不成立"
+    );
+    assert_eq!(
+        session.stats().rejected,
+        1,
+        "被终局拒绝的意图必须进拒绝明细（修复必须可见）"
+    );
+    let rule = session
+        .rejected
+        .first()
+        .map(|(_, notice)| notice.rule.clone());
+    assert_eq!(
+        rule.as_deref(),
+        Some("server_refused_op"),
+        "可见原因必须点名『服务端终局拒绝』，而不是含混的『被拒绝』"
+    );
+    assert!(
+        session
+            .rejected
+            .first()
+            .is_some_and(|(_, notice)| notice.message.contains("重试也不会变")),
+        "说明里必须写清『重试无意义』—— 否则用户会一直重试"
+    );
+}
+
+#[test]
+fn a_deferred_op_stays_pending_and_is_not_reported_as_refused() {
+    // **暂缓（`Rejected`）不是终局拒绝**：它还在等依赖，客户端应当保留意图并重推。
+    // 这一条与上一条构成一对：把两者混为一谈，就会在"目标稍后到达"的场合
+    // 把用户的编辑**静默丢掉**（比挂着更糟）。
+    let (mut session, room) = session_and_room("alice");
+    let mut link = InMemoryTransport::connected_to(room);
+
+    let op = draftlink_model::envelope(
+        OpId::new(LogicalClock::new(61, "alice", 61)),
+        "room-1",
+        "0.1.0",
+        // 目标片段**尚不存在**：内核暂缓它，等目标到达（依赖可能稍后才来）。
+        draftlink_model::Operation::TrimClip(draftlink_model::TrimClipOp {
+            clip_id: "not-yet".to_string(),
+            new_source_in: Rational::micros(0),
+            new_source_out: Rational::micros(1_000),
+            ripple: false,
+        }),
+    );
+    session.queue(op.clone());
+
+    let accepted = session
+        .flush_to(&mut link)
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(accepted, 0, "暂缓的 op 不算已接受");
+    assert_eq!(
+        session.stats().pending,
+        1,
+        "暂缓的 op 必须**留在待确认队列**（它还在等依赖，重推才可能推进）"
+    );
+    assert_eq!(
+        session.stats().rejected,
+        0,
+        "暂缓不是拒绝：不该进拒绝明细（否则用户会以为要重做）"
+    );
+}
+
+#[test]
 fn offline_edits_are_all_merged_after_reconnect() {
     // WS2-02 的判据：断网期间的改动 100% 合并。
     let (mut session, mut room) = session_and_room("alice");

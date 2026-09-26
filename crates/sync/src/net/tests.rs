@@ -791,3 +791,92 @@ fn a_hundred_cursors_over_the_network_do_not_touch_the_timeline() {
         "「发出 + 丢弃 = 调用次数」这条会计等式必须恒成立"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 3) 终局拒绝必须过 socket 回传到发起端（CHG-2026-003 / B-51）
+// ---------------------------------------------------------------------------
+
+/// **服务端终局拒绝一条 op 时，发起端的意图必须当场归零**（真实 socket）。
+///
+/// # 这条判据守的是"零阻塞在网络路径上成立"
+///
+/// 终局拒绝（`OpStatus::Refused`）**不进 `accepted`**，也**不会随补发回来**
+/// （补发只取服务端生效过的 op —— 否则会变成每轮重发同一条永远不生效的 op 的永动机）。
+/// 因此在协议加上 `refused` 这一列之前，一条被终局拒绝的 op 会让发起端的待确认队列
+/// **永久挂着**：界面上表现为"改了没反应，也没说为什么"。
+///
+/// 本判据走的是**真实链路**：客户端推 → 服务端裁决 → 响应过 socket 回来 → 会话结清意图。
+/// 触发条件是内核里既有的终局拒绝规则（工程级属性写入属契约级，见 G-56）。
+#[test]
+fn a_terminally_refused_op_settles_the_intent_over_a_real_socket() {
+    let addr = start_server();
+    let (mut transport, mut session, _) = connected_client(addr, "alice");
+
+    // 工程级属性写入 ⇒ 服务端按 G-56 判 `Refused`（终局拒绝，重试也不会成立）。
+    let op = draftlink_model::envelope(
+        draftlink_model::OpId::new(draftlink_model::LogicalClock::new(70, "alice", 70)),
+        "room-net",
+        "0.1.0",
+        draftlink_model::Operation::SetProperty(draftlink_model::SetPropertyOp {
+            target_id: "proj-net".to_string(),
+            key: "frame_rate".to_string(),
+            value: serde_json::json!({ "num": 30, "den": 1 }),
+        }),
+    );
+    session.queue(op);
+    assert_eq!(session.stats().pending, 1, "本地先乐观入队");
+
+    let accepted = session
+        .flush_to(&mut transport)
+        .unwrap_or_else(|e| unreachable!("推送失败：{e}"));
+    assert_eq!(accepted, 0, "终局拒绝的 op 不算已接受");
+    assert_eq!(
+        session.stats().pending,
+        0,
+        "过真实 socket 之后意图必须归零 —— 这就是『零阻塞』在网络路径上的含义"
+    );
+    assert_eq!(
+        session.stats().rejected,
+        1,
+        "被终局拒绝的意图必须进拒绝明细，且带可见原因"
+    );
+    assert_eq!(
+        session.rejected.first().map(|(_, n)| n.rule.as_str()),
+        Some("server_refused_op")
+    );
+}
+
+/// **暂缓（`Rejected`）走真实链路时仍然留在待确认队列**（与上一条构成一对）。
+///
+/// 把"暂缓"误当成"终局拒绝"会在"目标稍后到达"的场合把用户的编辑**静默丢掉**，
+/// 比挂着更糟。因此两条必须在同一层（真实 socket）上分别判定。
+#[test]
+fn a_deferred_op_stays_pending_over_a_real_socket() {
+    let addr = start_server();
+    let (mut transport, mut session, _) = connected_client(addr, "alice");
+
+    // 目标片段尚不存在 ⇒ 服务端暂缓，等依赖到达。
+    let op = draftlink_model::envelope(
+        draftlink_model::OpId::new(draftlink_model::LogicalClock::new(71, "alice", 71)),
+        "room-net",
+        "0.1.0",
+        draftlink_model::Operation::TrimClip(draftlink_model::TrimClipOp {
+            clip_id: "not-yet".to_string(),
+            new_source_in: Rational::micros(0),
+            new_source_out: Rational::micros(1_000),
+            ripple: false,
+        }),
+    );
+    session.queue(op);
+
+    let accepted = session
+        .flush_to(&mut transport)
+        .unwrap_or_else(|e| unreachable!("推送失败：{e}"));
+    assert_eq!(accepted, 0, "暂缓的 op 不算已接受");
+    assert_eq!(
+        session.stats().pending,
+        1,
+        "暂缓的 op 必须留在待确认队列：它还在等依赖，重推才可能推进"
+    );
+    assert_eq!(session.stats().rejected, 0, "暂缓不是拒绝，不该进拒绝明细");
+}
