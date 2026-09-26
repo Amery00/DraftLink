@@ -114,7 +114,8 @@
 | **规范取证包**（`export_evidence_bundle`） | **已实现（B0，关闭 G-44）**：`evidence_bundle/` 自带 zip（STORE）+ CRC-32 + SHA-256（**零新增依赖**，均以外部权威向量钉住），产出规范 §2.2 的**全量目录树**并落盘自校验（写坏则删除半成品）。`events/ops.ndjson` 一行一条并带 `source` / `received_at_unix_ms`（到达溯源在事件发生时采集，导出时现编会让乱序证据消失）。**仍不完整**：素材清单为空、剪映版本为 `null`、`logs/` 无内容、单机写 `not_applicable` —— 见 G-44b；溯源只在内存里，崩溃后退化为 `unknown` —— 见 G-44c |
 | **工程文件 `.dlproj`**（`save_project` / `open_project`） | **已实现（B0）**：op 流为唯一真相源 + 快照做打开加速与完整性交叉校验；**原子写**（写临时文件 → `sync_all` → `rename`）；写前自检（读不回来的文件宁可不写） |
 | **崩溃恢复日志**（`attach_project` / `detect_recovery` / `recover_from_journal` / `discard_journal`） | **已实现（B0，关闭 G-43）**：已确认 op 增量追加到 `film.dlproj.journal`；保存成功后截断；启动时报告可恢复增量。**只记已确认 op**（未确认意图写进去会产生"来源不明、无法判断是否被接受"的 op）。缺空闲自动保存（G-45） |
-| **纵切骨架端到端**（`ShellCluster`：两个客户端 + 权威房间） | **已实现（B0）**：L1 覆盖手册 §1.4 的三条判据。它是**内存**骨架，不是多进程（G-42） |
+| **纵切骨架端到端**（`ShellCluster`：两个客户端 + 权威房间） | **已实现（B0）**：L1 覆盖手册 §1.4 的三条判据。它是**内存**骨架（`edit()` 直接调 `room.push` + `apply_remote`），**不经过** `join_room` / `flush` / `pull` / `reconnect` 这四条真正泛型于 `Transport` 的方法 |
+| **外壳接真实 socket**（`src-tauri/src/networked_shell_tests.rs`，4 条） | **已实现（B1，关闭 G-42）**：三个 `ShellState` 真的过 TCP 对真的服务端（`serve_directory`，另一线程 + 真实端口 + 真实落盘），覆盖**加入已有房间**（`ShellState::joining`：起始状态只能来自房间补发）、三端收敛（指纹**与已确认 op 条数**两条都对得上）、重叠修复两端可见、**断链**（`drop` 掉 socket）后离线编辑重连合并。**仍未做**：独立客户端 **OS 进程**与 GUI 真实交互（G-48） |
 | **投影出口**（`export_draft`） | **已实现（B0）**：把合成视图投影成剪映草稿并**原子写**到 `draft_content.json`；素材映射缺失**报错并点名片段**（绝不"跳过片段然后说导出成功"）；提示与版本戳原样回流。**仍未做**：真实草稿目录探测与真实剪映打开验证（VS-05/G-11） |
 | `tauri` / `tauri-build` 依赖 | **已引入（B0）**：`tauri` v2.11.6，**只开 `wry` 特性**（不引 tray/protocol-asset/native-tls —— 依赖面越窄，三端构建越稳） |
 | Tauri 窗口与 IPC 管道接线 | **已完成（B0，关闭 G-41）**：`build.rs` 运行 `tauri_build::build()`；`main.rs` 用 `tauri::Builder` + `manage(Mutex<ShellState>)` + `draftlink_ipc_handler!()`；**21 条命令**全部注册。实测 `cargo build` 产出 14.2 MB 可执行文件 |
@@ -126,7 +127,7 @@
 ### 为什么 `tauri` 依赖在 B0 才引入（而不是更早）
 
 阶段 0 的判据是"语义链路通了"，而那件事不需要 GUI：`ShellState` / `ShellCluster` /
-`export_draft`、`export_evidence_bundle` 全部由 `cargo test -p draftlink-desktop` 覆盖（77 条判据），
+`export_draft`、`export_evidence_bundle` 全部由 `cargo test -p draftlink-desktop` 覆盖（本轮 84 条判据），
 当时引入 GUI 依赖只会让三端构建变脆，却没有任何可验证的收益。
 
 B0 的判据变成"**外部剪辑师能剪完一条 3 分钟片子**"—— 那必须有窗口。

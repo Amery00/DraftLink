@@ -47,6 +47,12 @@ pub mod sha256;
 #[cfg(test)]
 mod icon_tests;
 
+// 外壳接**真实 socket** 的纵切判据（G-42 后半）：三条判据真的起服务端、真的过 TCP。
+// 它判的是 `ShellState::join_room / flush / pull / reconnect` 这四条泛型于 `Transport`
+// 的方法 —— 内存骨架（`ShellCluster`）从来不经过它们。
+#[cfg(test)]
+mod networked_shell_tests;
+
 /// 当前墙钟时间（Unix 毫秒）。
 ///
 /// **只用于取证包的到达溯源**（规范 §4 的 `received_at_unix_ms`），
@@ -221,6 +227,50 @@ impl ShellState {
         };
         state.seed_provenance_for_skeleton();
         state
+    }
+
+    /// **接入一个已有房间**的外壳：本地**不带任何骨架**，初始状态全部来自房间补发。
+    ///
+    /// # 与 [`Self::new`] 的分工（这两个路径必须分开）
+    ///
+    /// `new` 是**新建工程**的路径：工程骨架（双轨结构）由本端产生，再推给房间。
+    /// 本方法是**加入别人的工程**的路径 —— 第二个人的外壳如果先把自己那份骨架当成
+    /// 既有状态、再收到第一个人的骨架，就会在同一个轨道 id 上留下两份不同 actor 的
+    /// `SetTrack`，而"哪一份最终生效"取决于 LWW 时钟（`(lamport, actor, seq)`）——
+    /// 于是**两端的状态指纹可以不同**，而两边都觉得自己是对的。
+    ///
+    /// 这与 B-25 是同一条纪律的延伸（"op 是唯一修改入口"对**初始状态**也成立）：
+    /// 既然初始状态是 op 流，那么**谁是这份 op 流的作者**就必须唯一。
+    ///
+    /// 工程元数据（project id / 名称）目前**不走协议**，因此加入方用的是与本端同一份
+    /// 占位模板 —— 这是一条已登记的缺口，不是这里能顺手解决的（见 `known-gaps.md`）。
+    ///
+    /// # 诚实说明：为什么"带骨架加入"今天也**恰好**一致
+    ///
+    /// 骨架 op 走 [`draftlink_model::skeleton_timeline`]，而那两条引导 op 用**固定的
+    /// 引导 actor 与固定时钟**（`bootstrap_op`），因此**每端算出来的骨架 op 键完全相同**。
+    /// 于是"加入方自带骨架"与"从房间补齐"今天得到同一个状态 —— 也就是说，上面那段
+    /// "会出现两份不同 actor 的 `SetTrack`"的失效形态**今天不会被触发**。
+    ///
+    /// 保留本构造器的理由是**来源**而不是**结果**：一旦骨架里出现任何"由某个客户端
+    /// 产生"的内容（换一套默认轨道、带项目设置、随产品版本变化），"键相同"这条巧合立刻
+    /// 失效，而那时"加入方以为自己知道起始状态"就会变成一个**静默分歧**。
+    /// 有判据在守这一点：`networked_shell_tests` 的那条加入判据要求加入方**真的**从
+    /// 房间补齐（`backfilled > 0`）—— 谁把骨架塞回加入方，谁就会当场看到它变红。
+    #[must_use]
+    pub fn joining(actor: impl Into<String>) -> Self {
+        let actor = actor.into();
+        let room_id = draftlink_model::SKELETON_ROOM.to_string();
+        // 唯一与 `fresh_session` 的差别：**不** seed 骨架。
+        let session =
+            ClientSession::new(room_id, actor, Project::empty("proj-skeleton", "纵切骨架"));
+        Self {
+            session,
+            journal: None,
+            journal_path: None,
+            project_file: None,
+            provenance: evidence_bundle::ProvenanceLog::new(),
+        }
     }
 
     /// 给骨架 op 补一行溯源（`Local`，到达时刻 = 现在）。

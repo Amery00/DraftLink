@@ -731,6 +731,7 @@ version = "0.1.0"
 dependencies = [
  "draftlink-jianying",
  "draftlink-model",
+ "draftlink-server",
  "draftlink-sync",
  "serde",
  "serde_json",

@@ -41,5 +41,12 @@ tauri = { version = "2", default-features = false, features = ["wry"] }
 [build-dependencies]
 tauri-build = { version = "2", default-features = false }
 
+[dev-dependencies]
+# 外壳"接真实 socket"的判据（`src/networked_shell_tests.rs`）要把**真的**服务端
+# 跑起来（`RoomDirectory` + `serve_directory`），因此测试需要服务端 crate。
+# 只出现在 dev-dependencies 里：客户端**运行路径**不依赖服务端 —— 依赖方向不能倒
+# （倒了就会出现"客户端把服务端逻辑编进去"这种不可部署的形态）。
+draftlink-server = { workspace = true }
+
 [lints]
 workspace = true
