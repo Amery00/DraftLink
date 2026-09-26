@@ -147,11 +147,15 @@ G-61 / G-68 那一族的形态。
 - [x] L6 剪映版本回归：不涉及投影，不适用
 - [x] 存量工程迁移演练：不适用（向后兼容）
 - [x] 新增的契约测试：
-  - `crates/sync/src/room.rs`：终局拒绝的 op 出现在 `PushOpsResponse.refused` 里，且**不在** `accepted` 里；暂缓（`Rejected`）两条都**不**在（它还在等）
-  - `crates/sync/src/wire/tests.rs`：`refused` 过字节两向不漂（含空列表）
-  - `crates/sync/src/session.rs`：`flush_to` 之后待确认队列归零 + 留下**可见原因**（`rejected` 明细里能读到）；重投同一条 op 仍得到 `refused`（幂等）
-  - `crates/sync/src/net/tests.rs`：**过真实 socket**：一条终局拒绝的 op 推上去之后，发起端的意图归零（这是"零阻塞在网络路径上成立"的最小证据）
-  - `tools/simclient`：网络模式 25 轮跑到 `pending=0`（本轮判出它的那条形态，现在判它已被修好）
+  - `crates/sync/src/tests.rs`：终局拒绝的 op 在推送响应里被点名（走真实 `ClientRoom::push`），
+    意图**当场结清**且带可见原因；**反面**：暂缓（`Rejected`）既不进 `refused` 也不进拒绝明细，
+    并且**必须留在待确认队列**（把暂缓当终局拒绝会在"目标稍后到达"时把编辑静默丢掉）
+  - `crates/sync/src/wire/tests.rs`：`refused` 过字节两向不漂（含空列表）+ 字节确定性
+    （推送响应此前**没有任何线格式判据**）
+  - `crates/sync/src/net/tests.rs`：**过真实 socket** 的两条 —— 终局拒绝后意图归零；暂缓后仍在队列
+  - `crates/model/tests/convergence.rs`：撤不动（静态）⇒ `Refused`；目标未到达（可重试）⇒ `Rejected`
+  - `tools/simclient/src/main.rs`：网络模式三端 25 轮全部 `pending=0`，且全新加入者的
+    已确认集合与最后跑完的那个相同（**分母是"服务端生效过的 op"，不是"本端生成了多少条"**）
 
 ## 9. 评审记录（三方 + 剪映适配）
 
