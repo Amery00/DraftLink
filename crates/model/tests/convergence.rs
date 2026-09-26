@@ -1000,6 +1000,52 @@ fn an_undo_targeting_an_op_that_has_not_arrived_is_still_deferred() {
 }
 
 #[test]
+fn repair_history_is_bounded_while_the_cumulative_count_keeps_growing() {
+    // **G-70**：修复项**明细**必须有界（内存），而"一共发生过多少次"必须**不丢**（可见性）。
+    //
+    // 生产路径上的成因：一次序列轨重排会为**每一个**锚点不可用的片段各报一条
+    // （`anchor_fallback_applied`），而重排每次 apply 都发生 —— 三进程浸泡 10 分钟实测
+    // 单客户端 842,768 条，其中 70% 是这一条规则。这里用**工程级属性写入**
+    // （每次都产生一条 `project_property_not_applied`，且代价 O(1)）制造同一类重复：
+    // 判的是**容器上界**这条性质本身，不需要把重排的 O(n²) 代价搬进单元测试。
+    let mut store = skeleton_timeline("alice");
+    let project_id = store.timeline.project.project_id.clone();
+    let steps = draftlink_model::REPAIRS_HISTORY_CAP.saturating_add(64);
+    for step in 0..steps {
+        let set = op(
+            store.next_op_id(),
+            Operation::SetProperty(SetPropertyOp {
+                target_id: project_id.clone(),
+                key: "frame_rate".to_string(),
+                value: serde_json::json!({ "step": step }),
+            }),
+        );
+        let outcome = store.apply(&set);
+        assert_eq!(
+            outcome.status,
+            OpStatus::Refused,
+            "工程级属性写入是终局拒绝（G-56），且每次都带一条可见原因"
+        );
+    }
+
+    assert!(
+        store.repairs_total
+            >= u64::try_from(draftlink_model::REPAIRS_HISTORY_CAP).unwrap_or(u64::MAX),
+        "累计计数必须覆盖全部发生过的修复（实测 {}）",
+        store.repairs_total
+    );
+    assert_eq!(
+        store.repairs.len(),
+        draftlink_model::REPAIRS_HISTORY_CAP,
+        "明细必须稳定在上界（裁剪保留最近的），而不是随运行时长无界增长"
+    );
+    assert!(
+        store.repairs.len() < usize::try_from(store.repairs_total).unwrap_or(usize::MAX),
+        "上界生效之后，明细长度必须小于累计计数（否则说明根本没有裁剪）"
+    );
+}
+
+#[test]
 fn local_intent_is_separate_from_confirmed_state() {
     let mut store = skeleton_timeline("alice");
     let ins = op(

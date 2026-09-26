@@ -39,6 +39,7 @@ pub use operations::{
 pub use time::{LogicalClock, OpId, OpKey, Rational};
 pub use timeline::{
     ApplyOutcome, ModelError, OpStatus, Project, RepairNotice, Timeline, TimelineStore,
+    REPAIRS_HISTORY_CAP,
 };
 pub use types::{
     logical_ticks_from_millis, Anchor, AnnotatedAnchor, Clip, DeletePolicy, DerivedSpan,

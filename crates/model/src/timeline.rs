@@ -612,6 +612,20 @@ pub enum ModelError {
     Illegal(String),
 }
 
+/// 持久修复记录明细的上界（条）。
+///
+/// # 为什么明细必须有界（G-70）
+///
+/// `repairs` **只增不减**，而修复项的产生不是"每条 op 一次"：一次序列轨重排会为
+/// **每一个**锚点不可用的片段各报一条（`anchor_fallback_applied`），而重排每次 apply
+/// 都会发生 —— 实测三进程浸泡 10 分钟后单客户端 **842,768** 条（其中 70% 是这一条规则），
+/// 而服务端同期只裁决了 5,940 条 op。无界的后果有两层：**内存**（每条通知带四个字符串）
+/// 与**可见性**（"修复必须可见"的通道里 99% 是重复，真正那几条读不出来）。
+///
+/// 与 `ClientSession::rejected` 是同一条设计：**累计事实**用计数器
+/// （[`TimelineStore::repairs_total`]），**明细**有界。
+pub const REPAIRS_HISTORY_CAP: usize = 4096;
+
 /// 纵切骨架用的同步文档：时间线 + 幂等去重表 + 修复记录。
 ///
 /// `seen` 与 `repairs` 是**收敛状态的一部分**：如果两端对"哪些 op 已被处理"
@@ -623,7 +637,14 @@ pub struct TimelineStore {
     /// 已处理过的 op 去重键。
     pub seen: BTreeSet<OpKey>,
     /// 已产生的修复项（用于 UI 回显与审计）。
+    ///
+    /// **有界**（最多 [`REPAIRS_HISTORY_CAP`] 条，见那里的说明）；累计次数看
+    /// [`Self::repairs_total`]。注意它**不参与状态指纹**（指纹只覆盖时间线真相），
+    /// 因此裁剪它不会影响收敛判定 —— 但**参与 L3 的 `repair.<rule>` 计数**，
+    /// 所以裁剪只保留**最近**的：小场景（L3）远达不到上界，计数不受影响。
     pub repairs: Vec<RepairNotice>,
+    /// 已产生的修复项**累计条数**（不受 [`Self::repairs`] 裁剪影响）。
+    pub repairs_total: u64,
     /// **本地**时钟：只在本端生成 op 时前进（`(actor, seq)` 必须只属于本端）。
     ///
     /// ⚠️ 不要在这里记录"见过的远端时钟" —— 那会让指纹依赖到达顺序：
@@ -671,6 +692,7 @@ impl TimelineStore {
             timeline: Timeline::empty(project),
             seen: BTreeSet::new(),
             repairs: Vec::new(),
+            repairs_total: 0,
             clock: LogicalClock::new(0, actor, 0),
             observed: BTreeMap::new(),
             deferred: BTreeMap::new(),
@@ -820,9 +842,29 @@ impl TimelineStore {
         // —— 而持久记录正是 L3 的 `repair.<rule>` 计数与取证包 `ops` 之外那份审计的
         // 唯一来源（实测：30 次 apply 制造 30 次排空，`op_pending_missing_target`
         // 在记录里出现的次数会是它真实发生次数的两倍）。
-        self.repairs
-            .extend(repairs.iter().take(own_repairs).cloned());
+        let own: Vec<RepairNotice> = repairs.iter().take(own_repairs).cloned().collect();
+        self.record_repairs(&own);
         ApplyOutcome { status, repairs }
+    }
+
+    /// 记录修复项：**累计计数 + 有界明细**（G-70）。
+    ///
+    /// 只保留**最近** [`REPAIRS_HISTORY_CAP`] 条：UI 要回答的是"刚刚发生了什么"，
+    /// 而"一共发生过多少次"由 [`Self::repairs_total`] 回答（不受裁剪影响）。
+    /// 裁剪**不**影响状态指纹（指纹只覆盖时间线真相），也不影响小场景里的
+    /// `repair.<rule>` 计数（L3 的规模远达不到上界）。
+    fn record_repairs(&mut self, notices: &[RepairNotice]) {
+        if notices.is_empty() {
+            return;
+        }
+        self.repairs_total = self
+            .repairs_total
+            .saturating_add(u64::try_from(notices.len()).unwrap_or(u64::MAX));
+        self.repairs.extend(notices.iter().cloned());
+        if self.repairs.len() > REPAIRS_HISTORY_CAP {
+            let excess = self.repairs.len().saturating_sub(REPAIRS_HISTORY_CAP);
+            self.repairs.drain(0..excess);
+        }
     }
 
     /// 重放暂缓队列，直到没有可推进的 op 为止。
@@ -876,7 +918,7 @@ impl TimelineStore {
                 let stuck: Vec<Op> = self.deferred.values().cloned().collect();
                 for op in stuck {
                     if self.stall_reported.insert(op.key()) {
-                        self.repairs.push(still_pending_notice(&op));
+                        self.record_repairs(&[still_pending_notice(&op)]);
                     }
                 }
                 break;

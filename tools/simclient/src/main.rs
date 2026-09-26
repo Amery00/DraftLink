@@ -1399,7 +1399,7 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
     let mut pulled: u64 = u64::try_from(backfilled)
         .unwrap_or(u64::MAX)
         .saturating_add(u64::try_from(boot_pulled).unwrap_or(u64::MAX));
-    let repairs_before = session.confirmed.repairs.len();
+    let repairs_before = session.confirmed.repairs_total;
 
     for step in 1..=max_steps {
         if let Some(limit) = args.seconds {
@@ -1483,11 +1483,30 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
     }
 
     let stats = session.stats();
+    // **累计**修复条数（`repairs_total`），不是明细长度：明细自 G-70 起有上界
+    // （`REPAIRS_HISTORY_CAP`），拿它的长度当"发生了多少次"会越跑越少。
     let repairs = session
         .confirmed
-        .repairs
-        .len()
+        .repairs_total
         .saturating_sub(repairs_before);
+    // **修复项按规则分解**（诊断）：`repairs=842768` 这种数字必须能解释到"哪条规则"
+    // 才算可行动的观测 —— 只报总数会让人以为"出了很多种问题"，而实测里它常常只来自
+    // 一两条规则（G-70 就是这么被看出来的：`anchor_fallback_applied` 占 70%）。
+    // 统计的是**保留窗口**里的明细（明细有界），因此这一行回答的是"最近这批是什么"。
+    let mut by_rule: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for notice in session.confirmed.repairs.iter() {
+        let counter = by_rule.entry(notice.rule.as_str()).or_insert(0);
+        *counter = counter.saturating_add(1);
+    }
+    let mut top: Vec<(&str, usize)> = by_rule.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let top_text = top
+        .iter()
+        .take(3)
+        .map(|(rule, count)| format!("{rule}={count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let window_len = session.confirmed.repairs.len();
     let elapsed_ms = started.elapsed().as_millis();
     let fingerprint = session.confirmed_fingerprint();
 
@@ -1507,6 +1526,10 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
         stats.pending,
         elapsed_ms,
         fingerprint
+    );
+    println!(
+        "SIM_NET_RULES actor={} window={} top={}",
+        args.actor, window_len, top_text
     );
 
     if stats.pending > 0 {
