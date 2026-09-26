@@ -75,7 +75,7 @@ cargo run -p draftlink-server -- --dir ./run/rooms --heartbeat-seconds 30
 | 判据 | 命令 | 覆盖 |
 |---|---|---|
 | L1（参数与纪律，9 条） | `cargo test -p draftlink-server --bin draftlink-server` | 默认值、`--idle-steps 0` 的语义、未知参数报错、`--help` 不是错误、回环判定按**解析后的地址**（IPv4/IPv6/主机名三种形态） |
-| 进程级（5 条） | `cargo test -p draftlink-server --test server_process` | 起真进程 → 三客户端过 TCP 协同 → `kill` → 同目录重启 → 指纹逐字节相同；被拒的启动不留痕迹；用法错误不起服务；启动自述如实；心跳真的打出来 |
+| 进程级（6 条） | `cargo test -p draftlink-server --test server_process` | 起真进程 → 三客户端过 TCP 协同 → `kill` → 同目录重启 → 指纹逐字节相同；被拒的启动不留痕迹；用法错误不起服务；启动自述如实；心跳真的打出来；**`--idle-steps` 真的接到行为上**（空闲房间被放掉、且重连后状态逐字节重建 —— 只断言"被回收了"会奖励一种把历史丢掉的实现） |
 | 触发式（真实墙钟长跑） | `DRAFTLINK_L5_SECONDS=3600 cargo test -p draftlink-server --test networked_long_run -- --ignored --nocapture` | 三人 1 小时零阻塞零丢失（默认不进门禁，见 `networked_long_run.rs` 的说明） |
 
 进程级那组测试里凡"应当被拒绝"的启动都带**超时**：如果守卫失效，子进程会一直服务下去，

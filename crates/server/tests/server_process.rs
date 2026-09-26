@@ -279,11 +279,16 @@ fn clip(clip_id: &str) -> Clip {
     }
 }
 
-/// 连上服务端并加入房间。
+/// 连上服务端并加入房间（本文件主用的那个房间）。
 fn connect(addr: SocketAddr, actor: &str) -> (TcpTransport, ClientSession, usize) {
+    connect_to(addr, actor, ROOM)
+}
+
+/// 连上服务端并加入**指定**房间（回收判据要用两个房间：见那条测试的说明）。
+fn connect_to(addr: SocketAddr, actor: &str, room: &str) -> (TcpTransport, ClientSession, usize) {
     let mut transport =
         TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("连接 {addr} 失败：{e}"));
-    let mut session = ClientSession::new(ROOM, actor, Project::empty("proj-proc", "进程测试"));
+    let mut session = ClientSession::new(room, actor, Project::empty("proj-proc", "进程测试"));
     let backfilled = session
         .join_via(&mut transport)
         .unwrap_or_else(|e| unreachable!("{actor} 加入失败：{e}"));
@@ -292,8 +297,13 @@ fn connect(addr: SocketAddr, actor: &str) -> (TcpTransport, ClientSession, usize
 
 /// 骨架 op 流（两轨结构）。它由**客户端**推给房间 —— 服务端不预置任何工程内容。
 fn skeleton_ops() -> Vec<Op> {
+    skeleton_ops_in(ROOM)
+}
+
+/// 同上，但可指定房间（回收判据要用两个房间）。
+fn skeleton_ops_in(room: &str) -> Vec<Op> {
     let skeleton = draftlink_model::skeleton_timeline("bootstrap");
-    draftlink_sync::confirmed_ops_of(&skeleton, ROOM)
+    draftlink_sync::confirmed_ops_of(&skeleton, room)
 }
 
 /// 造一条"插入片段"的 op 并进待确认队列（还没推给服务端）。
@@ -551,5 +561,95 @@ fn the_server_heartbeats_when_asked() {
     assert!(
         line.contains("known_rooms="),
         "心跳必须带上房间计数：{line}"
+    );
+}
+
+/// 从心跳行里取一个 `key=<整数>` 字段。
+fn heartbeat_field(line: &str, key: &str) -> u64 {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(key))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| unreachable!("心跳行里没有可解析的 {key}：{line}"))
+}
+
+/// **`--idle-steps` 真的接到了行为上：空闲房间会被放掉，且放掉之后历史还在。**
+///
+/// # 为什么这条判据不能只测"启动自述"
+///
+/// `the_startup_echo_reflects_the_configured_policy` 只证明**它说了什么**。
+/// 而"说了"与"做了"是两件事：命令行解析出来的策略完全可能没接到
+/// `RoomDirectory` 上（写成 `EvictionPolicy::default()` 也能通过那条自述判据，
+/// 只要自述打印的是变量而不是实际使用的值）。这条判据走完整条路：
+///
+/// 1. alice 在**房间 A** 推入骨架（两轨）后**关掉连接** —— 服务的 `open` 计数靠
+///    RAII 在连接线程结束时归还，因此房间 A 此刻"空闲且没人在用"；
+/// 2. bob 连**房间 B**：服务端每处理一帧推进一个逻辑步，而回收就发生在那一步里 ——
+///    于是房间 A 应当被放掉（`--idle-steps 1`）；
+/// 3. carol 再连**房间 A**：状态必须逐字节重建回来（"回收不等于丢历史"）。
+///
+/// 第 3 步是关键：只断言"被回收了"会奖励一种把历史丢掉的实现。
+#[test]
+fn a_real_server_process_reclaims_idle_rooms_and_rebuilds_them_from_disk() {
+    let server = Server::spawn(
+        &temp_dir("evict"),
+        &["--idle-steps", "1", "--heartbeat-seconds", "1"],
+    );
+
+    // ① 房间 A：推骨架 → 关连接。
+    let (mut alice_link, mut alice, backfilled) = connect_to(server.addr, "alice", "room-evict-a");
+    assert_eq!(backfilled, 0, "全新房间不该有补发");
+    let ops = skeleton_ops_in("room-evict-a");
+    let accepted = alice_link
+        .push_ops(PushOpsRequest {
+            room_id: "room-evict-a".to_string(),
+            actor: "alice".to_string(),
+            ops,
+        })
+        .unwrap_or_else(|e| unreachable!("推骨架失败：{e}"))
+        .accepted
+        .len();
+    assert!(accepted > 0, "骨架必须被房间接受");
+    let expected_ops = alice
+        .pull_missing(&mut alice_link)
+        .unwrap_or_else(|e| unreachable!("补拉失败：{e}"));
+    let expected = snapshot(&alice);
+    drop(alice_link);
+
+    // ② 房间 B：每处理一帧推进一个逻辑步 ⇒ 触发回收。
+    let (mut bob_link, mut bob, _) = connect_to(server.addr, "bob", "room-evict-b");
+    let mut evicted = 0u64;
+    let mut known = 0u64;
+    for _attempt in 0..15 {
+        // 一次真实请求 = 一个逻辑步。房间 A 的 `open` 计数要靠服务端察觉 alice 的
+        // 连接已关闭才归还，因此这里**有界重试**而不是假定它立刻归零。
+        let _ = bob
+            .pull_missing(&mut bob_link)
+            .unwrap_or_else(|e| unreachable!("推步失败：{e}"));
+        let line = server.wait_for_line("heartbeat ");
+        evicted = heartbeat_field(&line, "evicted=");
+        known = heartbeat_field(&line, "known_rooms=");
+        if evicted >= 1 {
+            break;
+        }
+    }
+    assert!(
+        evicted >= 1,
+        "空闲房间始终没有被回收 —— `--idle-steps` 只体现在自述里，没有接到行为上"
+    );
+    assert_eq!(
+        known, 2,
+        "两个房间都应当仍在索引里（回收的是内存驻留，不是盘上的历史）"
+    );
+
+    // ③ 房间 A 重新连上：状态必须逐字节重建。
+    let (_carol_link, carol, rebuilt_ops) = connect_to(server.addr, "carol", "room-evict-a");
+    assert_eq!(
+        rebuilt_ops, expected_ops,
+        "回收之后重新连上应当补齐同样多的 op（少一条就是放掉了不该放的东西）"
+    );
+    assert_eq!(
+        snapshot(&carol),
+        expected,
+        "回收重载之后重建的权威状态必须与回收前逐字节相同"
     );
 }
