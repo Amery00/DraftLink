@@ -678,6 +678,13 @@ pub struct TimelineStore {
     /// **已经报过"这条 op 至今仍在等"**的键（与 `defer_reported` 分工见上）。
     #[serde(default)]
     pub(crate) stall_reported: BTreeSet<OpKey>,
+    /// **已经公告过"锚点回退"的片段 id**（G-70 的噪声那一半）。
+    ///
+    /// 为什么键是片段 id 而不是 op 键：触发这件事的是**重排**，而重排由**别的** op 引起 ——
+    /// 同一片段的锚点不可用会被每一次重排重新发现。要公告的是"这个片段回退了"这个**事实**，
+    /// 因此按事实的主体（片段）去重。
+    #[serde(default)]
+    pub(crate) fallback_reported: BTreeSet<String>,
     /// 操作历史（撤销/重做栈）。不进状态指纹，因为它是"怎么走到这里"的记录，
     /// 不是"现在是什么"的状态。
     #[serde(skip)]
@@ -698,6 +705,7 @@ impl TimelineStore {
             deferred: BTreeMap::new(),
             defer_reported: BTreeSet::new(),
             stall_reported: BTreeSet::new(),
+            fallback_reported: BTreeSet::new(),
             history: crate::apply::History::new(),
         }
     }
@@ -762,6 +770,12 @@ impl TimelineStore {
             op,
             &mut repairs,
         );
+        // **"锚点回退"按片段去重**（G-70 的噪声那一半）：一次序列轨重排会为**每一个**
+        // 锚点不可用的片段各报一条，而重排**每次 apply 都发生** —— 不去重的话同一条公告
+        // 会被反复喊（实测 60 秒三进程浸泡 64,677 条，占全部修复项的 70%，而服务端同期
+        // 只裁决了不到两千条 op）。与 `stall_reported` / `defer_reported` 同一条纪律：
+        // **同一件事报一次就够**；键用公告里**机器可读的**片段 id（不是文案）。
+        repairs = self.filter_new_fallback_notices(repairs);
 
         // ⚠️ 被拒绝 ≠ 被丢弃，而"被拒绝"还分**两类**（这里是最容易做错的一步）。
         //
@@ -845,6 +859,28 @@ impl TimelineStore {
         let own: Vec<RepairNotice> = repairs.iter().take(own_repairs).cloned().collect();
         self.record_repairs(&own);
         ApplyOutcome { status, repairs }
+    }
+
+    /// **"锚点回退"公告按片段去重**（G-70 的噪声那一半）。
+    ///
+    /// 一次序列轨重排会为**每一个**锚点不可用的片段各报一条 `anchor_fallback_applied`，
+    /// 而重排**每次 apply 都发生** ⇒ 不去重时同一条公告被反复喊：实测 60 秒三进程浸泡
+    /// 64,677 条（占全部修复项的 70%），而服务端同期只裁决了不到两千条 op。
+    /// "修复必须可见"要求的是**第一次**可见，不是每一次重排都喊一遍 ——
+    /// 后者会让真正的提示淹没在噪音里（这正是 G-70 的另一半）。
+    ///
+    /// 键是公告的 `before` 字段（片段 id，机器可读），不是文案：
+    /// 文案改一个字就静默失效的去重，比不去重更糟（它看起来还在工作）。
+    fn filter_new_fallback_notices(&mut self, notices: Vec<RepairNotice>) -> Vec<RepairNotice> {
+        notices
+            .into_iter()
+            .filter(|notice| {
+                if notice.rule != "anchor_fallback_applied" {
+                    return true;
+                }
+                self.fallback_reported.insert(notice.before.clone())
+            })
+            .collect()
     }
 
     /// 记录修复项：**累计计数 + 有界明细**（G-70）。

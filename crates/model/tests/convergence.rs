@@ -1046,6 +1046,76 @@ fn repair_history_is_bounded_while_the_cumulative_count_keeps_growing() {
 }
 
 #[test]
+fn an_anchor_fallback_is_announced_once_per_clip_not_once_per_reorder() {
+    // **G-70 的噪声那一半**：一次序列轨重排会为**每一个**锚点不可用的片段各报一条
+    // `anchor_fallback_applied`，而重排**每次 apply 都发生** —— 于是"同一片段的回退"
+    // 会被反复喊。实测（三进程浸泡 60 秒）：64,677 条，占全部修复项的 **70%**，
+    // 而服务端同期只裁决了不到两千条 op。
+    //
+    // 判据：N 次插入（每次插入都带一个坏锚点、都会触发一次重排）之后，公告条数必须
+    // **等于片段数**（每个片段一次）。不去重时它是 N(N+1)/2（每次重排把此前所有坏锚点
+    // 再喊一遍）—— 8 次插入会得到 36 条而不是 8 条，本判据当场能分辨。
+    let mut store = skeleton_timeline("alice");
+    let victim = op(
+        store.next_op_id(),
+        insert(
+            clip("victim", "track-video-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        ),
+    );
+    let _ = store.apply(&victim);
+    // **硬删除**（`Eager`）⇒ 锚点变成 Unusable，后续插到它前面的片段都会触发回退。
+    let killer = op(
+        store.next_op_id(),
+        Operation::DeleteClip(draftlink_model::DeleteClipOp {
+            clip_id: "victim".to_string(),
+            policy: DeletePolicy::Eager,
+            recycle_window_ms: 5_000,
+        }),
+    );
+    let _ = store.apply(&killer);
+
+    const N: usize = 8;
+    for step in 0..N {
+        let anchor = Anchor::before_clip("victim".to_string());
+        let ins = op(
+            store.next_op_id(),
+            insert(
+                clip(
+                    &format!("c{step}"),
+                    "track-video-1",
+                    0,
+                    1_000,
+                    anchor.clone(),
+                ),
+                anchor,
+                DeletePolicy::Recycle,
+            ),
+        );
+        let _ = store.apply(&ins);
+    }
+
+    let fallbacks: Vec<&draftlink_model::RepairNotice> = store
+        .repairs
+        .iter()
+        .filter(|notice| notice.rule == "anchor_fallback_applied")
+        .collect();
+    assert_eq!(
+        fallbacks.len(),
+        N,
+        "同一片段的回退只该公告一次（不去重时这里是 N(N+1)/2 = {}）",
+        N * (N + 1) / 2
+    );
+    assert!(
+        fallbacks
+            .iter()
+            .all(|notice| notice.before.starts_with('c')),
+        "公告的 `before` 必须是**机器可读的片段 id**（去重键），不是给人看的文案"
+    );
+}
+
+#[test]
 fn local_intent_is_separate_from_confirmed_state() {
     let mut store = skeleton_timeline("alice");
     let ins = op(

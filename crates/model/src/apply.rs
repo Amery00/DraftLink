@@ -1097,11 +1097,16 @@ fn recompute_track_order(
 
     // --- 5. 降级事件可见化 -------------------------------------------------
     for (clip_id, target, detail) in fallback_events {
+        // 人看的细节进 `message`；`before` 放**机器可读的键**（片段 id）——
+        // 消费方要按它去重（"同一片段的回退只公告一次"，见 G-70），
+        // 而"按文案去重"是那种会在文案微调之后静默失效的做法。
+        let message =
+            format!("片段 {clip_id} 的锚点不可用，已回退到 {target}（插入未丢失）；{detail}");
         repairs.push(RepairNotice::with_diff(
             op.id.clone(),
             "anchor_fallback_applied",
-            format!("片段 {clip_id} 的锚点不可用，已回退到 {target}（插入未丢失）"),
-            detail,
+            message,
+            clip_id,
             format!("target={target}"),
         ));
     }
