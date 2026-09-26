@@ -1,0 +1,555 @@
+//! 服务端**进程级**判据：真实进程边界 + 崩溃重启不丢。
+//!
+//! # 这组测试与 `networked_long_run.rs` 的区别（这正是它存在的理由）
+//!
+//! `networked_long_run.rs` 里的"服务端"是**同一进程里的一个线程**
+//! （`serve_directory` 被测试自己调用）。它验证了真实 socket 上的语义，
+//! 但有一部分东西它**结构上不可能**验证，因为进程边界不在那里：
+//!
+//! 1. **跨进程序列化** —— 客户端把 op 编成字节、**另一个进程**把它解回来。
+//!    同进程里两端共享同一份类型定义与同一个分配器，很多"形状不一致"的问题
+//!    （版本漂移、命令行走错、工作目录不同、stdout 缓冲）根本不会出现；
+//! 2. **真实启动与自述** —— 端口由服务端自己报出来（`listening=` 一行），
+//!    而不是测试自己 bind 之后再假装那是服务端报的；
+//! 3. **进程崩溃恢复** —— 把服务端**杀掉**（`kill`，不是优雅退出、不是 drop），
+//!    再用同一个数据目录起一个新进程：盘上的权威 op 流还在不在、
+//!    客户端重连之后指纹是否**逐字节**相同。这是 B1 判据里"服务端重启不丢"
+//!    从"同进程重建"升级为"跨进程重建"的那一步。
+//!
+//! 这三件事对应 `known-gaps.md` 的 **G-42**（"内存纵切骨架，不是真实多进程客户端"）
+//! 里属于**服务端进程**的那一半。
+//!
+//! # 判据里的每一条都对应一个真实的失效形态
+//!
+//! - "被拒的启动不许留下数据目录" —— 拒绝必须发生在**动手之前**。
+//!   先建目录再检查地址，事故现场就已经被污染了（而且看起来"什么都没发生"）；
+//! - "未知参数报错而不是忽略" —— 静默忽略会让"我明明写了 `--dir` 却用了别的目录"
+//!   以听起来合理的方式发生（这条在 `draftlink-server.rs` 的 L1 单测里判）；
+//! - "心跳要真的打出来" —— 服务端的失效形态是"**什么都没发生**"，
+//!   一行周期自述让"日志停在哪一行"变成可判断的信号；
+//! - "杀掉之后旧端口连不上" —— 证明这次真的是进程没了，而不是测试自己忘了关。
+
+use std::io::{BufRead as _, BufReader, Read};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use draftlink_model::{Anchor, Clip, DeletePolicy, InsertClipOp, Op, Operation, Project, Rational};
+use draftlink_sync::net::TcpTransport;
+use draftlink_sync::{ClientSession, PushOpsRequest, Transport};
+
+/// 服务端二进制（cargo 为集成测试注入的路径，与构建配置无关地指向**真的那个**）。
+const BIN: &str = env!("CARGO_BIN_EXE_draftlink-server");
+
+/// 本文件用的房间号（服务端按请求里的 room_id 按需建房间）。
+const ROOM: &str = "room-proc";
+
+/// 等子进程输出的上限。给得宽：CI 上的 Windows 首次启动可能较慢。
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// 夹具：真的起进程、真的读它的 stdout
+// ---------------------------------------------------------------------------
+
+/// 独立的临时目录（按测试名 + 进程区分，避免并行测试互相踩）。
+///
+/// **故意不创建**：测试要能断言"被拒的启动连目录都不该建出来"。
+fn temp_dir(tag: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "draftlink-server-proc-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// 一个**真的在跑的**服务端进程 + 它的自述输出。
+struct Server {
+    child: Child,
+    /// 这个进程用的数据目录（退出时一并清掉：测试不该在盘上留残留）。
+    dir: PathBuf,
+    /// 启动时那几行自述（`data_dir=` / `eviction=` / … / `listening=`）。
+    echo: Vec<String>,
+    /// 启动地址（从服务端自己打印的那一行解析出来）。
+    addr: SocketAddr,
+    /// 后续输出（心跳等）从这里读。
+    lines: Receiver<String>,
+}
+
+impl Server {
+    /// 起一个服务端进程，等它自报 `listening=` 之后再返回。
+    fn spawn(dir: &Path, extra: &[&str]) -> Self {
+        let mut command = Command::new(BIN);
+        command
+            .arg("--dir")
+            .arg(dir)
+            .arg("--bind")
+            .arg("127.0.0.1:0")
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("启动服务端进程失败：{e}"));
+        let stdout = child
+            .stdout
+            .take()
+            .unwrap_or_else(|| unreachable!("stdout 已被 pipe 起来"));
+        let (tx, lines) = mpsc::channel();
+        // 读线程必须一直在：stdout 是管道，没人读就会把服务端**卡在写日志上**。
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let (echo, listening) = wait_for_listening(&lines);
+        let addr = parse_addr(&listening);
+        Self {
+            child,
+            dir: dir.to_path_buf(),
+            echo,
+            addr,
+            lines,
+        }
+    }
+
+    /// 等一行以 `prefix` 开头的输出（心跳用）。
+    fn wait_for_line(&self, prefix: &str) -> String {
+        let started = Instant::now();
+        loop {
+            match self.lines.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => {
+                    if line.starts_with(prefix) {
+                        return line;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if started.elapsed() > STARTUP_TIMEOUT {
+                        unreachable!("等服务端输出以 `{prefix}` 开头的一行超时");
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    unreachable!("服务端进程提前退出（没等到 `{prefix}`）");
+                }
+            }
+        }
+    }
+
+    /// **杀掉**服务端（不是优雅退出，也不是 drop）—— 崩溃恢复判据要的就是这个。
+    fn kill_now(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// 启动自述里的某一行（找不到就是判据失败：自述不完整意味着调用方拿不到端口）。
+    fn echo_line(&self, prefix: &str) -> String {
+        self.echo
+            .iter()
+            .find(|line| line.starts_with(prefix))
+            .cloned()
+            .unwrap_or_else(|| unreachable!("启动自述里缺少 `{prefix}` 开头的行：{:?}", self.echo))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // 测试失败时也不能留下孤儿进程（一个还在监听端口、还占着数据目录的后台进程
+        // 会污染后续测试 —— 那种"看起来偶发"的失败最难查）。
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // 进程真的没了之后才删得掉（Windows 上文件被打开时删除会失败）。
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 读启动自述直到 `listening=`，返回（之前所有行, `listening=` 那一行）。
+fn wait_for_listening(lines: &Receiver<String>) -> (Vec<String>, String) {
+    let started = Instant::now();
+    let mut echo = Vec::new();
+    loop {
+        match lines.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if line.starts_with("listening=") {
+                    echo.push(line.clone());
+                    return (echo, line);
+                }
+                echo.push(line);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if started.elapsed() > STARTUP_TIMEOUT {
+                    unreachable!("等服务端自报 `listening=` 超时；已看到：{echo:?}");
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                unreachable!("服务端在自报端口之前就退出了；已看到：{echo:?}");
+            }
+        }
+    }
+}
+
+/// 解析 `listening=<addr>` 那一行。
+fn parse_addr(line: &str) -> SocketAddr {
+    line.strip_prefix("listening=")
+        .and_then(|rest| rest.trim().parse::<SocketAddr>().ok())
+        .unwrap_or_else(|| unreachable!("`listening=` 行解析不出地址：{line}"))
+}
+
+/// 跑一个子进程到退出（**带超时**），返回（退出码, stdout, stderr）。
+///
+/// 超时是必须的：如果"应当被拒绝"的启动没有被拒绝，它会**一直服务下去** ——
+/// 没有超时的测试会挂死，而挂死的门禁等于没有门禁（G-11 的同一条教训）。
+fn run_to_exit(args: &[String], timeout: Duration) -> (Option<i32>, String, String) {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| unreachable!("启动子进程失败：{e}"));
+    let out = child
+        .stdout
+        .take()
+        .unwrap_or_else(|| unreachable!("stdout 已被 pipe 起来"));
+    let err = child
+        .stderr
+        .take()
+        .unwrap_or_else(|| unreachable!("stderr 已被 pipe 起来"));
+    let out_thread = std::thread::spawn(move || read_all(out));
+    let err_thread = std::thread::spawn(move || read_all(err));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    unreachable!("子进程没有在 {timeout:?} 内退出（守卫可能失效，已强制结束）");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => unreachable!("等待子进程失败：{e}"),
+        }
+    };
+    let stdout = out_thread
+        .join()
+        .unwrap_or_else(|_| unreachable!("stdout 读取线程 panic"));
+    let stderr = err_thread
+        .join()
+        .unwrap_or_else(|_| unreachable!("stderr 读取线程 panic"));
+    (status.code(), stdout, stderr)
+}
+
+fn read_all(mut reader: impl Read) -> String {
+    let mut buffer = Vec::new();
+    let _ = reader.read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+fn args(raw: &[&str]) -> Vec<String> {
+    raw.iter().map(|s| (*s).to_string()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// 客户端侧：真的连 TCP、真的推/拉
+// ---------------------------------------------------------------------------
+
+/// 造一条片段（时间量用除不尽的一帧：任何浮点化都会露出来）。
+fn clip(clip_id: &str) -> Clip {
+    Clip {
+        clip_id: clip_id.to_string(),
+        track_id: "track-video-1".to_string(),
+        asset_id: format!("sha256:{clip_id}"),
+        source_in: Rational::ZERO,
+        source_out: Rational::new(100_100, 3).unwrap_or(Rational::micros(33_367)),
+        anchor: Anchor::tail(),
+        order_clock: None,
+        place_clock: None,
+        start: Rational::ZERO,
+        cut_clock: None,
+        properties: Vec::new(),
+        tombstone: None,
+    }
+}
+
+/// 连上服务端并加入房间。
+fn connect(addr: SocketAddr, actor: &str) -> (TcpTransport, ClientSession, usize) {
+    let mut transport =
+        TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("连接 {addr} 失败：{e}"));
+    let mut session = ClientSession::new(ROOM, actor, Project::empty("proj-proc", "进程测试"));
+    let backfilled = session
+        .join_via(&mut transport)
+        .unwrap_or_else(|e| unreachable!("{actor} 加入失败：{e}"));
+    (transport, session, backfilled)
+}
+
+/// 骨架 op 流（两轨结构）。它由**客户端**推给房间 —— 服务端不预置任何工程内容。
+fn skeleton_ops() -> Vec<Op> {
+    let skeleton = draftlink_model::skeleton_timeline("bootstrap");
+    draftlink_sync::confirmed_ops_of(&skeleton, ROOM)
+}
+
+/// 造一条"插入片段"的 op 并进待确认队列（还没推给服务端）。
+fn insert(session: &mut ClientSession, clip_id: &str) -> Op {
+    session
+        .local(Operation::InsertClip(Box::new(InsertClipOp {
+            clip: clip(clip_id),
+            anchor: Anchor::tail(),
+            on_anchor_deleted: DeletePolicy::Recycle,
+        })))
+        .unwrap_or_else(|e| unreachable!("构造插入 {clip_id} 失败：{e}"))
+}
+
+/// 一条会话的"证据快照"：指纹 + 已生效 op 数（零丢失必须两条都对得上）。
+fn snapshot(session: &ClientSession) -> (String, usize) {
+    (
+        session.confirmed_fingerprint(),
+        session.confirmed_ops(ROOM).len(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1) 主判据：真实进程边界 + 杀掉重启不丢
+// ---------------------------------------------------------------------------
+
+/// **三个客户端经真实进程边界的服务端协同；服务端被 kill 之后重启，状态逐字节不变。**
+///
+/// 这条测试把 B1 的"跨进程""零丢失""服务端重启不丢"三件事放进**同一个**进程边界里：
+/// 前面那些判据每一条单独都有人守，但"客户端进程 ↔ 服务端进程 ↔ 磁盘"这条完整链路
+/// 只有真的起一个进程才谈得上验证。
+#[test]
+fn three_clients_collaborate_through_a_real_server_process_and_survive_a_kill() {
+    let dir = temp_dir("main");
+    let mut server = Server::spawn(&dir, &[]);
+
+    // ---- ① 第一端把骨架推上去（服务端不预置工程内容）----
+    let (mut alice_link, mut alice, backfilled) = connect(server.addr, "alice");
+    assert_eq!(backfilled, 0, "全新房间不该有补发");
+    let ops = skeleton_ops();
+    assert!(!ops.is_empty(), "骨架 op 流不该为空");
+    let response = alice_link
+        .push_ops(PushOpsRequest {
+            room_id: ROOM.to_string(),
+            actor: "bootstrap".to_string(),
+            ops: ops.clone(),
+        })
+        .unwrap_or_else(|e| unreachable!("推骨架失败：{e}"));
+    assert_eq!(
+        response.accepted.len(),
+        ops.len(),
+        "骨架 op 必须全部被接受（被拒的话后续插入会因为没有轨道而暂缓）"
+    );
+    let pulled = alice
+        .pull_missing(&mut alice_link)
+        .unwrap_or_else(|e| unreachable!("补拉骨架失败：{e}"));
+    assert_eq!(pulled, ops.len(), "alice 应当把骨架拉回已确认状态");
+
+    // ---- ② 另外两端加入：补发把同一份起始状态交给它们 ----
+    let (mut bob_link, mut bob, bob_backfilled) = connect(server.addr, "bob");
+    let (mut carol_link, mut carol, carol_backfilled) = connect(server.addr, "carol");
+    assert_eq!(bob_backfilled, ops.len(), "bob 应当补齐全部骨架 op");
+    assert_eq!(carol_backfilled, ops.len(), "carol 应当补齐全部骨架 op");
+    assert_eq!(snapshot(&alice), snapshot(&bob), "起始状态必须逐字节相同");
+    assert_eq!(snapshot(&alice), snapshot(&carol), "起始状态必须逐字节相同");
+
+    // ---- ③ 三端各自编辑、各自推送（服务端是唯一定序者）----
+    //
+    // 刻意把"推"与"拉"分成两段：合并成一步的话，"每端到底缺几条"就取决于
+    // 前一轮拉到了什么，断言会变得依赖执行顺序 —— 那种断言看起来更严格，
+    // 其实只是把顺序写死了。
+    let alice_op = insert(&mut alice, "a1");
+    let bob_op = insert(&mut bob, "b1");
+    let carol_op = insert(&mut carol, "c1");
+    assert_eq!(
+        alice
+            .flush_to(&mut alice_link)
+            .unwrap_or_else(|e| unreachable!("alice 推送失败：{e}")),
+        1
+    );
+    assert_eq!(
+        bob.flush_to(&mut bob_link)
+            .unwrap_or_else(|e| unreachable!("bob 推送失败：{e}")),
+        1
+    );
+    assert_eq!(
+        carol
+            .flush_to(&mut carol_link)
+            .unwrap_or_else(|e| unreachable!("carol 推送失败：{e}")),
+        1
+    );
+    for (session, link) in [
+        (&mut alice, &mut alice_link),
+        (&mut bob, &mut bob_link),
+        (&mut carol, &mut carol_link),
+    ] {
+        assert_eq!(
+            session.stats().pending,
+            0,
+            "被服务端确认之后意图必须归零（跨进程也一样）"
+        );
+        // 三条 = **自己那条的回声** + 另外两端那两条。
+        // 自己那条也算"缺"：`flush_to` 只把意图从待确认队列里摘掉（`acknowledge`），
+        // 它**不**把 op 放进已确认状态 —— 已确认状态的唯一入口是服务端回声。
+        // 这正是 B-24 那条纪律（"乐观编辑不得被当成已确认"）在网络层的形状，
+        // 所以这里刻意断言 3 而不是 2：写成 2 就等于承认"本地自己确认自己"。
+        assert_eq!(
+            session
+                .pull_missing(link)
+                .unwrap_or_else(|e| unreachable!("补拉失败：{e}")),
+            3,
+            "每一端都缺三条：自己那条的回声 + 另外两端那两条"
+        );
+        assert_eq!(
+            session.stats().pending,
+            0,
+            "拉回自己的回声之后，待确认队列必须仍然是空的"
+        );
+    }
+    assert_eq!(snapshot(&alice), snapshot(&bob), "三端必须收敛");
+    assert_eq!(snapshot(&alice), snapshot(&carol), "三端必须收敛");
+    for (session, op, who) in [
+        (&alice, &alice_op, "alice"),
+        (&bob, &bob_op, "bob"),
+        (&carol, &carol_op, "carol"),
+    ] {
+        assert!(
+            session
+                .confirmed_ops(ROOM)
+                .iter()
+                .any(|got| got.id == op.id),
+            "{who} 自己那条必须真的在权威流里（否则『收敛』可能是三端一起少一条）"
+        );
+    }
+
+    // ---- ④ 杀掉服务端：崩的不是"优雅退出" ----
+    let before = snapshot(&alice);
+    let old_addr = server.addr;
+    server.kill_now();
+    assert!(
+        TcpTransport::connect(old_addr).is_err(),
+        "杀掉之后旧端口必须连不上（否则这次『重启』根本没发生）"
+    );
+
+    // ---- ⑤ 用同一个数据目录起一个新进程：盘上是真相 ----
+    let server2 = Server::spawn(&dir, &[]);
+    // 一个**全新的**客户端（没有任何本地状态）加入，拿到的必须是同一份权威流。
+    let (_dave_link, dave, dave_backfilled) = connect(server2.addr, "dave");
+    assert_eq!(
+        dave_backfilled, before.1,
+        "重启后应当补齐全部 {} 条 op（少一条就是丢数据）",
+        before.1
+    );
+    assert_eq!(
+        snapshot(&dave),
+        before,
+        "重启后重建的权威状态必须与重启前**逐字节**相同"
+    );
+    assert_eq!(dave.stats().pending, 0);
+
+    // 受害端（alice）跨服务端重启重连：没有待确认、没有缺失、指纹不变。
+    let mut alice_relink =
+        TcpTransport::connect(server2.addr).unwrap_or_else(|e| unreachable!("重连失败：{e}"));
+    let (back, pushed, again) = alice
+        .reconnect(&mut alice_relink)
+        .unwrap_or_else(|e| unreachable!("重连合并失败：{e}"));
+    assert_eq!(
+        (back, pushed, again),
+        (0, 0, 0),
+        "服务端重启对『没有离线改动』的客户端必须是无感的（补 0、推 0、再补 0）"
+    );
+    assert_eq!(snapshot(&alice), before, "重连之后状态必须仍然逐字节相同");
+}
+
+// ---------------------------------------------------------------------------
+// 2) 回环纪律：拒绝必须发生在动手之前
+// ---------------------------------------------------------------------------
+
+/// **绑非回环地址被拒，且拒绝发生在创建数据目录之前。**
+///
+/// 顺序本身就是判据：如果先建目录再检查地址，事故现场（一个已经存在的半成品目录）
+/// 就被污染了，而日志里只会留下一句"拒绝"—— 那看起来像什么都没发生。
+#[test]
+fn a_non_loopback_bind_is_refused_before_the_data_dir_is_created() {
+    let dir = temp_dir("refused");
+    let dir_arg = dir.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_to_exit(
+        &args(&["--dir", &dir_arg, "--bind", "0.0.0.0:8080"]),
+        STARTUP_TIMEOUT,
+    );
+    assert_eq!(code, Some(3), "非回环地址必须被显式拒绝（退出码 3）");
+    assert!(
+        stderr.contains("G-52"),
+        "拒绝的理由必须指向权限模型缺口（G-52），而不是一句『不允许』：{stderr}"
+    );
+    assert!(
+        !stdout.contains("listening="),
+        "被拒的启动绝不能报出监听地址：{stdout}"
+    );
+    assert!(
+        !dir.exists(),
+        "被拒的启动不该创建数据目录 —— 拒绝必须在动手之前（当前：{}）",
+        dir.display()
+    );
+}
+
+/// **用法错误必须是用法错误（退出码 2），且不能顺手起一个服务。**
+#[test]
+fn a_missing_dir_is_a_usage_error_and_never_serves() {
+    let (code, stdout, stderr) = run_to_exit(&args(&["--max-rooms", "4"]), STARTUP_TIMEOUT);
+    assert_eq!(code, Some(2), "缺 --dir 属于用法错误");
+    assert!(stderr.contains("--dir"), "错误必须点名缺的参数：{stderr}");
+    assert!(!stdout.contains("listening="), "用法错误不该起服务");
+}
+
+// ---------------------------------------------------------------------------
+// 3) 自述与存活：服务端的失效形态是"什么都没发生"
+// ---------------------------------------------------------------------------
+
+/// **启动自述必须如实反映命令行**（包括 `--idle-steps 0` 这个有意义的取值）。
+///
+/// 服务端的配置错误不会报错，它会**安静地按默认值跑** —— 于是"我要所有房间常驻"
+/// 变成"32 步后回收"，而两者在行为上的差别要等到很久以后才显现。
+#[test]
+fn the_startup_echo_reflects_the_configured_policy() {
+    let default = Server::spawn(&temp_dir("echo-default"), &[]);
+    assert_eq!(
+        default.echo_line("eviction="),
+        "eviction=enabled(idle_steps=32)"
+    );
+    assert_eq!(default.echo_line("known_rooms="), "known_rooms=0");
+    assert!(default.echo_line("data_dir=").contains("echo-default"));
+    drop(default);
+
+    let resident = Server::spawn(
+        &temp_dir("echo-resident"),
+        &["--idle-steps", "0", "--max-rooms", "3"],
+    );
+    assert_eq!(
+        resident.echo_line("eviction="),
+        "eviction=disabled",
+        "0 是关掉回收，不能被默认值顶掉"
+    );
+    assert_eq!(resident.echo_line("max_rooms="), "max_rooms=3");
+}
+
+/// **心跳真的会打出来**（请求它的那种部署才需要它）。
+///
+/// 它同时是"服务端还活着且还能报数"的最小可观测证据：进程还在、端口还开着，
+/// 但服务循环已经死掉，是这类服务最贵的失效形态（进程管理器里看起来完全健康）。
+#[test]
+fn the_server_heartbeats_when_asked() {
+    let server = Server::spawn(&temp_dir("heartbeat"), &["--heartbeat-seconds", "1"]);
+    let line = server.wait_for_line("heartbeat ");
+    assert!(line.contains("step="), "心跳必须带上推进的逻辑步：{line}");
+    assert!(
+        line.contains("known_rooms="),
+        "心跳必须带上房间计数：{line}"
+    );
+}
