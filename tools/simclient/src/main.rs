@@ -1460,6 +1460,11 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
     if args.settle_seconds > 0 {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(args.settle_seconds);
+        // **提前结束的静默判据**：连续若干轮"一条都没拉到"就说明本端已经追上了对端；
+        // 没这条的话，三端会各自在自己的时钟上停下并打印指纹 —— 而"最后一个编辑还在路上"
+        // 时打印出来的指纹**本来就不该相同**（实测：5 秒沉降的三进程跑出三份不同指纹，
+        // 那不是不收敛，是**比指纹的时刻不对**）。判据要比的是"大家都静下来之后"的状态。
+        let mut quiet_rounds = 0_u32;
         while std::time::Instant::now() < deadline {
             accepted =
                 accepted.saturating_add(
@@ -1470,14 +1475,20 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
                     })?)
                     .unwrap_or(u64::MAX),
                 );
-            pulled = pulled.saturating_add(
-                u64::try_from(session.pull_missing(&mut link).map_err(|err| {
-                    SimError::Transport {
-                        detail: format!("沉降期拉取失败：{err}"),
-                    }
-                })?)
-                .unwrap_or(u64::MAX),
-            );
+            let got = session
+                .pull_missing(&mut link)
+                .map_err(|err| SimError::Transport {
+                    detail: format!("沉降期拉取失败：{err}"),
+                })?;
+            pulled = pulled.saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
+            if got == 0 && session.stats().pending == 0 {
+                quiet_rounds = quiet_rounds.saturating_add(1);
+                if quiet_rounds >= 25 {
+                    break;
+                }
+            } else {
+                quiet_rounds = 0;
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
@@ -1513,7 +1524,7 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
     // 摘要行刻意是**一行、字段固定、可 grep**：多进程浸泡要拿三个进程的指纹直接比。
     println!(
         "SIM_NET room={} actor={} rounds={} accepted={} pulled={} boot_accepted={} \
-         repairs={} acked={} rejected={} pending={} elapsed_ms={} fingerprint={}",
+         repairs={} acked={} rejected={} pending={} have={} elapsed_ms={} fingerprint={}",
         args.room,
         args.actor,
         rounds,
@@ -1524,6 +1535,7 @@ fn run_network(args: &Args, addr: SocketAddr) -> Result<NetworkReport, SimError>
         stats.acked,
         stats.rejected,
         stats.pending,
+        session.have().len(),
         elapsed_ms,
         fingerprint
     );
