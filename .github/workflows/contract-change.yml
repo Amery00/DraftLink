@@ -63,10 +63,14 @@ jobs:
 
           # 契约路径清单（与文件头注释的五个触发点一一对应）
           PATTERN='^(proto/|crates/model/|crates/jianying/)'
-          # 工具链真相源：改动它一律要求 ADR（手册 §1.2）+ 变更单视角复核
-          TOOLCHAIN_PATTERN='^(versions.lock.toml|toolchain.versions.json|rust-toolchain.toml|\.node-version)$'
           # 契约文档与变更单目录本身的改动也纳入（防止绕过评审直接改说明）
           DOCS_PATTERN='^docs/contracts/'
+          #
+          # 注意：**这里刻意不再自己判定"是否触碰工具链真相源"**。
+          # 那份清单（versions.lock.toml / toolchain.versions.json / rust-toolchain.toml
+          # /.node-version）住在 scripts/check-version-adr.mjs 里，由那一步无条件调用 ——
+          # 同一份清单抄两处，迟早有一处漂移，而"声称会被校验的地方与实际校验的地方
+          # 分家"正是 G-61 的形态。
 
           if echo "$CHANGED" | grep -Eq "$PATTERN"; then
             echo "touched=true" >> "$GITHUB_OUTPUT"
@@ -77,12 +81,6 @@ jobs:
           else
             echo "touched=false" >> "$GITHUB_OUTPUT"
             echo "本 PR 未触碰契约路径，跳过变更单强制检查。"
-          fi
-
-          if echo "$CHANGED" | grep -Eq "$TOOLCHAIN_PATTERN"; then
-            echo "toolchain=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "toolchain=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: 强制要求契约变更单链接（§10 硬规矩 1）
@@ -134,20 +132,19 @@ jobs:
             exit 1
           fi
 
+      # 工具链真相源改动必须附 ADR（手册 §1.2；缺口 G-17）。
+      #
+      # 这一步**刻意不写 `if:` 守卫**：判断"是否触碰工具链真相源"的清单住在
+      # scripts/check-version-adr.mjs 里，不在这里再抄一份。抄两份的下场是其中之一漂移，
+      # 而"声称会被校验的地方与实际校验的地方分家"正是 G-61 的形态。
+      # 脚本不触碰时几毫秒退出；它**本机可跑、可造红造绿**，因此这条规则不再只活在 CI 里。
       - name: 工具链真相源改动需附 ADR（手册 §1.2 + 缺口 G-17）
-        if: steps.touched.outputs.toolchain == 'true'
         env:
-          PR_BODY: ${{ github.event.pull_request.body }}
+          DRAFTLINK_PR_BODY: ${{ github.event.pull_request.body }}
+          DRAFTLINK_BASE_REF: origin/${{ github.base_ref }}
         run: |
           set -euo pipefail
-          echo "本 PR 改动了工具链真相源（versions.lock.toml 等）→ 检查 ADR 链接。"
-          if ! printf '%s' "${PR_BODY:-}" | grep -Eq 'ADR-[0-9]{4}|docs/adr/'; then
-            echo "::error title=缺少 ADR::改动 versions.lock.toml / toolchain.versions.json / rust-toolchain.toml / .node-version 必须附 ADR 链接。"
-            echo "手册 §1.2：工具链第一天锁死；升级必须走 ADR，并同步更新 CI 与自托管 Runner 镜像。"
-            echo "在 docs/adr/ 新增 ADR-NNNN-<短标题>.md（模板见 docs/adr/0000-template.md），并在 PR 描述中引用。"
-            exit 1
-          fi
-          echo "✓ 已找到 ADR 引用。"
+          node scripts/check-version-adr.mjs
 
       - name: 未触碰契约（快速通过）
         if: steps.touched.outputs.touched == 'false'

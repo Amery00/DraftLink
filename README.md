@@ -99,6 +99,7 @@ $env:PROPTEST_CASES=64; cargo test --workspace --test proptest # L2 属性（快
 pnpm -r typecheck; pnpm -r test                               # TS
 node scripts/check-codegen-consistency.mjs                    # 生成物/版本一致性
 node scripts/check-doc-links.mjs                              # 文档相对引用全部存在（G-31）
+node scripts/check-version-adr.mjs                            # 改工具链真相源必须附 ADR（G-17）
 ```
 
 ### 5. 提 PR
