@@ -60,6 +60,7 @@ use std::path::{Path, PathBuf};
 
 use draftlink_model::Op;
 
+use crate::evidence_bundle::provenance::{Provenance, Source};
 use crate::json;
 use crate::project_file::{op_to_json, ProjectFileError};
 
@@ -126,6 +127,11 @@ pub fn journal_path_for(project_path: &Path) -> PathBuf {
 pub struct JournalContents {
     /// 完整的 op 记录（按写入顺序）。
     pub ops: Vec<Op>,
+    /// 与 [`Self::ops`] **同序对齐**的到达溯源（G-44c）。
+    ///
+    /// 长度恒等于 `ops.len()`：字段引入之前的旧记录读出来是
+    /// [`Provenance::unknown`]（"不知道"必须是一个显式取值，不能猜成 `Local`）。
+    pub provenance: Vec<Provenance>,
     /// 被丢弃的**尾部**不完整记录数（0 或 1）——崩溃的正常后果，不是错误。
     pub truncated_tail: usize,
 }
@@ -179,6 +185,32 @@ impl ProjectJournal {
     /// 调用时机：一批 op 进入**已确认**状态之后。未确认意图**不要**传进来
     /// （理由见模块注释 ①）。
     pub fn append(&mut self, ops: &[Op]) -> Result<JournalAppend, JournalError> {
+        // 这个入口不携带溯源 ⇒ 记成 `unknown`。诚实：调用方确实没告诉来源，
+        // 而把它猜成 `Local` 会让证据变成一句假话（比缺信息更贵）。
+        self.append_traced(ops, |_| Provenance::unknown())
+    }
+
+    /// 追加一批 op，并为每条带上一份**到达溯源**（G-44c）。
+    ///
+    /// # 为什么溯源要跟 op 一起落盘
+    ///
+    /// [`crate::evidence_bundle::provenance::ProvenanceLog`] 只活在内存里：
+    /// 崩溃重启后"这条从哪来、什么时候到"全部丢失，而乱序到达类缺陷恰恰靠它归因。
+    /// 恢复日志是崩溃那一刻**唯一**已经有内容且每条都 `sync_all` 的通道，
+    /// 因此溯源挂在它上面，而不是等下一次保存（保存可能永远不会到来）。
+    ///
+    /// 边界（诚实记录）：日志在保存成功后会被截断，因此**已经进工程文件**的 op
+    /// 的溯源仍不在盘上 —— 那是本缺口剩下的部分，见 `known-gaps.md` 的 G-44c。
+    ///
+    /// # 为什么用闭包而不是 `&[(Op, Provenance)]`
+    ///
+    /// 后者要为每条 op 克隆一份（这里每次通常只写一条，克隆纯属浪费），
+    /// 也让"每条 op 的来源"这件事从调用方手里溜走 —— 而它只有调用方知道。
+    pub fn append_traced<F: Fn(&Op) -> Provenance>(
+        &mut self,
+        ops: &[Op],
+        provenance: F,
+    ) -> Result<JournalAppend, JournalError> {
         let mut to_write: Vec<&Op> = Vec::new();
         let mut skipped = 0usize;
         for op in ops {
@@ -205,10 +237,7 @@ impl ProjectJournal {
             })?;
 
         for op in &to_write {
-            let text = json::to_string_pretty(&op_to_json(op));
-            // 记录之间的换行是分隔符；JSON 文本本身的多行缩进不影响解析，
-            // 因为我们用**长度前缀**定位，而不是靠换行。
-            let record = format!("{}:{}\n", text.len(), text);
+            let record = record_text(op, provenance(op));
             file.write_all(record.as_bytes())
                 .map_err(|e| JournalError::Io {
                     path: self.path.display().to_string(),
@@ -244,6 +273,9 @@ impl ProjectJournal {
     /// 之所以留这个口子，是因为"保存"这件事不强制要求所有意图都已确认；
     /// 若调用方希望把某些 op 继续留在日志里（例如"保存前刚创建、还没来得及确认"），
     /// 它们不该被静默丢掉。
+    ///
+    /// 保留下来的 op 以 [`Provenance::unknown`] 写回：它们本来就是**未确认**的东西，
+    /// 没有"已确认到达时刻"可言，编一个时间戳比留空更糟。
     pub fn truncate(&mut self, keep: &[Op]) -> Result<(), JournalError> {
         self.recorded.clear();
         let mut file = std::fs::OpenOptions::new()
@@ -256,8 +288,7 @@ impl ProjectJournal {
                 message: e.to_string(),
             })?;
         for op in keep {
-            let text = json::to_string_pretty(&op_to_json(op));
-            let record = format!("{}:{}\n", text.len(), text);
+            let record = record_text(op, Provenance::unknown());
             file.write_all(record.as_bytes())
                 .map_err(|e| JournalError::Io {
                     path: self.path.display().to_string(),
@@ -289,6 +320,7 @@ impl ProjectJournal {
         if !self.path.exists() {
             return Ok(JournalContents {
                 ops: Vec::new(),
+                provenance: Vec::new(),
                 truncated_tail: 0,
             });
         }
@@ -308,6 +340,7 @@ fn read_ops(path: &Path) -> Result<JournalContents, JournalError> {
         message: e.to_string(),
     })?;
     let mut ops = Vec::new();
+    let mut provenance = Vec::new();
     let mut rest = text.as_str();
     let mut record_index = 0usize;
 
@@ -324,6 +357,7 @@ fn read_ops(path: &Path) -> Result<JournalContents, JournalError> {
             // 连长度前缀都没有 ⇒ 尾部截断。
             return Ok(JournalContents {
                 ops,
+                provenance,
                 truncated_tail: 1,
             });
         };
@@ -339,32 +373,82 @@ fn read_ops(path: &Path) -> Result<JournalContents, JournalError> {
             // 长度说有 len 字节，但剩下的不够 ⇒ **尾部**被截断。这是崩溃的正常形态。
             return Ok(JournalContents {
                 ops,
+                provenance,
                 truncated_tail: 1,
             });
         }
         let (body, tail) = after_len.split_at(len);
-        let op = match json::parse(body)
-            .map_err(|e| e.to_string())
-            .and_then(|v| crate::project_file::op_from_json(&v).map_err(|e| e.to_string()))
-        {
-            Ok(op) => op,
-            Err(message) => {
+        let parsed = match json::parse(body) {
+            Ok(value) => value,
+            Err(e) => {
                 // 记录长度完整、内容却解析不了 ⇒ 这不是截断，是**内容坏了**。
                 return Err(JournalError::Corrupt {
                     path: path.display().to_string(),
                     record: record_index,
-                    message,
+                    message: e.to_string(),
+                });
+            }
+        };
+        // **两种记录形状都要认**：
+        // - 现在：`{"op": {...}, "source": "...", "received_at_unix_ms": N}`；
+        // - 引入溯源之前：一条**裸 op**。
+        // 只认新形状的话，升级一次就会把旧日志判成"损坏" —— 而"读得回来"正是
+        // 崩溃恢复日志唯一的存在理由（宁可溯源是 `unknown`，也不能读不出 op）。
+        let (op_value, prov) = match parsed.get("op") {
+            Some(inner) => {
+                let source = parsed
+                    .get("source")
+                    .and_then(json::Json::as_str)
+                    .map(Source::from_tag)
+                    .unwrap_or(Source::Unknown);
+                let received_at_unix_ms = parsed
+                    .get("received_at_unix_ms")
+                    .and_then(json::Json::as_u64)
+                    .unwrap_or(0);
+                (inner, Provenance::new(received_at_unix_ms, source))
+            }
+            None => (&parsed, Provenance::unknown()),
+        };
+        let op = match crate::project_file::op_from_json(op_value) {
+            Ok(op) => op,
+            Err(e) => {
+                return Err(JournalError::Corrupt {
+                    path: path.display().to_string(),
+                    record: record_index,
+                    message: e.to_string(),
                 });
             }
         };
         ops.push(op);
+        provenance.push(prov);
         rest = tail.trim_start_matches(['\n', '\r']);
     }
 
     Ok(JournalContents {
         ops,
+        provenance,
         truncated_tail: 0,
     })
+}
+
+/// 一条日志记录的文本：**长度前缀 + JSON**（后缀换行只是分隔符）。
+///
+/// 形状（G-44c 起）：`{"op": {...}, "source": "local|remote|unknown",
+/// "received_at_unix_ms": N}`。读取端同时兼容旧形状（裸 op），见 [`read_ops`]。
+fn record_text(op: &Op, provenance: Provenance) -> String {
+    let value = json::Json::object(vec![
+        ("op", op_to_json(op)),
+        (
+            "source",
+            json::Json::str(provenance.source.as_str().to_string()),
+        ),
+        (
+            "received_at_unix_ms",
+            json::Json::Int(i64::try_from(provenance.received_at_unix_ms).unwrap_or(i64::MAX)),
+        ),
+    ]);
+    let text = json::to_string_pretty(&value);
+    format!("{}:{}\n", text.len(), text)
 }
 
 #[cfg(test)]
@@ -534,5 +618,57 @@ mod tests {
         let j = journal_path_for(&p);
         assert_eq!(j, PathBuf::from("a/b/film.dlproj.journal"));
         assert_eq!(j.parent(), p.parent());
+    }
+
+    // --- 到达溯源随 op 一起落盘（G-44c）------------------------------------
+
+    #[test]
+    fn provenance_round_trips_with_the_op_and_keeps_its_order() {
+        let project = temp_path("provenance-round-trip");
+        let mut journal = ProjectJournal::open(&project).unwrap_or_else(|e| unreachable!("{e}"));
+        let local = Provenance::new(1_700_000_000_000, Source::Local);
+        let remote = Provenance::new(1_700_000_001_234, Source::Remote);
+        let _ = journal
+            .append_traced(&[insert_op(1, "c1")], |_| local)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = journal
+            .append_traced(&[insert_op(2, "c2")], |_| remote)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let read = journal.read().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read.ops.len(), 2);
+        assert_eq!(
+            read.provenance,
+            vec![local, remote],
+            "溯源必须与 op **同序对齐** —— 错位等于把别人的到达时刻安到这条 op 上"
+        );
+        let _ = std::fs::remove_file(journal_path_for(&project));
+    }
+
+    #[test]
+    fn an_unrecognized_source_tag_reads_as_unknown_instead_of_a_guess() {
+        let project = temp_path("provenance-unknown-tag");
+        let op = insert_op(7, "c7");
+        let record = json::Json::object(vec![
+            ("op", op_to_json(&op)),
+            ("source", json::Json::str("本端".to_string())),
+            ("received_at_unix_ms", json::Json::Int(42)),
+        ]);
+        let text = json::to_string_pretty(&record);
+        std::fs::write(
+            journal_path_for(&project),
+            format!("{}:{}\n", text.len(), text),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let journal = ProjectJournal::open(&project).unwrap_or_else(|e| unreachable!("{e}"));
+        let read = journal.read().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read.ops.len(), 1, "认不出来源**不能**影响 op 本身读得回来");
+        assert_eq!(
+            read.provenance,
+            vec![Provenance::new(42, Source::Unknown)],
+            "认不出的来源标签只能是 unknown：猜一个（『看着像本端』）会让证据变成假话"
+        );
+        let _ = std::fs::remove_file(journal_path_for(&project));
     }
 }

@@ -57,6 +57,19 @@ impl Source {
             Self::Unknown => "unknown",
         }
     }
+
+    /// 从盘上读回的取值（`as_str` 的逆）。
+    ///
+    /// **认不出来一律 [`Source::Unknown`]**：猜一个来源（"看着像本端"）会让证据
+    /// 变成假话，而假信息比缺信息更贵 —— 本文件顶部那条纪律对读路径同样成立。
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "local" => Self::Local,
+            "remote" => Self::Remote,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// 一条溯源记录。

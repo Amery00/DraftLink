@@ -412,6 +412,10 @@ impl ShellState {
     /// 因此它们进 `confirmed` 之后**仍留在日志里**，直到下一次保存成功才截断。
     /// 这样"恢复了但又崩了一次"不会把改动弄丢。
     ///
+    /// **同时把到达溯源补回内存日志**（G-44c）：溯源与 op 是同一条日志记录的两个部分，
+    /// 只恢复 op 不恢复溯源，就等于把"这条从哪来、什么时候到"在崩溃时丢掉 ——
+    /// 而那正是崩溃后最想知道的。旧格式的日志没有溯源 ⇒ 读出来是 `unknown`（显式取值）。
+    ///
     /// 返回实际生效的 op 数。
     pub fn recover_from_journal(&mut self) -> Result<usize, JournalError> {
         let Some(journal) = self.journal.as_ref() else {
@@ -419,10 +423,18 @@ impl ShellState {
         };
         let contents = journal.read()?;
         let mut applied = 0usize;
-        for op in &contents.ops {
+        for (index, op) in contents.ops.iter().enumerate() {
             if self.session.confirmed.apply(op).status == draftlink_model::OpStatus::Applied {
                 applied = applied.saturating_add(1);
             }
+            // 对齐取溯源；两列长度由 `read` 保证一致，取不到就按"不知道"处理 ——
+            // 宁可 `unknown`，也不要错位地把别人的时刻安到这条 op 上。
+            let provenance = contents
+                .provenance
+                .get(index)
+                .copied()
+                .unwrap_or_else(evidence_bundle::Provenance::unknown);
+            self.provenance.record(&op.id, provenance);
         }
         let _ = self.session.confirmed.drain_deferred();
         Ok(applied)
@@ -577,16 +589,27 @@ impl ShellState {
     pub fn apply_remote(&mut self, op: &Op) -> draftlink_sync::RemoteOutcome {
         let outcome = self.session.apply_remote(op);
         if outcome.confirmed {
+            // 溯源：这条是**从远端到达**的（服务端回声或对端推送）。
+            // 记在 `confirmed` 分支里：未确认的到达不算"本端收到了这条 op"。
+            //
+            // **先到先得**（[`evidence_bundle::ProvenanceLog::record`] 幂等）：
+            // 本端创建过的 op 第一次到达是 `Local`（用户按下那一刻），服务端回声
+            // **不得**改写它 —— 改写会把"其实先在本机发生"变成"从远端到达"，
+            // 正好丢掉乱序证据。
+            self.provenance.record(
+                &op.id,
+                evidence_bundle::Provenance::new(now_unix_ms(), evidence_bundle::Source::Remote),
+            );
+            // 落盘用的是**内存日志此刻的实际取值**：两处必须说同一句话 ——
+            // 否则同一个 op 在"崩溃过"与"没崩溃过"两种情况下会有不同的来源，
+            // 而取证包读的正是这个字段（G-44c）。
+            let effective = self.provenance.get(&op.id);
             if let Some(journal) = self.journal.as_mut() {
                 // 失败时静默继续：日志是"尽力而为"的兜底，不是正确性的前提。
                 // 但**不静默**的是它的后果 —— `journal_len` 与 `detect_recovery`
                 // 会让"日志没跟上"这件事可查。
-                let _ = journal.append(std::slice::from_ref(op));
+                let _ = journal.append_traced(std::slice::from_ref(op), |_| effective);
             }
-            // 溯源：这条是**从远端到达**的（服务端回声或对端推送）。
-            // 记在 `confirmed` 分支里：未确认的到达不算"本端收到了这条 op"。
-            self.provenance
-                .record_op(op, now_unix_ms(), evidence_bundle::Source::Remote);
         }
         outcome
     }
@@ -2170,6 +2193,128 @@ mod tests {
             None,
             "保存之后不该再报有可恢复的改动（否则每次启动都误报）"
         );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(journal_path_for(&path));
+    }
+
+    #[test]
+    fn arrival_provenance_survives_a_crash_together_with_the_op() {
+        // G-44c：溯源（这条**从哪来**、**什么时候到**）必须与 op 一起活过崩溃。
+        //
+        // 失效形态很朴素：把溯源只放在内存里 —— 崩溃后它全没了，导出时每条都变成
+        // `source: "unknown"`。而"乱序到达"这类缺陷只能靠"谁先到、什么时候到"归因，
+        // 因此这不是装饰字段：它是崩溃后最想知道的那个问题的答案。
+        //
+        // 两种来源都要覆盖：本端创建的（`Local`）与只从远端到达的（`Remote`）——
+        // 只测一种的话，"另一种被写错"完全看不出来。
+        let path = temp_project_path("provenance-crash");
+        let mine_id;
+        let peer_id;
+        let mine_expected;
+        let peer_expected;
+        {
+            let mut shell = ShellState::new_attached("alice", &path);
+            let mine = shell
+                .build_local(insert(demo_clip("c9")))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            let _ = shell.apply_op(&mine);
+            // 服务端回声 ⇒ 已确认 ⇒ 进恢复日志（带溯源）。
+            let _ = shell.apply_remote(&mine);
+
+            // 对端的一条 op：本端**从未创建**过它，只可能从网络到达。
+            let peer = draftlink_model::envelope(
+                draftlink_model::OpId::new(draftlink_model::LogicalClock::new(9, "bob", 9)),
+                draftlink_model::SKELETON_ROOM,
+                "0.1.0",
+                insert(demo_clip("peer")),
+            );
+            let _ = shell.apply_remote(&peer);
+
+            mine_id = mine.id.clone();
+            peer_id = peer.id.clone();
+            mine_expected = shell.provenance.get(&mine_id);
+            peer_expected = shell.provenance.get(&peer_id);
+            assert_eq!(
+                mine_expected.source,
+                evidence_bundle::Source::Local,
+                "本端先创建过这条 op ⇒ 第一次到达是 Local；服务端回声**不得**改写它\
+                 （先到先得：改写会把『其实先在本机发生』变成『从远端到达』）"
+            );
+            assert_eq!(
+                peer_expected.source,
+                evidence_bundle::Source::Remote,
+                "只从远端到达的 op 必须记成 remote"
+            );
+            assert!(
+                mine_expected.received_at_unix_ms > 0 && peer_expected.received_at_unix_ms > 0,
+                "到达时刻必须真的被记下"
+            );
+            // 进程在这里"消失"（**没有** save_project，也没有 remove_file）。
+        }
+
+        // —— 新会话：先把"内存里没有"这件事钉住，否则下面的断言证明不了什么。
+        let mut recovered = ShellState::new_attached("alice", &path);
+        for (id, what) in [(&mine_id, "本端创建"), (&peer_id, "对端到达")] {
+            assert_eq!(
+                recovered.provenance.get(id).source,
+                evidence_bundle::Source::Unknown,
+                "{what}那条的溯源不可能在刚建的新会话里（否则这条判据没有证明力）"
+            );
+        }
+        assert_eq!(recovered.detect_recovery(), Some(2));
+        assert_eq!(
+            recovered
+                .recover_from_journal()
+                .unwrap_or_else(|e| unreachable!("恢复必须成功：{e}")),
+            2
+        );
+        assert_eq!(
+            recovered.provenance.get(&mine_id),
+            mine_expected,
+            "本端那条的溯源必须与崩溃前逐字节相同（含到达时刻，不许重新取一次时钟）"
+        );
+        assert_eq!(
+            recovered.provenance.get(&peer_id),
+            peer_expected,
+            "对端那条的溯源必须与崩溃前逐字节相同"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(journal_path_for(&path));
+    }
+
+    #[test]
+    fn a_legacy_journal_record_without_provenance_still_reads_as_unknown() {
+        // 兼容性不是可选项：升级一次就把旧日志判成"损坏"，等于把用户未保存的改动丢掉
+        // —— 而"读得回来"正是恢复日志唯一的存在理由。
+        // 读不出来时宁可 `unknown`（显式取值），也**不许**猜成 `local`：假信息比缺信息更贵。
+        let path = temp_project_path("legacy-journal");
+        // 借一个外壳来构造一条 op（`build_local` 要用外壳自己的身份与时钟序列）。
+        let op = ShellState::new_attached("alice", &path)
+            .build_local(insert(demo_clip("legacy")))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // 手工写一条**旧格式**记录（裸 op，没有溯源字段），模拟"上一版本留下的日志"。
+        let text = crate::json::to_string_pretty(&crate::project_file::op_to_json(&op));
+        std::fs::write(
+            journal_path_for(&path),
+            format!("{}:{}\n", text.len(), text),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let mut shell = ShellState::new_attached("alice", &path);
+        assert_eq!(shell.detect_recovery(), Some(1));
+        assert_eq!(
+            shell
+                .recover_from_journal()
+                .unwrap_or_else(|e| unreachable!("旧格式日志必须读得回来：{e}")),
+            1
+        );
+        assert_eq!(
+            shell.provenance.get(&op.id).source,
+            evidence_bundle::Source::Unknown,
+            "旧记录没有溯源 ⇒ 只能是 unknown（不许猜成 local/remote）"
+        );
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(journal_path_for(&path));
     }
