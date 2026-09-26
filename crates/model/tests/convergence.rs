@@ -2075,3 +2075,220 @@ fn deferred_op_that_never_resolves_leaves_a_visible_trace() {
         "停滞必须留下『仍在等待』的可见痕迹，否则这条改动等于无声消失"
     );
 }
+
+// ---------------------------------------------------------------------------
+// B-52：时间型轨道的布局 = 意图的纯函数
+// ---------------------------------------------------------------------------
+
+/// 造一个"a 占 [0,1s)，b 的意图是 0.5s 因此被推后到 1s"的时间线。
+fn store_with_a_blocker_and_a_pushed_clip(actor: &str) -> draftlink_model::TimelineStore {
+    let mut store = skeleton_timeline(actor);
+    let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    a.start = us(0);
+    let mut b = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    b.start = us(500_000);
+    for c in [a, b] {
+        let o = op(
+            store.next_op_id(),
+            insert(c, Anchor::tail(), DeletePolicy::Recycle),
+        );
+        let _ = store.apply(&o);
+    }
+    store
+}
+
+fn start_of(store: &draftlink_model::TimelineStore, id: &str) -> Rational {
+    store
+        .timeline
+        .clips
+        .get(id)
+        .map(|c| c.start)
+        .unwrap_or(Rational::ZERO)
+}
+
+#[test]
+fn a_pushed_clip_returns_to_its_intent_when_the_blocker_is_gone() {
+    // 旧实现里"被推后"是**单调且不可撤销**的：a 被删掉以后 b 会永远停在 1s。
+    // 那正是 B-52 的成因（推后历史被固化进 `start`，终态取决于推后发生的顺序）。
+    // 新语义：`start` 是意图的派生，挤开它的那一段消失后，它**回到意图位置**。
+    let mut store = store_with_a_blocker_and_a_pushed_clip("alice");
+    assert_eq!(start_of(&store, "b"), us(1_000_000), "b 先被 a 挤到 1s");
+    assert_eq!(
+        store.timeline.placement_intent(
+            store
+                .timeline
+                .clips
+                .get("b")
+                .unwrap_or_else(|| unreachable!("b 一定存在"))
+        ),
+        us(500_000),
+        "意图仍然是用户放的 0.5s（推后不许改写意图）"
+    );
+
+    let del = op(
+        store.next_op_id(),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "a".to_string(),
+            policy: DeletePolicy::Recycle,
+            recycle_window_ms: 5_000,
+        }),
+    );
+    let outcome = store.apply(&del);
+    assert_eq!(outcome.status, OpStatus::Applied);
+    assert_eq!(
+        start_of(&store, "b"),
+        us(500_000),
+        "挡住它的 a 被删掉之后，b 必须回到它的意图位置（而不是永远停在旧推后位置）"
+    );
+    assert!(
+        outcome.repairs.iter().any(|r| r.rule == "overlap_released"),
+        "『往前回到意图位置』也是状态变化，必须可见；而且不能用『重叠推后』这个规则名 \
+         （那会把用户读到的成因搞错）"
+    );
+}
+
+#[test]
+fn the_timed_layout_is_a_pure_function_of_intents_not_of_history() {
+    // 同一组 op：一边直接按序应用，另一边**故意制造不同的中间布局**（先把 b 推到很后面，
+    // 再把它移回原意图），最后必须落在同一布局上。这是"布局与历史无关"的最小判据。
+    let mut straight = skeleton_timeline("alice");
+    let mut detoured = skeleton_timeline("alice");
+
+    let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    a.start = us(0);
+    let mut b = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    b.start = us(500_000);
+    for store in [&mut straight, &mut detoured] {
+        for c in [a.clone(), b.clone()] {
+            let o = op(
+                store.next_op_id(),
+                insert(c, Anchor::tail(), DeletePolicy::Recycle),
+            );
+            let _ = store.apply(&o);
+        }
+    }
+    // 绕路：把 b 移到 30s，再移回 0.5s（两次移动，意图最终相同）。
+    for to in [us(30_000_000), us(500_000)] {
+        let o = op(
+            detoured.next_op_id(),
+            Operation::MoveClip(Box::new(MoveClipOp {
+                clip_id: "b".to_string(),
+                to_track_id: "track-audio-1".to_string(),
+                to_anchor: Anchor::tail(),
+                to_start: to,
+                keep_linkage: true,
+            })),
+        );
+        let _ = detoured.apply(&o);
+    }
+    // 直线那一边也要把 b 的意图写成同一个值（否则比的是两组不同的意图）。
+    let o = op(
+        straight.next_op_id(),
+        Operation::MoveClip(Box::new(MoveClipOp {
+            clip_id: "b".to_string(),
+            to_track_id: "track-audio-1".to_string(),
+            to_anchor: Anchor::tail(),
+            to_start: us(500_000),
+            keep_linkage: true,
+        })),
+    );
+    let _ = straight.apply(&o);
+
+    assert_eq!(
+        start_of(&straight, "b"),
+        start_of(&detoured, "b"),
+        "中间绕了多远都不该影响终态：布局只由意图决定"
+    );
+    assert_eq!(
+        straight.state_fingerprint(),
+        detoured.state_fingerprint(),
+        "两份副本的完整状态（含意图）必须逐字节相同"
+    );
+    // 已经规范化的状态再体检一次不应产生任何修复项（幂等）。
+    assert!(
+        repair_overlaps(&mut straight.timeline, &cid(9_000, "system", 1)).is_empty(),
+        "布局已经是意图的纯函数 ⇒ 体检不应再改动任何东西"
+    );
+}
+
+#[test]
+fn a_tombstoned_clip_position_is_canonicalized_and_visible() {
+    // 墓碑片段不参与布局，但 `Clip::start` 仍在状态指纹里。留着"删除那一刻的历史位置"
+    // 就等于把到达顺序留在状态里 —— 实测：布局改为纯函数之后，B-52 复现场里**只剩**
+    // 墓碑片段的 start 不同（50 行）。因此它必须被规范化到意图，且必须可见。
+    let mut store = skeleton_timeline("alice");
+    let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    a.start = us(0);
+    let mut b = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    b.start = us(0);
+    for c in [a, b] {
+        let o = op(
+            store.next_op_id(),
+            insert(c, Anchor::tail(), DeletePolicy::Recycle),
+        );
+        let _ = store.apply(&o);
+    }
+    // a 与 b 的意图都是 0，因此 b 被推到 1s（推后是派生结果，意图仍是 0）。
+    assert_eq!(start_of(&store, "b"), us(1_000_000));
+
+    let del = op(
+        store.next_op_id(),
+        Operation::DeleteClip(DeleteClipOp {
+            clip_id: "b".to_string(),
+            policy: DeletePolicy::Recycle,
+            recycle_window_ms: 5_000,
+        }),
+    );
+    let outcome = store.apply(&del);
+    assert_eq!(start_of(&store, "b"), us(0), "墓碑片段的位置 = 它的意图");
+    assert!(
+        outcome
+            .repairs
+            .iter()
+            .any(|r| r.rule == "tombstone_position_canonicalized"),
+        "墓碑片段位置被改写必须可见（P6：状态变了不能没有记录）"
+    );
+    // 再跑一次：已经规范化 ⇒ 不再产生噪音。
+    let before = store.state_fingerprint();
+    let again = repair_overlaps(&mut store.timeline, &cid(9_001, "system", 1));
+    assert!(again.is_empty(), "规范化是幂等的，不该反复产生修复项");
+    assert_eq!(store.state_fingerprint(), before, "幂等：状态也不该再变");
+}
+
+#[test]
+fn the_state_fingerprint_carries_the_placement_intent() {
+    // 两个副本可以**派生结果相同、意图不同**（例如 a 挡住 b：b 的意图是 0 还是 1s，
+    // 派生出的 start 都可能落在 1s）。只比派生结果就会把这种分歧判成"已收敛"，
+    // 而它会在下一次编辑时暴露出来 —— 正是 B-52 的形态。因此意图必须进指纹。
+    let mk = |intent_us: i64| {
+        let mut store = skeleton_timeline("alice");
+        let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+        a.start = us(0);
+        let mut b = clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail());
+        b.start = us(intent_us);
+        for c in [a, b] {
+            let o = op(
+                store.next_op_id(),
+                insert(c, Anchor::tail(), DeletePolicy::Recycle),
+            );
+            let _ = store.apply(&o);
+        }
+        store
+    };
+    let zero = mk(0);
+    let one = mk(1_000_000);
+    assert_eq!(
+        start_of(&zero, "b"),
+        start_of(&one, "b"),
+        "两种意图派生出了同一个位置（这正是只看 start 会漏判的情形）"
+    );
+    assert_ne!(
+        zero.state_fingerprint(),
+        one.state_fingerprint(),
+        "意图不同就是状态不同，指纹必须能判出来"
+    );
+    assert!(
+        zero.state_fingerprint().contains("I|b|"),
+        "指纹里必须有意图记录（I| 行）"
+    );
+}

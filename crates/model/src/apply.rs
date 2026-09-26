@@ -106,7 +106,7 @@ pub fn apply_operation(
     op: &Op,
     repairs: &mut Vec<RepairNotice>,
 ) -> OpStatus {
-    match &op.kind {
+    let status = match &op.kind {
         Operation::MoveClip(o) => apply_move(timeline, op, o.as_ref(), repairs),
         Operation::InsertClip(o) => apply_insert(timeline, op, o.as_ref(), repairs),
         Operation::TrimClip(o) => apply_trim(timeline, op, o, repairs),
@@ -114,7 +114,21 @@ pub fn apply_operation(
         Operation::SetProperty(o) => apply_set_property(timeline, op, o, repairs),
         Operation::SetTrack(o) => apply_set_track(timeline, op, o, repairs),
         Operation::Undo(_) => OpStatus::Rejected,
+    };
+    // **布局重算必须发生在每一次生效之后**（B-52）。
+    //
+    // 为什么是"在这里、对全部时间型轨道"，而不是"在改动了某轨的那条 op 里、只修那一轨"：
+    // 布局的输入是**该轨上全部活片段的意图与时长**，任何一条 op 都可能改动其中任意一个
+    // （插入/移动改意图、裁剪改时长、删除改活集合）。旧实现在三条路径里各调一次推后，
+    // 于是"最后一次重算发生在哪条 op 上、当时看到的中间状态是什么"被固化进了 `start` ——
+    // 而 `start` 是单调推后的，没有 op 再来触发就永远错下去。实测形态正是 B-52：
+    // 同一 op 集合、不同到达顺序 ⇒ 两份都合法但不相同的布局。
+    //
+    // 这条调用点是**唯一**的：单一入口 + 全局重算 ⇒ 不存在"漏掉的触发点"。
+    if status == OpStatus::Applied {
+        pack_all_timed(timeline, op, repairs);
     }
+    status
 }
 
 /// 与 [`apply_operation`] 相同，但同时维护 [`History`]（撤销/重做需要它）。
@@ -265,17 +279,23 @@ fn apply_move(
         // 记下这次写入的时钟：后续移动的 LWW 判定以它为基准。
         clip.place_clock = Some(op.id.clock.clone());
     }
+    if kind == TrackKind::Timed {
+        // **位置意图**（B-52）：时间型轨道上"用户把它放在哪"由 `to_start` 表达。
+        // 它必须和派生出的 `Clip::start` 分开存 —— 后者会被重叠推后改写，
+        // 把推后写进意图就等于把"到达顺序"写进状态。
+        timeline
+            .placement_intents
+            .insert(mv.clip_id.clone(), mv.to_start);
+    }
 
     // 顺序表是**由锚点推导的缓存**（见 `reconcile_sequences`），所以这里只需在
     // 片段归属轨道变化后重建；不要在移动时手工插入某个位置 ——
     // 手工插入就是"把到达顺序写进状态"，那是并发插入发散的根因。
     reconcile_sequences(timeline, repairs, op);
 
-    if kind == TrackKind::Timed {
-        // 时间型轨道：位置为真相。移动到新位置后立刻做一次确定性重叠修复，
-        // 保证"任何一次 apply 之后时间线都是合法的"这条不变量成立。
-        push_back_from(timeline, &mv.to_track_id, &mv.clip_id, op, repairs);
-    }
+    // 时间型轨道的**布局**不在改这里做：`apply_operation` 在本次 op 生效之后
+    // 会对**所有**时间型轨道重算一次（见那里的说明）。只修"本次被碰到的轨道"
+    // 正是 B-52 的成因之一。
 
     // 正常移动（锚点/位置真的变了）也必须留下可见记录。
     // P6 属性要求"任何状态变化都可被观测"：缺了它，片段会悄悄换位置而没有记录，
@@ -351,8 +371,14 @@ fn apply_insert(
     // 为什么不让调用方在载荷里自带：那会变成"外部可伪造的排序权重"，
     // 而排序身份必须由"谁在什么时候插入了它"唯一决定（见 `Clip::order_clock`）。
     clip.order_clock = Some(op.id.clock.clone());
-    let track_id = clip.track_id.clone();
     let clip_id = clip.clip_id.clone();
+    if kind == TrackKind::Timed {
+        // **位置意图**（B-52）：插入载荷里的 `start` 就是"用户把它放在哪"。
+        // 布局本身由 `apply_operation` 在生效后统一重算，这里只记意图。
+        timeline
+            .placement_intents
+            .insert(clip_id.clone(), clip.start);
+    }
     timeline.clips.insert(clip_id.clone(), clip);
 
     // 无论哪种轨道，顺序表都按锚点重建（它是缓存，不是状态真相）。
@@ -360,12 +386,6 @@ fn apply_insert(
     reconcile_sequences(timeline, &mut order_repairs, op);
     repairs.extend(order_repairs);
 
-    if kind == TrackKind::Timed {
-        // 时间型轨道：位置为真相，插入可能造成重叠。立即跑一次**确定性**的重叠
-        // 修复，让"插入后状态必须合法"在每条 op 上都成立。
-        // 关键：这次修复的结果与到达顺序无关（见 `push_back_from` 的排序依据）。
-        push_back_from(timeline, &track_id, &clip_id, op, repairs);
-    }
     timeline.bump_revision();
     OpStatus::Applied
 }
@@ -430,7 +450,7 @@ fn apply_trim(
 
     // 先取出需要的信息，再释放对 clips 的可变借用：
     // 下面要调用会读整条时间线的修复函数，借用必须已经结束。
-    let track_id = {
+    {
         let Some(clip) = timeline.clips.get_mut(&trim.clip_id) else {
             return OpStatus::Rejected;
         };
@@ -490,7 +510,6 @@ fn apply_trim(
         clip.source_out = new_out;
         // 记下这次写入的时钟：它是后续 LWW 判定的基准。
         clip.cut_clock = Some(op.id.clock.clone());
-        clip.track_id.clone()
     };
 
     // 正常裁剪（没有触发任何夹取规则）也必须留下可见记录。
@@ -519,15 +538,10 @@ fn apply_trim(
         }
     }
 
-    if trim.ripple {
-        // 波纹裁剪：序列型轨道上，顺序本身决定了后续片段顺移，无需改别人的字段。
-        // 时间型轨道上才需要推后后续片段的 start。
-        if let Some(kind) = track_kind(timeline, &track_id) {
-            if kind == TrackKind::Timed {
-                push_back_from(timeline, &track_id, &trim.clip_id, op, repairs);
-            }
-        }
-    }
+    // 波纹裁剪在**时间型**轨道上的"顺移"由 `apply_operation` 在本次 op 生效之后的
+    // **全局布局重算**完成（B-52：不在单条 op 里做轨道局部推后 —— 那样推后历史会被
+    // 固化进 `start`，终态就取决于推后按什么顺序发生）。序列型轨道上顺序本身决定
+    // 后续片段的派生位置，本来就不需要改别人的字段。
     timeline.bump_revision();
     OpStatus::Applied
 }
@@ -1267,11 +1281,26 @@ fn reconcile_sequences(timeline: &mut Timeline, repairs: &mut Vec<RepairNotice>,
     timeline.sequences = next;
 }
 
-/// 时间型轨道的重叠修复：把重叠片段按**确定顺序**推后（§1.2 重叠推后）。
+/// 时间型轨道的**规范化布局**：位置是 `(意图, 时长, clip_id)` 的纯函数（B-52）。
 ///
-/// 确定性来源：先按 (start, clip_id) 排序，再从左到右扫描。clip_id 决胜保证
-/// 两端在同一组重叠片段上得到同一个顺序，而不是"谁先扫到谁在前"。
-fn push_back_from(
+/// 算法：把该轨的活片段按 `(位置意图, clip_id)` 升序扫一遍，每个片段落在
+/// `max(意图, 上一个片段的结束点)`。三条性质都从这一条推出来：
+///
+/// - **不重叠**：`start >= cursor` 恒成立；
+/// - **尊重用户意图**：不冲突时片段就停在用户放的地方（而不是"被推到最后"）；
+/// - **与到达顺序无关**：输入只由 LWW 决定的意图与时长、以及活片段集合构成，
+///   函数本身无状态 ⇒ 同一 op 集合必然得到同一布局。
+///
+/// # 与旧实现（`push_back_from`）的区别 —— 旧实现正是 B-52 的成因
+///
+/// 旧版按**当前** `start` 排序，且**只推后**（`start < limit ⇒ start = limit`）。
+/// 于是"被推后过"这件事被写进了状态：它单调、且没有任何 op 能撤销它，终态因此
+/// 取决于推后按什么顺序发生；两端各自停在"自己那个合法的固定点"上。
+/// 新版每次都从**意图**重算，`start` 完全可重写 —— 顺移的成因消失后片段会
+/// **回到意图位置**，并产出 `overlap_released` 可见记录（P6：状态变了必须可见）。
+///
+/// `pivot` 只用于修复项的文案（是谁的编辑触发了这次重算），不参与判定。
+fn pack_timed_track(
     timeline: &mut Timeline,
     track_id: &str,
     pivot: &str,
@@ -1288,51 +1317,125 @@ fn push_back_from(
         .clips
         .values()
         .filter(|c| c.track_id == track_id && !c.is_deleted())
-        .map(|c| (c.start, c.clip_id.clone()))
+        .map(|c| (timeline.placement_intent(c), c.clip_id.clone()))
         .collect();
     order.sort();
     let frame = timeline.project.frame_duration();
 
     let mut cursor: Option<Rational> = None;
-    for (start, clip_id) in order {
+    for (intent, clip_id) in order {
         // 先把这段需要的信息取完、释放对 clips 的借用，再写回与推入修复项。
         let duration = match timeline.clips.get(&clip_id).map(Clip::duration) {
             Some(Some(d)) if !d.is_non_positive() => d,
             _ => frame,
         };
-        if let Some(limit) = cursor {
-            if start < limit {
-                let before = start;
-                if let Some(clip) = timeline.clips.get_mut(&clip_id) {
-                    clip.start = limit;
-                }
-                repairs.push(RepairNotice {
-                    op_id: op.id.clone(),
-                    rule: "overlap_push_back".to_string(),
-                    message: format!(
-                        "片段 {} 与前一片段重叠（含由 {} 触发的顺移），已推后到不重叠位置",
-                        clip_id, pivot
-                    ),
-                    before: format!("{before:?}"),
-                    after: format!("{limit:?}"),
-                });
-                cursor = limit.checked_add(duration);
-                continue;
+        // `max(意图, 上一个结束点)`：cursor 比意图大 ⇒ 被前一段挤开（推后）；
+        // 否则就落在意图上（可能是**往前**回到意图 —— 那说明挤开它的那段没了）。
+        let target = match cursor {
+            Some(limit) if limit > intent => limit,
+            _ => intent,
+        };
+        let before = timeline.clips.get(&clip_id).map(|c| c.start);
+        if before != Some(target) {
+            if let Some(clip) = timeline.clips.get_mut(&clip_id) {
+                clip.start = target;
             }
+            // 两个方向都必须是**可见**的，但**不许**共用一个规则名：向前挪却说
+            // "重叠推后"会把用户读到成因搞错（"我的片段为什么自己往前跑了"）。
+            let pushed_back = before.is_some_and(|b| b < target);
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: if pushed_back {
+                    "overlap_push_back"
+                } else {
+                    "overlap_released"
+                }
+                .to_string(),
+                message: if pushed_back {
+                    format!(
+                        "片段 {clip_id} 与前一片段重叠（含由 {pivot} 触发的顺移），已推后到 {target:?}"
+                    )
+                } else {
+                    format!(
+                        "片段 {clip_id} 前面不再有重叠（由 {pivot} 解除），已回到它的意图位置 {target:?}"
+                    )
+                },
+                before: format!("{before:?}"),
+                after: format!("{target:?}"),
+            });
         }
-        cursor = start.checked_add(duration);
+        cursor = target.checked_add(duration);
+    }
+
+    // **墓碑片段也要规范化**（这一步是 B-52 复现场里剩下的最后 50 行差异）。
+    //
+    // 墓碑片段不参与布局（不占时间、不推别人），但 `Clip::start` 仍然写在状态指纹里。
+    // 留着"删除那一刻的历史位置"就等于把到达顺序留在了状态里 —— 实测：布局改成
+    // 意图驱动的纯函数之后，两份指纹**只剩**墓碑片段的 `start` 不同（活片段 155/155
+    // 逐字段相同）。规范化到**意图**是确定性的（意图由 LWW 决定），而且信息量最大：
+    // 回收窗口内它仍然表达"这个片段原本在哪"。
+    //
+    // 可见性：这一步真的改动状态时产出 `tombstone_position_canonicalized` ——
+    // 不许有"状态变了却没有任何记录"的路径（P6）。
+    let mut buried: Vec<String> = timeline
+        .clips
+        .values()
+        .filter(|c| c.track_id == track_id && c.is_deleted())
+        .map(|c| c.clip_id.clone())
+        .collect();
+    buried.sort();
+    for clip_id in buried {
+        let before = timeline.clips.get(&clip_id).map(|c| c.start);
+        let intent = timeline
+            .clips
+            .get(&clip_id)
+            .map(|c| timeline.placement_intent(c));
+        let (Some(before), Some(intent)) = (before, intent) else {
+            continue;
+        };
+        if before == intent {
+            continue;
+        }
+        if let Some(clip) = timeline.clips.get_mut(&clip_id) {
+            clip.start = intent;
+        }
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "tombstone_position_canonicalized".to_string(),
+            message: format!(
+                "片段 {clip_id} 已删除、不再参与轨道布局，它的位置已规范化到 {intent:?}（它最后的意图位置）"
+            ),
+            before: format!("{before:?}"),
+            after: format!("{intent:?}"),
+        });
     }
 }
 
-/// 对整条时间线跑一次重叠修复。日构建与长跑用它做"状态合法性体检"。
-pub fn repair_overlaps(timeline: &mut Timeline, op_id: &OpId) -> Vec<RepairNotice> {
-    let mut repairs = Vec::new();
+/// 对**所有**时间型轨道重算一次布局。
+///
+/// 每次 op 生效之后都会跑（唯一调用点在 `apply_operation`）。**覆盖完整**是这条修复的
+/// 关键：布局的输入是全部活片段的意图与时长，只重算"本次被碰到的轨道"会留下陈旧布局 ——
+/// 那正是 B-52 的成因之一（最后一次重算发生在哪条 op 上被固化了）。
+fn pack_all_timed(timeline: &mut Timeline, op: &Op, repairs: &mut Vec<RepairNotice>) {
     let timed: Vec<String> = timeline
         .tracks
         .values()
         .filter(|t| t.kind == TrackKind::Timed)
         .map(|t| t.track_id.clone())
         .collect();
+    let pivot = op.id.clock.actor.clone();
+    for track_id in timed {
+        pack_timed_track(timeline, &track_id, &pivot, op, repairs);
+    }
+}
+
+/// 对整条时间线跑一次重叠修复。日构建与长跑用它做"状态合法性体检"。
+///
+/// 它现在与"每次 op 生效后的布局重算"共用同一个函数（[`pack_timed_track`]），
+/// 因此体检结果与在线布局**必然一致** —— 不会出现"体检说合法、在线却不合法"
+/// 这种两套真相。返回的修复项表示"这次体检真的改动了什么"（已规范化的状态返回空）。
+pub fn repair_overlaps(timeline: &mut Timeline, op_id: &OpId) -> Vec<RepairNotice> {
+    let mut repairs = Vec::new();
     let synthetic = Op {
         id: op_id.clone(),
         room_id: String::new(),
@@ -1348,8 +1451,14 @@ pub fn repair_overlaps(timeline: &mut Timeline, op_id: &OpId) -> Vec<RepairNotic
             },
         }),
     };
+    let timed: Vec<String> = timeline
+        .tracks
+        .values()
+        .filter(|t| t.kind == TrackKind::Timed)
+        .map(|t| t.track_id.clone())
+        .collect();
     for track_id in timed {
-        push_back_from(timeline, &track_id, "", &synthetic, &mut repairs);
+        pack_timed_track(timeline, &track_id, "体检", &synthetic, &mut repairs);
     }
     repairs
 }

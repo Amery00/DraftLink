@@ -95,16 +95,25 @@ alice 与 bob 并发移动同一个片段 `c3`（lamport 相同，bob 决胜）�
 前端 `packages/ui/README.md` §7 提出的问题：proto 里 `Clip` 没有独立的落库位置字段，
 前端该读哪里？
 
-**权威答案（阶段 0 冻结，与 ADR-0002 / ADR-0003 一致）**：
+**权威答案（阶段 0 冻结，与 ADR-0002 / ADR-0003 一致；2026-09-27 按 CHG-2026-004 修订措辞）**：
 
-- 时间型轨道的位置真相确实存在内核的 `Clip.start`（`crates/model/src/types.rs`），
-  它是**状态的一部分**，参与收敛与状态指纹；
-- 但**对外的位置一律以 `derive_track()` 的结果为准**：`DerivedSpan.start`。
+- 时间型轨道的位置**真相**是**位置意图** `Timeline.placement_intents[clip_id]`
+  （由插入载荷的 `start` / 移动的 `to_start` 经 LWW 写入，`crates/model/src/timeline.rs`），
+  它是**状态的一部分**，参与收敛与状态指纹（指纹里的 `I|` 行）；
+- `Clip.start` 是**派生结果**（= `max(意图, 前一段结束点)`，即重叠推后之后实际落在哪），
+  它**也**在状态指纹里（`C|` 行的 `start`），但它是意图、时长与活片段集合的函数；
+- **对外的位置一律以 `derive_track()` 的结果为准**：`DerivedSpan.start`。
   前端与投影器**只读 `DerivedSpan`**，不直接读 `Clip.start`。
 
-为什么这样分层？`Clip.start` 是"用户意图"，`DerivedSpan.start` 是"实际落点"。
+为什么这样分层？`placement_intents` 是"用户意图"，`DerivedSpan.start` 是"实际落点"。
 两者在多数时候相等，但在**重叠被推后**之后就不相等了 ——
 如果前端读 `Clip.start`，用户会看到一个和实际渲染不一致的位置。
+
+> **措辞修订（B-52 / CHG-2026-004）**：本节原先写"`Clip.start` 是用户意图"。
+> 那句话在 B-52 修好之前是**错的**（`Clip.start` 被重叠推后改写，因此它既不是纯意图、
+> 也不是纯派生 —— 而"它同时当两者用"正是 B-52 的成因：推后是**单调**的，于是终态取决于
+> 推后按什么顺序发生）。现在这句话指的是 `placement_intents`。**上面那条结论不变且更强**：
+> 前端读 `derived.start` 是正确实现，而且现在**内核自己**也遵守这条分层（布局 = 意图的纯函数）。
 
 **因此：前端读 `derived.start` 是正确实现，不是待对齐项。** 保持现状。
 "`derived` 缺失 → 报诊断并跳过渲染"的行为也是正确的：它把"派生引擎没回填"

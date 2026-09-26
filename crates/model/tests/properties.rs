@@ -18,7 +18,7 @@
 use draftlink_model::{
     envelope, skeleton_timeline, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp,
     LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Rational, SetPropertyOp,
-    TimelineStore, SKELETON_ROOM,
+    TimelineStore, TrimClipOp, SKELETON_ROOM,
 };
 use proptest::prelude::*;
 
@@ -175,6 +175,72 @@ fn apply_in_order(ops: &[Op], order: &[usize]) -> TimelineStore {
     store
 }
 
+/// 把 `(种类, 目标序号, 数值)` 脚本编译成一条**时间型轨道**上的编辑流（P10 用）。
+///
+/// 种类：0=插入（`start` 取值）、1=移动（改意图）、2=裁剪（改时长）、3=删除（改活集合）。
+/// 只用一个 actor 的自增 lamport，保证幂等键互不相同、且全序里没有并列
+///（并列会让 LWW 的胜负无定义，那是另一条性质的事）。
+fn timed_ops(steps: &[(u8, u8, u8)]) -> Vec<Op> {
+    let mut ops: Vec<Op> = Vec::new();
+    let mut live: Vec<String> = Vec::new();
+    let mut lamport = 0_u64;
+    for (index, (kind, target, value)) in steps.iter().enumerate() {
+        lamport = lamport.saturating_add(1);
+        let id = OpId::new(LogicalClock::new(lamport, "alice", lamport));
+        let picked = if live.is_empty() {
+            None
+        } else {
+            live.get(usize::from(*target) % live.len()).cloned()
+        };
+        let start = us(i64::from(*value).saturating_mul(500_000));
+        let operation = match kind {
+            0 => {
+                let clip_id = format!("c{index}");
+                live.push(clip_id.clone());
+                let mut c = clip(&clip_id, "track-audio-1", 0, 1_500_000, Anchor::tail());
+                c.start = start;
+                Operation::InsertClip(Box::new(InsertClipOp {
+                    clip: c,
+                    anchor: Anchor::tail(),
+                    on_anchor_deleted: DeletePolicy::Recycle,
+                }))
+            }
+            1 => match picked {
+                Some(clip_id) => Operation::MoveClip(Box::new(MoveClipOp {
+                    clip_id,
+                    to_track_id: "track-audio-1".to_string(),
+                    to_anchor: Anchor::tail(),
+                    to_start: start,
+                    keep_linkage: true,
+                })),
+                None => continue,
+            },
+            2 => match picked {
+                Some(clip_id) => Operation::TrimClip(TrimClipOp {
+                    clip_id,
+                    new_source_in: Rational::ZERO,
+                    new_source_out: us(i64::from(*value).saturating_add(1).saturating_mul(250_000)),
+                    ripple: false,
+                }),
+                None => continue,
+            },
+            _ => match picked {
+                Some(clip_id) => {
+                    live.retain(|candidate| candidate != &clip_id);
+                    Operation::DeleteClip(DeleteClipOp {
+                        clip_id,
+                        policy: DeletePolicy::Recycle,
+                        recycle_window_ms: 5_000,
+                    })
+                }
+                None => continue,
+            },
+        };
+        ops.push(envelope(id, SKELETON_ROOM, "0.1.0", operation));
+    }
+    ops
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         // 限时：PR 门禁预算 < 15 分钟，L2 只分到其中一小段
@@ -215,6 +281,44 @@ proptest! {
 
         prop_assert_eq!(&a, &b, "正序与逆序必须收敛到同一状态");
         prop_assert_eq!(&a, &c, "正序与交错序必须收敛到同一状态");
+    }
+
+    /// P10：**时间型轨道的布局与到达顺序无关**（B-52）。
+    ///
+    /// # 为什么 P1 抓不到它（这一条值得写下来）
+    ///
+    /// P1 的脚本只往**序列型**轨道插片段，因此它压根走不到"重叠推后"这条路径。
+    /// 而 B-52 恰恰长在那里：推后是**单调**的，一旦被写进 `Clip::start`，
+    /// 终态就取决于"推后按什么顺序发生"—— P1 的输入空间里没有这个形状，
+    /// 所以它一直绿着，而真实长跑在 32 分钟处判红。
+    ///
+    /// 这条性质的输入刻意包含三样 P1 没有的东西：
+    /// **显式 `start`（位置意图）**、**删除**（活集合变化 + 墓碑位置）、
+    /// **裁剪**（时长变化 ⇒ 推后的量与方向都变）。
+    #[test]
+    fn p10_timed_layout_is_order_independent(
+        steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
+    ) {
+        let ops = timed_ops(&steps);
+        prop_assume!(!ops.is_empty());
+
+        let n = ops.len();
+        let forward: Vec<usize> = (0..n).collect();
+        let mut backward = forward.clone();
+        backward.reverse();
+        let evens: Vec<usize> = (0..n).filter(|i| i % 2 == 0).chain((0..n).filter(|i| i % 2 == 1)).collect();
+        let odds: Vec<usize> = (0..n).filter(|i| i % 2 == 1).chain((0..n).filter(|i| i % 2 == 0)).collect();
+
+        let expected = apply_in_order(&ops, &forward).state_fingerprint();
+        for (name, order) in [("逆序", &backward), ("偶先奇后", &evens), ("奇先偶后", &odds)] {
+            let actual = apply_in_order(&ops, order).state_fingerprint();
+            prop_assert_eq!(
+                &actual,
+                &expected,
+                "以 {} 到达得到了不同的状态（B-52：时间型轨道的布局必须只是意图的纯函数）",
+                name
+            );
+        }
     }
 
     /// P7：**并发删除同一片段的墓碑元数据与到达顺序无关**（B-46）。

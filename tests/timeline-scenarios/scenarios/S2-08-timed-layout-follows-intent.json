@@ -1,0 +1,120 @@
+{
+  "id": "S2-08",
+  "title": "时间型轨道的布局是「位置意图」的纯函数：成因消失后片段回到意图位置",
+  "source": "ADR-0002 修订 / B-52 / §1.2",
+  "schema_version": 1,
+  "notes": "这条用例把 **B-52** 从长跑里搬进门禁。B-52 的形态是：同一 op 集合、不同到达顺序 ⇒ 两份都合法但不相同的布局（L5 在第 5 段判红：回收重载后全新副本重建出的状态与在职者不同）。\n\n判据的依据（ADR-0002 的修订）：时间型轨道上**位置意图**（`Timeline.placement_intents`，由插入载荷的 `start` / 移动的 `to_start` 经 LWW 写入）是**真相**，`Clip.start` 是**派生结果**（= max(意图, 前一段结束点)）。因此：① 布局只由意图集合决定，与到达顺序无关；② 挤开某片段的成因消失后（前一段被删掉或变短），它**回到意图位置**（旧实现只推后、永不后退 ⇒ 成因被固化进状态）；③ 墓碑片段不参与布局，但它的 `start` 仍在状态指纹里，因此必须规范化到意图（否则「删除那一刻的历史位置」会把到达顺序留在状态里）。\n\n期望值推导（**按规则推导，不照抄实现**）：\n- s1：a1 意图 0、时长 2000 ⇒ 落在 0。\n- s2：a2 意图 0 与 a1 冲突 ⇒ 按 (意图, clip_id) 排序 a1 在前 ⇒ a2 被推到 2000（`overlap_push_back`）。\n- s3：b1 意图 0 ⇒ 排在最前两个之后 ⇒ 被推到 3000（`overlap_push_back` 第二条）。\n- s4：删除 b1。它此刻的 `start` 是派生值 3000，而意图是 0 ⇒ 规范化（`tombstone_position_canonicalized`）；活集合变小不改变 a1/a2 的布局。\n- s5：删除 a1（意图 0，从未被推后 ⇒ 无规范化）。活片段只剩 a2 ⇒ 它的目标位置 = max(意图 0, 无前驱) = 0 ⇒ 从 2000 **回到 0**（`overlap_released`）。\n- 终态：活片段只有 a2，落在 0；a1 / b1 已删除；五个 op 全部生效（`applied_ops` = 5）。\n- 两个副本的交付顺序不同（bob 先收到 b1 的插入），但终态必须逐字段一致。",
+  "actors": ["alice", "bob"],
+  "tracks": [
+    { "track_id": "v1", "kind": "sequence", "index": 0, "locked": false, "owner_hint": "" },
+    { "track_id": "au1", "kind": "timed", "index": 1, "locked": false, "owner_hint": "" }
+  ],
+  "clips": [],
+  "steps": [
+    {
+      "id": "s1",
+      "actor": "alice",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "a1",
+          "track_id": "au1",
+          "asset_id": "asset-audio",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 2000, "den": 1 },
+          "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" },
+          "start": { "num": 0, "den": 1 }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s2",
+      "actor": "bob",
+      "lamport": 1,
+      "seq": 1,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "a2",
+          "track_id": "au1",
+          "asset_id": "asset-audio",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1000, "den": 1 },
+          "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" },
+          "start": { "num": 0, "den": 1 }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s3",
+      "actor": "bob",
+      "lamport": 2,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "insert_clip",
+        "clip": {
+          "clip_id": "b1",
+          "track_id": "au1",
+          "asset_id": "asset-audio",
+          "source_in": { "num": 0, "den": 1 },
+          "source_out": { "num": 1000, "den": 1 },
+          "anchor": { "clip_id": "", "before": false, "fallback_anchor": "" },
+          "start": { "num": 0, "den": 1 }
+        },
+        "on_anchor_deleted": "recycle"
+      }
+    },
+    {
+      "id": "s4",
+      "actor": "bob",
+      "lamport": 3,
+      "seq": 3,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "b1",
+        "policy": "recycle",
+        "recycle_window_ms": 5000
+      }
+    },
+    {
+      "id": "s5",
+      "actor": "alice",
+      "lamport": 2,
+      "seq": 2,
+      "connection": "online",
+      "op": {
+        "kind": "delete_clip",
+        "clip_id": "a1",
+        "policy": "recycle",
+        "recycle_window_ms": 5000
+      }
+    }
+  ],
+  "delivery": {
+    "alice": ["s1", "s2", "s3", "s4", "s5"],
+    "bob": ["s3", "s1", "s2", "s5", "s4"]
+  },
+  "expect": {
+    "converged": true,
+    "final_order": { "v1": [], "au1": ["a2"] },
+    "assertions": [
+      { "path": "all_replicas_equal", "eq": true },
+      { "path": "applied_ops", "eq": 5 },
+      { "path": "clip.a1.deleted", "eq": true },
+      { "path": "clip.b1.deleted", "eq": true },
+      { "path": "clip.a2.deleted", "eq": false },
+      { "path": "derived.a2.start", "eq": { "num": 0, "den": 1 } },
+      { "path": "repair.overlap_push_back", "gte": 1 },
+      { "path": "repair.overlap_released", "gte": 1 },
+      { "path": "repair.tombstone_position_canonicalized", "gte": 1 }
+    ]
+  }
+}

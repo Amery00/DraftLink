@@ -223,7 +223,8 @@ export interface Intent {
 
 /**
  * 修复通知。规则名与 op.proto 的 `RepairNotice.rule` 对齐：
- * `overlap_push_back` / `zero_duration_to_one_frame` / `trim_clamp`（+ 本包新增的纯前端规则）。
+ * `overlap_push_back` / `overlap_released` / `tombstone_position_canonicalized` /
+ * `zero_duration_to_one_frame` / `trim_clamp`（+ 本包新增的纯前端规则）。
  *
  * 与 proto 的差异说明：proto3 的 string 标量没有 presence，因此 proto 侧「无值」= 空串。
  * 本包为了在 UI 侧区分「没有对比数据」与「对比数据是空」，

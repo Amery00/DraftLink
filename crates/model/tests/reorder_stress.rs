@@ -170,18 +170,26 @@ fn replay_batched(ops: &[Op], batch: usize) -> TimelineStore {
 ///
 /// 若这条判据红了，它就是 B-52 的可判定形态 —— 修内核，而不是"再跑一次长跑看看"。
 ///
-/// # 为什么现在带 `#[ignore]`
+/// # 它已经不是"被跳过的判据"，而是门禁判据（第 39 轮摘掉了 `#[ignore]`）
 ///
-/// 它**当前会红**（这就是 B-52）。按本仓的纪律，判据不许为了让门禁变绿而削弱，
-/// 但也不许把主干留红（"主干红即停线"）—— 因此它像 L5 长跑一样挂在 `#[ignore]` 上，
-/// 并在缺口登记里写明"修好后必须摘掉这个 ignore"。**它不是被跳过的判据，而是被登记的
-/// 红色判据**：`cargo test -p draftlink-model --test reorder_stress -- --ignored` 随时可跑。
+/// 修法是"意图与位置分开 + 布局是全局纯函数"（见 `apply.rs` 的 `pack_timed_track` /
+/// `pack_all_timed`）。摘掉 `#[ignore]` 之前实测过：按旧实现它**必红**（0.9 秒内
+/// 打出 207 行 `start` 差异），按新实现它**必绿**。这个 `#[ignore]` 的历史写在这里
+/// 是为了留下一条纪律："判据不许为了让门禁变绿而削弱，但也不许把主干留红 ——
+/// 已知红的判据要么挂在 `#[ignore]` 并登记缺口、要么当场修掉。"
 #[test]
-#[ignore = "B-52：当前会红（顺序相关）。修好内核后必须摘掉这个 ignore"]
 fn a_long_edit_stream_converges_under_reordering() {
-    let ops = edit_stream(0x5EED_1234, 600);
-    assert!(ops.len() >= 600, "生成器应当造出足够长的流");
+    // 三个种子 × 两种批大小：单点通过可能只是运气，属性要在一族流上成立。
+    for seed in [0x5EED_1234_u64, 0x0000_0001, 0x00C0_FFEE] {
+        for batch in [9_usize, 3] {
+            let ops = edit_stream(seed, 600);
+            assert!(ops.len() >= 600, "生成器应当造出足够长的流");
+            converge_for(ops, seed, batch);
+        }
+    }
+}
 
+fn converge_for(ops: Vec<Op>, seed: u64, batch: usize) {
     let ordered = replay_in_order(&ops);
     let ordered_again = replay_in_order(&ops);
     assert_eq!(
@@ -190,7 +198,7 @@ fn a_long_edit_stream_converges_under_reordering() {
         "同一条流重放两次必须逐字节相同（否则生成器或内核本身就不确定）"
     );
 
-    let batched = replay_batched(&ops, 9);
+    let batched = replay_batched(&ops, batch);
     let expected = ordered.state_fingerprint();
     let actual = batched.state_fingerprint();
     if expected != actual {
@@ -198,7 +206,11 @@ fn a_long_edit_stream_converges_under_reordering() {
         // 指纹按片段 id 排序（`BTreeMap`），因此按下标对齐比较是有意义的。
         let a: Vec<&str> = expected.lines().collect();
         let b: Vec<&str> = actual.lines().collect();
-        eprintln!("[B-52] 顺序版 {} 行 / 分批版 {} 行", a.len(), b.len());
+        eprintln!(
+            "[B-52] seed={seed:#x} batch={batch}：顺序版 {} 行 / 分批版 {} 行",
+            a.len(),
+            b.len()
+        );
         let mut shown = 0_usize;
         for index in 0..a.len().max(b.len()) {
             let left = a.get(index).copied().unwrap_or("<缺行>");

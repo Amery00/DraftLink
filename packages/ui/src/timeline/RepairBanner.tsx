@@ -4,6 +4,7 @@
  * 契约来源：op.proto `RepairNotice` + 注释「修复可见化（§1.2 约束修复器）：修复绝不静默。」
  * 三种必须提示的内核修复（阶段 0）：
  *   - `overlap_push_back`   重叠推后
+ *   - `overlap_released`    重叠解除 ⇒ 回到位置意图（B-52 / CHG-2026-004）
  *   - `zero_duration_to_one_frame` 零时长 → 1 帧
  *   - `trim_clamp`          修剪边界夹取
  * 本包另外会传入前端侧提示（`ui_layout_*` / `ui_clamp_to_origin` 等，见 layout.ts、intent.ts）。
@@ -17,6 +18,8 @@ import type { RepairNotice } from '../model/types';
 /** 已知规则 → 中文说明模板。未知规则也**照样显示**（绝不用「未知」把提示吞掉）。 */
 const RULE_LABELS: Readonly<Record<string, string>> = {
   overlap_push_back: '重叠推后',
+  overlap_released: '重叠解除，回到你放的位置',
+  tombstone_position_canonicalized: '已删除片段的位置已规范化',
   zero_duration_to_one_frame: '零时长补足为 1 帧',
   trim_clamp: '修剪边界夹取',
   ui_clamp_to_origin: '预览夹取到时间线原点',

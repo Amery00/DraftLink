@@ -86,6 +86,29 @@ pub struct Timeline {
     pub clips: BTreeMap<String, Clip>,
     /// 序列型轨道的顺序真相：track_id -> 有序 clip_id 列表。
     pub sequences: BTreeMap<String, Vec<String>>,
+    /// **时间型轨道上"用户把片段放在哪"**：clip_id -> 位置意图（B-52）。
+    ///
+    /// # 为什么必须与 `Clip::start` 分开存
+    ///
+    /// `Clip::start` 是**派生结果**：重叠推后（`overlap_push_back`）会改写它，
+    /// 而推后是**单调**的。如果把它同时当作"用户意图"，一次推后会永久污染意图，
+    /// 于是终态取决于"推后发生过几次、按什么顺序发生"—— 实测症状就是 B-52：
+    /// 同一 op 集合，网络到达顺序与审计顺序落到了**两份都合法、但不相同**的布局。
+    ///
+    /// 拆开之后有两条性质：
+    /// 1. **意图是真相、位置是派生**（与 `sequences` 同一条纪律：可派生的东西不许当真相）；
+    /// 2. 布局是 `(意图, 时长, clip_id)` 的**纯函数** —— 因此与到达顺序无关。
+    ///
+    /// 写入时机只有两处（都在 `apply.rs`）：插入到时间型轨道（取载荷的 `start`）、
+    /// 移动到时间型轨道（取 `to_start`）。两者都走 LWW（`place_clock`），因此
+    /// 同一组 op 必然收敛到同一份意图。
+    ///
+    /// **缺失即退化**：快照 / `.dlproj` / 早期数据里的片段没有意图记录，此时把
+    /// `Clip::start` 当作意图读（对载入的数据来说，它就是唯一的意图表达）。
+    /// 注意**不回填**这张表 —— 回填会把"读到的那一刻的位置"写成意图，
+    /// 而那一刻的位置正是随到达顺序变化的派生结果。
+    #[serde(default)]
+    pub placement_intents: BTreeMap<String, Rational>,
     /// 派生引擎版本，每次结构变化自增。
     pub derivation_revision: u64,
     /// 本副本当前**观测到的最大 lamport**。
@@ -121,9 +144,22 @@ impl Timeline {
             tracks: BTreeMap::new(),
             clips: BTreeMap::new(),
             sequences: BTreeMap::new(),
+            placement_intents: BTreeMap::new(),
             derivation_revision: 0,
             observed_lamport: 0,
         }
+    }
+
+    /// 片段在**时间型轨道**上的位置意图（用户最后一次把它放在哪）。
+    ///
+    /// 缺失时退化为当前 `start`：那是快照 / 早期数据 / 尚未记录意图的片段唯一
+    /// 表达出来的意图。**只读**，不做回填（见 [`Timeline::placement_intents`]）。
+    #[must_use]
+    pub fn placement_intent(&self, clip: &Clip) -> Rational {
+        self.placement_intents
+            .get(&clip.clip_id)
+            .copied()
+            .unwrap_or(clip.start)
     }
 
     /// 某轨道上**未删除**的片段，**按其语义真相排序**：
@@ -382,6 +418,13 @@ impl Timeline {
                     .map(|c| format!("{}.{}.{}", c.lamport, c.actor, c.seq))
                     .unwrap_or_default()
             ));
+            // **位置意图**（B-52）也参与指纹：它才是时间型轨道上"位置"的真相，
+            // 而 `C|` 里的 `start` 只是它的派生结果。只比派生结果的话，
+            // "两端意图不同、但此刻派生结果碰巧相同"会被误判成收敛 ——
+            // 下一次编辑就会把分歧暴露出来（那正是 B-52 的形态）。
+            if let Some(intent) = self.placement_intents.get(id) {
+                s.push_str(&format!("I|{id}|{intent:?}\n"));
+            }
             for p in &clip.properties {
                 // 指纹里包含 "seq"：只写 lamport+actor 是不够的 —— (lamport, actor) 相同
                 // 但 seq 不同的两次写入是不同的写入，漏掉 seq 会让"两端其实不同"被判成

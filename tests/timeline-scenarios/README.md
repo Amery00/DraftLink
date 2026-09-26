@@ -203,6 +203,8 @@ Anchor 对象：
 | `anchor_fallback_applied` | 锚点不可用，回退到 `fallback_anchor` 或轨道端点 |
 | `anchor_cycle_broken_by_clip_id` | 锚点互指成环，按确定顺序打破 |
 | `overlap_push_back` | 时间型轨道重叠，片段被推后 |
+| `overlap_released` | 挤开某片段的重叠**已经不在了**（前一段被删掉或变短）⇒ 片段前移回到它的**位置意图**（B-52 / CHG-2026-004）。**刻意不叫 `overlap_push_back`**：往前挪却报"重叠推后"会把用户读到的成因搞错 |
+| `tombstone_position_canonicalized` | 墓碑片段不参与布局，但它的 `start` 在状态指纹里 ⇒ 被规范化到它的位置意图（B-52 / CHG-2026-004；不规范化就是把"删除那一刻的历史位置"留在状态里） |
 | `op_deferred_missing_target` | 该 op **本次**因目标不存在被暂缓 |
 | `op_pending_missing_target` | 重放一轮后**仍然**在暂缓队列里（一直在等） |
 | `undo_actor_mismatch` | 试图撤销别人的操作 ⇒ 拒绝 |
@@ -330,8 +332,12 @@ Anchor 对象：
 | `S2-02` | `scenarios/S2-02-property-write-before-insert.json` | 属性写入先于插入到达：暂缓后重放，属性最终生效 | `§5.2 / WS2-02` |
 | `S2-03` | `scenarios/S2-03-anchor-cycle-broken-visibly.json` | 锚点互指成环：按确定顺序打破，不丢片段、两端同序、可见 | `§1.2 / WS1-03` |
 | `S2-04` | `scenarios/S2-04-timed-ripple-trim.json` | 时间型轨道波纹裁剪：后续片段顺移到新的结束点（`derived.*` 断言） | `§1.2 / WS1-01` |
+| `S2-05` | `scenarios/S2-05-concurrent-same-clip-delete.json` | 同一片段被并发删除：墓碑**元数据**走 LWW（与到达顺序无关），两条删除都要被确认 | `WS2-02 / §1.2 / B-45` |
+| `S2-06` | `scenarios/S2-06-lww-loser-is-a-late-old-write.json` | 同字段并发写入的败者是一条迟到的旧写入：它必须被丢弃，但作者必须收到「已接受」（否则意图永远挂着） | `WS1-06 / §1.2 / B-44` |
+| `S2-07` | `scenarios/S2-07-project-property-is-a-terminal-refusal.json` | 工程级属性写入是**终局**拒绝：意图必须清零，且不得被扔进暂缓队列 | `§3 / §1.2 / G-56` |
+| `S2-08` | `scenarios/S2-08-timed-layout-follows-intent.json` | 时间型轨道的布局是**位置意图**的纯函数：成因消失后片段**前移**回到意图位置（`overlap_released`）、墓碑位置被规范化（B-52） | `ADR-0002 修订 / B-52 / §1.2` |
 
-**20 组**（B1 的交付物门槛）。新增用例的纪律：每组必须守一条**可独立推导**的判据，
+**24 组**（B1 的交付物门槛是 20+）。新增用例的纪律：每组必须守一条**可独立推导**的判据，
 期望值由本文件的规范推导，**不是**由内核输出反填 —— 后者等于把测试变成镜子
 （详见 §4）。
 

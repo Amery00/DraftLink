@@ -105,6 +105,7 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 | CHG-2026-001 | 补发分页：`recent_ops` / `ops` 由"全部缺失"改为"至多 N 条 + `has_more`"（`docs/contracts/CHG-2026-001-backfill-pagination.md`） | archived | 2026 | 2026-09-25 | 无 |
 | CHG-2026-002 | Presence 接入线格式：新增帧标签 4 + 加入房间的能力位（`docs/contracts/CHG-2026-002-presence-frame-tag.md`） | archived | 2026 | 2026-09-25 | 无 |
 | CHG-2026-003 | 推送响应新增 `refused`：**终局拒绝必须回传发起端**，否则意图永久挂起（`docs/contracts/CHG-2026-003-refused-ops-must-be-reported.md`） | archived | 2026 | 2026-09-26 | 无 |
+| CHG-2026-004 | 时间型轨道的「位置」改为**派生结果**：位置意图是真相、布局是全局纯函数（B-52）（`docs/contracts/CHG-2026-004-timed-layout-is-derived-from-intent.md`） | archived | 2026 | 2026-09-27 | ADR-0002（修订） |
 
 **消费者义务（由 CHG-2026-001 引入，所有实现方都必须遵守）**：
 
