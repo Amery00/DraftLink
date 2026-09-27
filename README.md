@@ -125,6 +125,7 @@ node scripts/check-version-adr.mjs                            # 改工具链真�
 
 | 文档 | 内容 |
 |---|---|
+| [`docs/architecture.md`](docs/architecture.md) | **架构总览（实现视角）**：一张主图 + 依赖朝向 + op 生命周期 + 判据在哪一层（每个方框都对应真实文件） |
 | [`docs/process/daily-loop.md`](docs/process/daily-loop.md) | §2 九步日常循环（每步出口条件 + 批准人） |
 | [`docs/process/triage.md`](docs/process/triage.md) | D0–D3 分级、响应时限、D0 应急流十步 |
 | [`docs/process/evidence-pack.md`](docs/process/evidence-pack.md) | 取证包规范（格式 + 四版本号 + "无法复现即取证能力缺陷"） |
