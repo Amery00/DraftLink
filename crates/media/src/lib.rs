@@ -8,6 +8,7 @@
 //! | 内容寻址哈希（流式 sha256 + 长度） | **真实实现** | WS3-01 |
 //! | ffprobe 探测（时长/帧率/分辨率/色彩空间） | **真实实现**（缺 ffprobe 时优雅降级） | WS3-01 / WS3-02 |
 //! | 代理转码计划（工程级统一设置 + 不一致判定） | **真实实现**（纯函数，不调 ffmpeg） | WS3-02 |
+//! | **代理生成执行器 + 内容寻址缓存 + 重链索引**（B2/IT8） | **真实实现**（真调 ffmpeg；缺工具时**显式失败**，不留空位） | WS3-02 / WS3-06 |
 //! | 音频波形峰值 | **未实现**，返回 [`MediaError::NotImplemented`] | WS3-02（B2） |
 //! | 缩略图 | **未实现**，返回 [`MediaError::NotImplemented`] | WS3-02（B2） |
 //!
@@ -37,6 +38,7 @@ pub mod content_hash;
 pub mod error;
 pub mod probe;
 pub mod proxy_plan;
+pub mod proxy_run;
 pub mod thumbnail;
 pub mod waveform;
 
@@ -53,6 +55,10 @@ pub use proxy_plan::{
     asset_id_to_path_component, canonical_color_space, plan_proxy, AssetVideoSpec, ConformMismatch,
     MismatchKind, ProjectVideoSpec, ProxyDecision, ProxyEncoding, ProxyJob, ProxyNotice, ProxyPlan,
     COLOR_SPACE_BT2020, COLOR_SPACE_BT709,
+};
+pub use proxy_run::{
+    ffmpeg_binary, ProxyArtifact, ProxyIndex, ProxyIndexEntry, ProxyRunOutcome, ProxyRunner,
+    DEFAULT_FFMPEG, FFMPEG_ENV, PROXY_INDEX_FILE,
 };
 pub use thumbnail::{render_thumbnail, ThumbnailImage, ThumbnailRenderer, ThumbnailRequest};
 pub use waveform::{extract_audio_peaks, AudioPeaks, PeakBucket, PeakExtractor};

@@ -255,6 +255,12 @@ pub struct ProxyNotice {
     pub message_zh: String,
 }
 
+/// **全局** ffmpeg 开关：属于**执行器**，不属于任务参数（因此不进指纹，也不进 `ffmpeg_options`）。
+///
+/// 三个都是"机器无关的执行策略"：不打 banner、不读 stdin（否则批处理会被 stdin 吃掉）、
+/// 覆盖输出（覆盖是安全的 —— 半截产物只会写进 `.partial`，见 `proxy_run`）。
+pub const GLOBAL_FFMPEG_OPTIONS: [&str; 3] = ["-hide_banner", "-nostdin", "-y"];
+
 /// 单个素材的代理转码任务（参数化，不含本机路径）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyJob {
@@ -264,21 +270,34 @@ pub struct ProxyJob {
     pub output_relative_path: String,
     /// 缩放滤镜（阶段 0 只在完全一致时出计划，所以是 `null` 滤镜）。
     pub scale_filter: String,
-    /// ffmpeg 选项（**不含** `-i <输入>` 与输出路径：本机路径不进指纹，代理缓存才能跨机器复用）。
+    /// **输出**选项：放在 `-i <输入>` **之后**、输出路径**之前**。
+    ///
+    /// 不含 `-i <输入>` 与输出路径：本机路径不进指纹，代理缓存才能跨机器复用。
+    /// 也不含 [`GLOBAL_FFMPEG_OPTIONS`]（那是执行器的策略，见那里的说明）。
     pub ffmpeg_options: Vec<String>,
     /// 任务指纹：`(工程设置 + 编码参数 + 本任务)` 的 sha256，内容寻址（WS3-02 代理缓存）。
     pub fingerprint: String,
 }
 
 impl ProxyJob {
-    /// 组装完整 argv（顺序固定 → 可回放、可 diff）：`ffmpeg <options> -i <input> <output>`。
+    /// 组装完整 argv：`ffmpeg <全局开关> -i <输入> <输出选项> <输出>`。
+    ///
+    /// # 顺序是判据，不是风格（B-54）
+    ///
+    /// 阶段 0 的第一版把选项整体放在 `-i` **之前**（`ffmpeg <options> -i <in> <out>`），
+    /// 而其中 `-vf` / `-c:v` 都是**输出**选项 —— 真实执行时 ffmpeg 直接拒绝：
+    /// "you are trying to apply an input option to an output file or vice versa"。
+    /// 那份 argv 从来没有被执行过（B2/IT8 才第一次真的跑 ffmpeg），所以没人发现。
+    /// 现在顺序由本函数**结构性**保证，并由判据钉住。
     #[must_use]
     pub fn ffmpeg_argv(&self, ffmpeg: &Path, input: &Path, output: &Path) -> Vec<String> {
-        let mut argv = Vec::with_capacity(self.ffmpeg_options.len() + 4);
+        let mut argv =
+            Vec::with_capacity(self.ffmpeg_options.len() + GLOBAL_FFMPEG_OPTIONS.len() + 4);
         argv.push(ffmpeg.to_string_lossy().into_owned());
-        argv.extend(self.ffmpeg_options.iter().cloned());
+        argv.extend(GLOBAL_FFMPEG_OPTIONS.iter().map(|s| (*s).to_string()));
         argv.push("-i".to_string());
         argv.push(input.to_string_lossy().into_owned());
+        argv.extend(self.ffmpeg_options.iter().cloned());
         argv.push(output.to_string_lossy().into_owned());
         argv
     }
@@ -572,9 +591,6 @@ fn build_job(
                 detail: format!("不支持的色彩空间 `{}`", project.color_space),
             })?;
     let ffmpeg_options = vec![
-        "-hide_banner".to_string(),
-        "-nostdin".to_string(),
-        "-y".to_string(),
         "-vf".to_string(),
         scale_filter.clone(),
         "-c:v".to_string(),
@@ -872,6 +888,27 @@ mod tests {
                 assert!(
                     argv.contains(&"30000/1001".to_string()),
                     "帧率必须精确传给 ffmpeg（投影时间码零漂移）"
+                );
+                // **顺序是判据**（B-54）：把输出选项放在 `-i` 之前会被 ffmpeg 直接拒绝，
+                // 而那份 argv 在 B2/IT8 真的执行之前一直"看起来没问题"。
+                let position = |needle: &str| {
+                    argv.iter()
+                        .position(|arg| arg == needle)
+                        .unwrap_or_else(|| panic!("argv 缺少 {needle}：{argv:?}"))
+                };
+                let input_at = position("-i");
+                assert_eq!(
+                    argv.get(input_at + 1).map(String::as_str),
+                    Some("D:/in.mp4"),
+                    "`-i` 后面必须紧跟输入路径：{argv:?}"
+                );
+                assert!(
+                    input_at < position("-vf"),
+                    "`-i <输入>` 必须排在**输出选项**之前（B-54）：{argv:?}"
+                );
+                assert!(
+                    position("-vf") < argv.len() - 1,
+                    "输出选项必须排在输出路径之前：{argv:?}"
                 );
                 assert_eq!(argv.last().map(String::as_str), Some("D:/out.mp4"));
             }
