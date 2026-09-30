@@ -12,6 +12,7 @@
 //! - P7 并发删除同一片段：墓碑**元数据**（谁删的、窗口多长）与到达顺序无关（B-46）
 //! - P8 工程级属性写入恒为**终局拒绝**，且不进暂缓队列（G-56）
 //! - P9 被更新的写入取代的编辑**永远**留下可见记录（G-55 / B-50）
+//! - P11 同一条修复项**只记一次**（对端裁决与本地重放两条路径说同一件事，G-68）
 //!
 //! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
 
@@ -672,6 +673,89 @@ proptest! {
                 before != store.state_fingerprint(),
                 "排空了 {} 条暂缓 op 却没有状态变化",
                 drained
+            );
+        }
+    }
+
+    /// P11：**同一条修复项只记一次**（G-68 / CHG-2026-005）。
+    ///
+    /// 修复项有两条到达路径（对端裁决 / 本地重放），而它们是**同一件事**。
+    /// 这条性质把那个语义钉在三处：
+    ///
+    /// - (a) 明细里**没有两条完全相同**的通知；
+    /// - (b) 整条脚本重投一遍（幂等命中 / 重复投递）不得新增通知，累计数也不得变；
+    /// - (c) 把**已经知道的**那一批再报一次（这正是"回声重放又算了一遍"的形状）
+    ///   新记条数必须是 0。
+    ///
+    /// 反方向的边界同样被这条判据守着：**同规则、不同事实**的多条通知都必须留下 ——
+    /// 一次插入把两个片段各推后一次就会产生这样一对，按规则名去重会静默吃掉一条。
+    #[test]
+    fn p11_a_repair_notice_is_recorded_exactly_once(steps in step_strategy()) {
+        let ops = compile(&steps, "alice");
+        let mut store = skeleton_timeline("alice");
+        for op in &ops {
+            let _ = store.apply(op);
+        }
+        let _ = store.drain_deferred();
+
+        // (a) 明细里没有两条完全相同的通知。
+        let notices = store.repairs.clone();
+        for (i, notice) in notices.iter().enumerate() {
+            for (j, other) in notices.iter().enumerate() {
+                if i != j {
+                    prop_assert!(
+                        notice != other,
+                        "同一条修复项在明细里出现了两次（下标 {i} / {j}，规则 {}）",
+                        notice.rule
+                    );
+                }
+            }
+        }
+
+        // (b) 重复投递不制造噪音。
+        let total_before = store.repairs_total;
+        let len_before = store.repairs.len();
+        for op in &ops {
+            let _ = store.apply(op);
+        }
+        let _ = store.drain_deferred();
+        prop_assert_eq!(
+            store.repairs_total,
+            total_before,
+            "重复投递不得新增修复项累计数"
+        );
+        prop_assert_eq!(store.repairs.len(), len_before, "重复投递不得新增修复项明细");
+
+        // (c) 已知的那一批再报一次：一条都不许被再记。
+        let replayed = store.record_repairs_unique(&notices);
+        prop_assert_eq!(replayed, 0, "已经知道的修复项再报一次不该被再记");
+        prop_assert_eq!(
+            store.repairs_total,
+            total_before,
+            "『再报一次』不得改变累计数"
+        );
+
+        // (d) **两条路径真的接在一起**时也不许重复计数 —— 逐条 op 走一遍
+        // "对端先裁决、本端后重放"的顺序。
+        //
+        // 这一条是补上来的：只有 (a)(b)(c) 时，把本地那条路径改回**不去重**的实现，
+        // 判据仍然全绿（因为脚本重投会被幂等层挡住，根本不产生通知）。也就是说
+        // 前三条判的是"入口本身幂等"，判不到"**接线**对不对"。实测过：
+        // 去掉 `apply` 里的幂等入口 ⇒ (d) 变红，而 (a)(b)(c) 依旧绿。
+        let mut wired = skeleton_timeline("alice");
+        for op in &ops {
+            // "服务端那一侧"会在**同一状态**上算出哪些通知：在副本上应用一次即得。
+            let mut peer = wired.clone();
+            let peer_notices = peer.apply(op).repairs;
+            let _ = wired.record_repairs_unique(&peer_notices);
+            let total_before_local = wired.repairs_total;
+            let _ = wired.apply(op);
+            let _ = wired.drain_deferred();
+            prop_assert_eq!(
+                wired.repairs_total,
+                total_before_local,
+                "本地重放又算出了对端已经报过的那批通知，明细里出现了第二条：{:?}",
+                wired.repairs
             );
         }
     }

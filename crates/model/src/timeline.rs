@@ -900,7 +900,9 @@ impl TimelineStore {
         // 唯一来源（实测：30 次 apply 制造 30 次排空，`op_pending_missing_target`
         // 在记录里出现的次数会是它真实发生次数的两倍）。
         let own: Vec<RepairNotice> = repairs.iter().take(own_repairs).cloned().collect();
-        self.record_repairs(&own);
+        // 走**幂等**入口：这条 op 的修复项可能已经由"推送响应"那条路径记过了（G-68）——
+        // 两条路径说的是同一件事，只许在明细里留下一条。
+        let _ = self.record_repairs_unique(&own);
         ApplyOutcome { status, repairs }
     }
 
@@ -926,7 +928,57 @@ impl TimelineStore {
             .collect()
     }
 
+    /// 记录修复项，**同一件事只记一次**（G-68）：累计计数 + 有界明细（G-70）。
+    ///
+    /// # 为什么需要一条与 `record_repairs` 分开的入口
+    ///
+    /// 修复项有**两条**到达路径，而它们说的是同一件事：
+    ///
+    /// 1. **对端裁决**：推送响应里的 `repairs`（服务端对它刚收到的那条 op 的裁决）；
+    /// 2. **本地重放**：拉回同一条 op 的回声时，本端内核**重放**它、算出**同一批**修复项。
+    ///
+    /// 两条路径都必须看得见（前者是"当场可见"，后者是"最终可见"），但不去重的话，
+    /// 同一个修复会在提示条里出现两次、`repairs_total` 也会把它计两次 —— 那是
+    /// B-39 / G-70 那一族"只增不减的容器"的亲戚（计数与明细同时失真）。
+    ///
+    /// 判据是**整条通知相等**（op id + 规则名 + 文案 + before/after），**不是**
+    /// `(op_id, rule)`：一条 op 合法地产生**多条同规则**的修复项（一次插入把三个片段
+    /// 各推后一次 ⇒ 三条 `overlap_push_back`，`before` 各是那个片段的位置），
+    /// 按 `(op_id, rule)` 去重会把其中两条**静默吃掉** —— 那比重复更糟。
+    ///
+    /// 这条幂等与既有的"重复投递应当静默"是同一条纪律：**同一件事报一次就够**。
+    ///
+    /// # 已知边界（写清楚，不假装没有）
+    ///
+    /// 去重是**对着当前保留窗口**（[`REPAIRS_HISTORY_CAP`] 条）做的。若同一条通知在
+    /// "服务端裁决落地"与"回声重放"之间被裁掉（需要那期间产生 4096 条以上修复项），
+    /// 迟到的重复会被再记一次。影响限于 `repairs_total` 与提示条明细，
+    /// **不涉及任何收敛判定**（`repairs` 不参与状态指纹）。
+    ///
+    /// 返回**新记下的条数**（重复的不计）：`0` 表示这批修复项本端已经知道。
+    #[must_use]
+    pub fn record_repairs_unique(&mut self, notices: &[RepairNotice]) -> usize {
+        if notices.is_empty() {
+            return 0;
+        }
+        // 批内也要去重：同一批里出现两条相同的通知同样是"同一件事说两次"。
+        let mut fresh: Vec<RepairNotice> = Vec::new();
+        for notice in notices {
+            if self.repairs.contains(notice) || fresh.contains(notice) {
+                continue;
+            }
+            fresh.push(notice.clone());
+        }
+        let recorded = fresh.len();
+        self.record_repairs(&fresh);
+        recorded
+    }
+
     /// 记录修复项：**累计计数 + 有界明细**（G-70）。
+    ///
+    /// **原样追加，不去重** —— 去重是 [`Self::record_repairs_unique`] 的职责：
+    /// 那个入口回答"这件事本端是不是已经知道了"，这个函数只负责"记下来、并裁剪明细"。
+    /// 两者分开是为了让"明细里没有两条完全相同的通知"这条不变量有**唯一**的守卫。
     ///
     /// 只保留**最近** [`REPAIRS_HISTORY_CAP`] 条：UI 要回答的是"刚刚发生了什么"，
     /// 而"一共发生过多少次"由 [`Self::repairs_total`] 回答（不受裁剪影响）。

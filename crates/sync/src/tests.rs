@@ -52,6 +52,20 @@ fn video_track() -> Track {
     }
 }
 
+/// 建一条**时间型**轨道（位置为真相 ⇒ 重叠会触发"推后"修复）。
+///
+/// 与 `video_track()` 的区别是判据的来源：序列型轨道的真相是**顺序**，而
+/// `overlap_push_back` / `overlap_released` 这一族修复只在时间型轨道上产生。
+fn timed_track() -> Track {
+    Track {
+        track_id: "t1".to_string(),
+        kind: TrackKind::Timed,
+        index: 0,
+        locked: false,
+        owner_hint: None,
+    }
+}
+
 /// 造一个"已加入房间并建好轨道"的会话 + 房间。
 fn session_and_room(actor: &str) -> (ClientSession, ClientRoom) {
     let mut room = ClientRoom::new("room-1", project());
@@ -785,6 +799,118 @@ fn a_deferred_op_stays_pending_and_is_not_reported_as_refused() {
         session.stats().rejected,
         0,
         "暂缓不是拒绝：不该进拒绝明细（否则用户会以为要重做）"
+    );
+}
+
+#[test]
+fn a_server_side_repair_is_visible_at_push_time_and_never_counted_twice() {
+    // **G-68 / CHG-2026-005**：推送响应里的 `repairs` 是服务端对"我刚推上去的那条 op"
+    // 的裁决。它必须在**推送那一刻**进入可见通道（UI 读的正是 `confirmed.repairs`），
+    // 而不是等到拉回回声、由本地重放"顺便"算出来。
+    //
+    // 两者的区别就是用户看到的东西：修复**晚到一轮**时，发起端会先经历一段
+    // "我的编辑没了、也没有任何解释"。而"最终看得见"这条弱判据**当天就成立** ——
+    // 所以这条判据必须落在**时刻**上，不能落在"最后有没有"。
+    //
+    // 现场是一条真实的分歧：时间型轨道上已经有一条别人的片段（alice **已经知道它**，
+    // 不是夹具造出来的信息差），alice 在**同一时刻**再插一条 ⇒ 服务端必须把其中一条
+    // 推后，并把这条修复随推送响应带回。
+    let mut room = ClientRoom::new("room-1", project());
+    let mut seed = ClientSession::new("room-1", "bob", project());
+    let track_op = ok(seed.set_track(timed_track()));
+    let bob_clip = ok(seed.insert_clip(
+        clip("b1", "t1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    for op in [track_op.clone(), bob_clip.clone()] {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "bob".to_string(),
+            ops: vec![op],
+        });
+    }
+
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let _ = session.apply_remote(&track_op);
+    let _ = session.apply_remote(&bob_clip);
+    let total_before = session.confirmed.repairs_total;
+
+    let mine = ok(session.insert_clip(
+        clip("a1", "t1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let mut link = FaultyLink::new(room);
+    let accepted = session
+        .flush_to(&mut link)
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(accepted, 1, "alice 那条插入必须被服务端接受");
+
+    let at_push_time = session.confirmed.repairs.len();
+    assert!(
+        session.confirmed.repairs_total > total_before,
+        "服务端裁决出的修复项必须在推送那一刻落地（G-68），实际明细 = {:?}",
+        session.confirmed.repairs
+    );
+    // 判据落在**那一条**上，而不是"总条数 +N"：服务端对同一条 op 可以合法地报多条
+    // （实测这条插入报了 `sequence_order_changed` 与 `overlap_push_back`），
+    // 把增量写死成常数会把判据变成"规则的条数不许变"—— 那不是这条要守的东西。
+    let notice = session
+        .confirmed
+        .repairs
+        .iter()
+        .find(|notice| notice.op_id == mine.id && notice.rule == "overlap_push_back")
+        .unwrap_or_else(|| {
+            unreachable!(
+                "服务端把 b1 推后这件事必须**当场可见**，实际明细 = {:?}",
+                session.confirmed.repairs
+            )
+        });
+    assert!(
+        notice.message.contains("b1"),
+        "修复项必须点名被推后的片段，实际：{}",
+        notice.message
+    );
+    assert_eq!(session.stats().pending, 0, "被接受的意图必须离开待确认队列");
+    let total_after_push = session.confirmed.repairs_total;
+
+    // 拉回声：本地重放**同一条** op 会算出**一模一样**的通知。
+    // 两条路径说的是同一件事，因此明细里只许留下一条、累计数只许加一次 ——
+    // 否则"当场可见"就变成了"同一件事在提示条里出现两次"。
+    let pulled = session
+        .pull_missing(&mut link)
+        .unwrap_or_else(|e| unreachable!("补拉不该失败：{e}"));
+    assert!(
+        pulled >= 1,
+        "自己的回声也算『缺』（已确认状态的唯一入口是服务端回声，见 B-24）"
+    );
+    assert_eq!(
+        session.confirmed.repairs.len(),
+        at_push_time,
+        "回声重放不得让同一条修复在明细里出现两次，实际明细 = {:?}",
+        session.confirmed.repairs
+    );
+    assert_eq!(
+        session.confirmed.repairs_total, total_after_push,
+        "`repairs_total` 也不得把同一条修复计两次"
+    );
+
+    // 终态：服务端裁决出的布局（a1 在 0、b1 被推到 1s）必须逐字段落到客户端。
+    assert_eq!(
+        session.confirmed.timeline.clips.get("b1").map(|c| c.start),
+        Some(Rational::micros(1_000_000)),
+        "被推后的片段必须停在服务端裁决的位置"
+    );
+    assert_eq!(
+        session.confirmed.timeline.clips.get("a1").map(|c| c.start),
+        Some(Rational::ZERO),
+        "发起端自己的片段停在自己的意图位置"
+    );
+    assert_eq!(
+        session.confirmed_fingerprint(),
+        link.backend.store.state_fingerprint(),
+        "推送 + 补拉之后，客户端已确认状态必须与服务端逐字节一致（零丢失的强判据）"
     );
 }
 

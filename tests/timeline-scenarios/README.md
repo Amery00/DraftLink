@@ -148,7 +148,7 @@ Anchor 对象：
 | `clip.<clip_id>.property.<key>` | string | 该片段某属性的当前值 |
 | `derived.<clip_id>.start` | `{"num":N,"den":D}` | **派生**起点（ADR-0003：对外位置一律取派生结果，不读 `Clip.start`） |
 | `derived.<clip_id>.duration` | `{"num":N,"den":D}` | **派生**时长 |
-| `repairs_total` | int | 该副本已记录的全部修复项数 |
+| `repairs_total` | int | 该副本已记录的修复项数（**口径见下**） |
 | `repair.<rule>` | int | **指定规则名**的修复项数（见 §1.7；`>= 1` 表示"这条修复确实留下了记录"） |
 | `track.<track_id>.kind` | string | 轨道类型 |
 | `track.<track_id>.index` | int | 轨道层序 |
@@ -172,6 +172,20 @@ Anchor 对象：
 | `all_replicas_equal` | bool | 所有 actor 副本 + 服务端的已确认状态**逐字段**相等 |
 
 `resolved.<clip_id>.via` 的取值：`anchor`（目标存活）/ `recycle`（目标是回收窗口内的墓碑）/ `fallback`（回溯到非空 `fallback_anchor`）/ `fallback_boundary`（回溯后落到头/尾）/ `boundary`（原 anchor 的 `clip_id` 为空，直接落头/尾）。
+
+> **修复项计数的口径（`CHG-2026-005` / G-68 起）**：明细是**集合语义** ——
+> `TimelineStore.repairs` 里**没有两条完全相同**的通知
+> （相等判据 = op id + 规则名 + 文案 + before/after），`repairs_total` 数的是
+> "**不同的**修复事实"。这么定的原因是：修复项有**两条**到达路径
+> （服务端在推送响应里裁决 / 拉回声后本地重放），它们是**同一件事** ——
+> 不去重就会让同一条修复在提示条里出现两次、计数也多算一次。
+> 注意去重键**不是** `(op_id, rule)`：一条 op 合法地产生**多条同规则**通知
+> （一次插入把三个片段各推后一次就是三条 `overlap_push_back`），
+> 按规则名去重会**静默吃掉**其中两条。因此 `repair.<rule>` 的期望值仍然可以写成
+> 精确的 `N`（小场景远达不到明细上界 `REPAIRS_HISTORY_CAP = 4096`）。
+> **"时刻"类判据（例如"修复在推送那一刻就可见"）在场景层表达不了** ——
+> 场景断言只在整条用例回放完之后求值，且驱动不调用 `flush_to`（见 **G-72**）；
+> 那一层由 `crates/server/tests/repair_visibility_over_the_wire.rs` 单独判。
 
 ### 1.7 修复规则名（`repair.<rule>` 的合法取值）
 

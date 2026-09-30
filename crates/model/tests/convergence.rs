@@ -14,8 +14,8 @@
 use draftlink_model::{
     apply_with_history, envelope, repair_overlaps, resolve_track_anchors, skeleton_timeline,
     Anchor, Clip, DeleteClipOp, DeletePolicy, History, InsertClipOp, Intent, IntentState,
-    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Project, Rational, ResolutionVia,
-    SetPropertyOp, Timeline, TrackKind, TrimClipOp, UndoOp, SKELETON_ROOM,
+    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Project, Rational, RepairNotice,
+    ResolutionVia, SetPropertyOp, Timeline, TrackKind, TrimClipOp, UndoOp, SKELETON_ROOM,
 };
 
 fn rat(num: i64, den: i64) -> Rational {
@@ -757,6 +757,110 @@ fn timed_overlap_is_pushed_back_deterministically() {
     // 再跑一次全量体检：已经合法的时间线不应再产生修复项（幂等）。
     let second = repair_overlaps(&mut store.timeline, &cid(500, "system", 1));
     assert!(second.is_empty(), "已合法的时间线再次体检不应产生修复噪音");
+}
+
+#[test]
+fn a_peer_reported_repair_is_recorded_once_and_recognized_afterwards() {
+    // **G-68 / CHG-2026-005**：修复项有两条到达路径（对端裁决 / 本地重放），
+    // 而它们说的是同一件事 —— 这个入口因此必须是**幂等**的。
+    let mut store = skeleton_timeline("alice");
+    let base = store.repairs_total;
+    let len_before = store.repairs.len();
+    let notice = RepairNotice::with_diff(
+        cid(7, "bob", 3),
+        "overlap_push_back",
+        "片段 b 被推后",
+        "Some(0/1)",
+        "1000000/1",
+    );
+    // 同一批里说两次，也必须只记一条。
+    assert_eq!(
+        store.record_repairs_unique(&[notice.clone(), notice.clone()]),
+        1,
+        "同一批里的重复只许记一条"
+    );
+    assert_eq!(store.repairs.len(), len_before + 1);
+    assert_eq!(store.repairs_total, base + 1, "累计数只许加一次");
+    assert_eq!(
+        store.record_repairs_unique(std::slice::from_ref(&notice)),
+        0,
+        "已经知道的修复项不该再记一次"
+    );
+    assert_eq!(store.repairs_total, base + 1, "累计数不得重复计");
+
+    // 反向的边界：**同规则、不同事实**的两条必须都留下 ——
+    // 一次插入把两个片段各推后一次就会产生这样一对。
+    // 去重键是**整条通知**（op id + 规则名 + 文案 + before/after），不是规则名：
+    // 按规则名去重会在这里静默吃掉一条，那比重复更糟。
+    let sibling = RepairNotice::with_diff(
+        cid(7, "bob", 3),
+        "overlap_push_back",
+        "片段 c 被推后",
+        "Some(0/1)",
+        "2000000/1",
+    );
+    assert_eq!(
+        store.record_repairs_unique(&[sibling]),
+        1,
+        "同规则但不同事实的两条修复项都必须可见"
+    );
+    assert_eq!(store.repairs.len(), len_before + 2);
+    assert_eq!(store.repairs_total, base + 2);
+}
+
+#[test]
+fn the_two_repair_paths_do_not_double_count_the_same_event() {
+    // "对端先报、本地重放又算一遍"能不能被认出来，前提是**两条路径产出的通知逐字节相同**。
+    // 这条判据同时钉住两件事：那个前提成立，以及内核确实按它去重。
+    let mut store = skeleton_timeline("alice");
+    let mut a = clip("a", "track-audio-1", 0, 1_000_000, Anchor::tail());
+    a.start = us(0);
+    let a_op = op(
+        cid(8, "alice", 1),
+        insert(a, Anchor::tail(), DeletePolicy::Eager),
+    );
+    assert_eq!(store.apply(&a_op).status, OpStatus::Applied);
+
+    // "服务端那一侧"会在**同一状态**上算出哪些通知：在副本上应用一次即得。
+    let b_op = op(
+        cid(9, "bob", 1),
+        insert(
+            clip("b", "track-audio-1", 0, 1_000_000, Anchor::tail()),
+            Anchor::tail(),
+            DeletePolicy::Eager,
+        ),
+    );
+    let mut peer_side = store.clone();
+    let peer_notices = peer_side.apply(&b_op).repairs;
+    assert!(
+        peer_notices.iter().any(|r| r.rule == "overlap_push_back"),
+        "时间型轨道上的重叠插入必须报 overlap_push_back（否则这条判据没在判事）"
+    );
+
+    // 对端裁决那一批**先**落地（推送响应的形状），此时本地还没有应用过 b。
+    let recorded = store.record_repairs_unique(&peer_notices);
+    assert_eq!(recorded, peer_notices.len(), "对端那一批必须全部落地");
+    let total_after_peer = store.repairs_total;
+
+    // 随后本地重放 b（拉回回声）：会算出**一模一样**的一批 ⇒ 一条都不许再记。
+    let local = store.apply(&b_op);
+    for notice in &peer_notices {
+        assert!(
+            local.repairs.iter().any(|r| r == notice),
+            "本地重放必须算出与对端**逐字节相同**的通知（{}），否则去重判据形同虚设",
+            notice.rule
+        );
+        assert_eq!(
+            store.repairs.iter().filter(|r| *r == notice).count(),
+            1,
+            "同一条修复项在明细里只许出现一次（规则 {}）",
+            notice.rule
+        );
+    }
+    assert_eq!(
+        store.repairs_total, total_after_peer,
+        "累计数不得把同一条修复计两次"
+    );
 }
 
 #[test]
@@ -1549,24 +1653,42 @@ fn project_property_write_is_terminally_refused_not_deferred() {
         "它没有依赖任何目标，不该被报成「目标缺失而暂缓」"
     );
 
-    // 重投 20 次：状态不变、暂缓队列恒空、`repairs` 不随重投增长（只增不减的容器）。
+    // 重投 20 次：状态不变、暂缓队列恒空、`repairs` **不随重投增长**。
+    //
+    // **CHG-2026-005（G-68）改过这条的判据口径**，理由必须留在这里：原先断言的是
+    // 明细容器每次重投各长一条（`repairs_after_first + 20`），依据是"每次重投各带一条
+    // 拒绝原因（这是**响应载荷**，客户端每次都需要它）"。那句话说的是**载荷**，
+    // 而断言落在了**容器**上 —— 这是两件事，混起来就把"同一件事说 20 遍"变成了
+    // 被制度保护的行为。现在两条分开断言：
+    //   - **载荷**：每次重投的 `outcome.repairs` 照旧带一条拒绝原因（下面逐轮断言）；
+    //   - **容器**：明细里没有两条**完全相同**的通知（提示条要的是"第一次可见"，
+    //     不是每一次都喊；同一条通知记两次也会让 `repairs_total` 失真）。
     let fingerprint = store.state_fingerprint();
     let repairs_after_first = store.repairs.len();
     for round in 0..20u64 {
         let again = write(9, "frame_rate");
+        let outcome = store.apply(&again);
         assert_eq!(
-            store.apply(&again).status,
+            outcome.status,
             OpStatus::Refused,
             "第 {round} 次重投必须得到**同一个**终局裁决"
+        );
+        assert!(
+            outcome
+                .repairs
+                .iter()
+                .any(|r| r.rule == "project_property_not_applied"),
+            "第 {round} 次重投的**载荷**必须照旧带一条拒绝原因（客户端每次都需要它）：{:?}",
+            outcome.repairs
         );
     }
     assert_eq!(store.state_fingerprint(), fingerprint, "重投不得改变状态");
     assert_eq!(store.deferred_count(), 0, "重投不得往暂缓队列里塞东西");
     assert_eq!(
         store.repairs.len(),
-        repairs_after_first.saturating_add(20),
-        "每次重投各带一条拒绝原因（这是**响应载荷**，客户端每次都需要它）；\
-         但**暂缓/停滞类**的通知不得随之增长（那是自动重试路径，必须去重）"
+        repairs_after_first,
+        "同一件事在明细里只许记一次（CHG-2026-005）：重投 20 次的同一条拒绝原因\
+         不该在提示条里出现 20 遍"
     );
     let deferred_notices = store
         .repairs

@@ -864,6 +864,10 @@ impl ClientSession {
     /// - 在线：服务端逐条回复接受，已接受的从 pending 摘掉。
     ///
     /// 返回**被服务端接受**的 op 数。
+    ///
+    /// 顺便说明它**不**返回什么：服务端裁决出的修复项不回传，而是**直接落进
+    /// `confirmed.repairs`**（UI 读的正是那里）。返回值是"推送这件事的计数口径"，
+    /// 可见化走的是状态通道 —— 两者混在一个返回值里，调用方迟早会只看其一。
     pub fn flush_to<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
         let ops = self.pending_ops();
         if ops.is_empty() {
@@ -876,6 +880,18 @@ impl ClientSession {
         })?;
         let accepted = response.accepted.len();
         self.acknowledge(&response.accepted);
+
+        // **服务端裁决出的修复项必须在推送那一刻落地**（G-68 / CHG-2026-005）。
+        //
+        // 修复项还有第二条到达路径：拉回其他端的 op 时**本地重放**同样会产出修复通知，
+        // 而 UI 读的正是 `confirmed.repairs`。所以丢掉这一句不会让修复**永远不可见**，
+        // 只会让它**晚到一轮** —— 而那正是用户看到"我的编辑没了、也没有任何解释"
+        // 的那一小段。可见化要的是**当场**，不是"迟早"。
+        //
+        // 去重由内核负责（`record_repairs_unique`）：回声重放会再算出**一模一样**的一批，
+        // 两条路径只算一条 —— 否则同一个修复会在提示条里出现两次、`repairs_total`
+        // 也会多记一次（那就是把"可见化"做成了"噪音"）。
+        let _ = self.confirmed.record_repairs_unique(&response.repairs);
 
         // **终局拒绝当场结清**（CHG-2026-003 / B-51）。
         //
