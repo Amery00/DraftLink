@@ -541,6 +541,120 @@ fn client_loops_until_the_backfill_is_complete() {
     );
 }
 
+/// **`join_via` 必须自己把分页补完**（**B-53**：它是小时级 L5 判红的真实根因）。
+///
+/// 上一条验的是 `pull_missing`；这一条验的是**加入**那条路径 —— 而它此前是坏的：
+/// `join_via` 只应用第一页（`recent_ops`）就返回，`has_more` 被忽略，而 `pull_missing`
+/// 有完整循环。同一条契约义务（CHG-2026-001：「只要 `has_more` 为真就必须继续请求」）
+/// 只在一条路径上履行 —— 于是 op 越过一页（默认 8192）之后，**一个全新副本永远重建不出
+/// 权威状态**，而失败形态是"少了一截，没有任何错误"。
+///
+/// 判据断言两件事：**补发条数 = 全部 op 数**，以及**重建指纹 = 权威指纹**。
+/// 后者才是真正要守的东西：条数对了也可能因为顺序或去重而状态不同。
+#[test]
+fn join_completes_the_backfill_instead_of_stopping_at_the_first_page() {
+    const PAGE: usize = 3;
+    let mut room = ClientRoom::with_backfill_limit("room-1", project(), PAGE);
+    let mut alice = ClientSession::new("room-1", "alice", project());
+    let seeds: Vec<draftlink_model::Op> = std::iter::once(ok(alice.set_track(video_track())))
+        .chain((0..7).map(|index| {
+            ok(alice.insert_clip(
+                clip(&format!("c{index}"), "v1", 0, 1_000_000),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ))
+        }))
+        .collect();
+    for op in &seeds {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        });
+    }
+    let authoritative = room.store.state_fingerprint();
+
+    let mut bob = ClientSession::new("room-1", "bob", project());
+    let backfilled = bob
+        .join_via(&mut DirectLink { room: &mut room })
+        .unwrap_or_else(|e| unreachable!("加入必须成功：{e}"));
+    assert_eq!(
+        backfilled,
+        seeds.len(),
+        "加入必须补齐全部 {} 条（只拿第一页会是 {PAGE} 条）—— 调用方不该替内核循环",
+        seeds.len()
+    );
+    assert_eq!(bob.confirmed_ops("room-1").len(), seeds.len());
+    assert_eq!(
+        bob.confirmed_fingerprint(),
+        authoritative,
+        "全新副本从服务端重建出的状态必须与权威状态**逐字节**相同（B-53 守的就是这一条）"
+    );
+}
+
+/// **P（分页补齐）：任意（op 条数 × 页大小）下，全新副本 join 之后都与权威状态逐字节相同。**
+///
+/// # 为什么必须用属性测试，而不是再加几个例子
+///
+/// B-53 的形状是"**op 数越过页大小**时才暴露"（默认页 8192，实测在 8321 条时判红）。
+/// 固定的例子只能在**某一个**页大小上验证它 —— 而这条性质的取值域里，
+/// "op 数 ≤ 页大小"与"op 数 > 页大小"是**两类不同的执行路径**。
+/// 属性测试把边界两侧一起覆盖，并且以后**任何**页大小策略改动都会被它夹住。
+#[cfg(test)]
+mod paging_properties {
+    use super::{clip, ok, project, video_track, DirectLink};
+    use crate::message::PushOpsRequest;
+    use crate::room::ClientRoom;
+    use crate::session::ClientSession;
+    use draftlink_model::{Anchor, DeletePolicy};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_join_always_reaches_the_authoritative_state_for_any_page_size(
+            extra_ops in 1usize..12,
+            page in 1usize..5,
+        ) {
+            let mut room = ClientRoom::with_backfill_limit("room-1", project(), page);
+            let mut author = ClientSession::new("room-1", "author", project());
+            let mut seeds = vec![ok(author.set_track(video_track()))];
+            for index in 0..extra_ops {
+                seeds.push(ok(author.insert_clip(
+                    clip(&format!("c{index}"), "v1", 0, 1_000_000),
+                    Anchor::tail(),
+                    DeletePolicy::Recycle,
+                )));
+            }
+            for op in &seeds {
+                let _ = room.push(&PushOpsRequest {
+                    room_id: "room-1".to_string(),
+                    actor: "author".to_string(),
+                    ops: vec![op.clone()],
+                });
+            }
+            let authoritative = room.store.state_fingerprint();
+
+            let mut latecomer = ClientSession::new("room-1", "latecomer", project());
+            let backfilled = latecomer
+                .join_via(&mut DirectLink { room: &mut room })
+                .unwrap_or_else(|e| unreachable!("加入必须成功：{e}"));
+            prop_assert_eq!(
+                backfilled,
+                seeds.len(),
+                "页大小 {} 下必须补齐全部 {} 条",
+                page,
+                seeds.len()
+            );
+            prop_assert_eq!(
+                latecomer.confirmed_fingerprint(),
+                authoritative,
+                "页大小 {} 下全新副本必须与权威状态逐字节相同",
+                page
+            );
+        }
+    }
+}
+
 /// 直接读一个房间的 `Transport`（只实现本判据要用的 `pull_ops`）。
 struct DirectLink<'a> {
     room: &'a mut ClientRoom,

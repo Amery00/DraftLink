@@ -726,6 +726,23 @@ impl ClientSession {
     /// 加入房间：把服务端补发的 op 逐条确认进已确认状态。
     ///
     /// 返回补发并确认的 op 数。
+    ///
+    /// # ⚠️ 补发是**分页**的：只看第一页就会**静默**少半份历史（B-53）
+    ///
+    /// `JoinRoomResponse.recent_ops` 至多 [`crate::room::DEFAULT_BACKFILL_LIMIT`] 条，
+    /// 并用 `has_more` 明说"这只是第一页"。这是 [`CHG-2026-001`] 建立的**消费者义务**：
+    /// **只要 `has_more` 为真就必须继续请求**，直到它为假。
+    ///
+    /// 这里曾经只应用第一页就返回 —— 而 `pull_missing` 有完整的循环。同一件事两条路径、
+    /// 只有一条做对了，于是：**长跑跑到第 4 段（op 越过 8192 条）时，一个全新副本从服务端
+    /// 重建出的状态与在职者不同**（小时级 L5 判红；用失败现场遗留的 8321 条审计流在本地
+    /// 逐字节复现，差异正好是"第一页之外的那 129 条 op"）。而"回收之后项目看起来少了一截"
+    /// 是 §5.2 意义上最贵的形态。
+    ///
+    /// 修法刻意**复用 `pull_missing`**：循环只留**一处**实现。两处循环（`join` 一份、`pull` 一份）
+    /// 迟早会有一处忘记处理某个边界，而"哪一处漏了"没有任何机制能发现 —— 本缺陷就是这么来的。
+    ///
+    /// [`CHG-2026-001`]: ../../docs/contracts/CHG-2026-001-backfill-pagination.md
     pub fn join_via<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
         let response = transport.join(self.join_request())?;
         // 能力位**只在这里**被记录：它是服务端对"我能不能发标签 4"的唯一权威答复。
@@ -781,6 +798,13 @@ impl ClientSession {
         for op in &response.recent_ops {
             let _ = self.apply_remote(op);
             n = n.saturating_add(1);
+        }
+        // **分页义务**（CHG-2026-001）：第一页之外还有 ⇒ 必须继续补，直到 `has_more` 为假。
+        //
+        // 复用 `pull_missing`（它已经是那条"循环到不动点"的唯一实现）：
+        // 这里只负责"发现还有更多"，翻页与上界守卫都归它。
+        if response.has_more {
+            n = n.saturating_add(self.pull_missing(transport)?);
         }
         Ok(n)
     }

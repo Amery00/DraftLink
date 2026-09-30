@@ -306,6 +306,69 @@ fn a_backfill_larger_than_one_page_completes_over_tcp() {
     );
 }
 
+/// **`join_via` 自己就把多页补完**（**B-53**）—— 调用方**不该**替它循环。
+///
+/// 上一条判据里，"翻页"是**夹具**做的（先 `join` 拿一页，再手工 `pull_missing`）。
+/// 那正是 B-53 得以活下来的原因：**夹具替被测代码做完了它该做的事**，
+/// 于是生产路径 `join_via` 里的"忽略 `has_more`"没有任何判据能发现 ——
+/// 直到小时级 L5 跑到第 4 段（8321 条 op > 一页 8192）才以一个 1.3 MB 的 panic 露出来。
+///
+/// 这一条因此刻意**只调用一次 `join_via`**，并由它自己完成所有往返；
+/// 断言落在"与权威状态逐字节相同"上（权威指纹在 `serve` 之前取，此后不再有写入）。
+#[test]
+fn a_join_over_tcp_completes_every_page_without_the_caller_looping() {
+    const PAGE: usize = 3;
+    let project = Project::empty("proj-net", "网络测试");
+    let mut room = ClientRoom::with_backfill_limit("room-net", project.clone(), PAGE);
+    let mut seeds: Vec<draftlink_model::Op> = Vec::new();
+    let bootstrap = draftlink_model::skeleton_timeline("bootstrap");
+    seeds.extend(crate::confirmed_ops_of(&bootstrap, "room-net"));
+    let mut seed = ClientSession::new("room-net", "seeder", project.clone());
+    for index in 0..8 {
+        seeds.push(
+            seed.insert_clip(
+                clip(&format!("clip-{index}")),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            )
+            .unwrap_or_else(|e| unreachable!("插入失败：{e}")),
+        );
+    }
+    for op in &seeds {
+        let _ = room.push(&PushOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "seeder".to_string(),
+            ops: vec![op.clone()],
+        });
+    }
+    let authoritative = room.store.state_fingerprint();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("{e}"));
+    let addr = serve(listener, room).unwrap_or_else(|e| unreachable!("{e}"));
+
+    let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut latecomer = ClientSession::new("room-net", "latecomer", project);
+    let backfilled = latecomer
+        .join_via(&mut transport)
+        .unwrap_or_else(|e| unreachable!("加入失败：{e}"));
+    assert_eq!(
+        backfilled,
+        seeds.len(),
+        "加入必须补齐全部 {} 条（页大小 {PAGE}）—— 只拿第一页会静默少半份历史",
+        seeds.len()
+    );
+    assert_eq!(
+        latecomer.confirmed_fingerprint(),
+        authoritative,
+        "加入之后全新副本必须与服务端权威状态**逐字节**相同（B-53）"
+    );
+    assert!(
+        transport.frames_sent() >= 3,
+        "多页补发必然要多次往返，实际只发了 {} 帧",
+        transport.frames_sent()
+    );
+}
+
 /// **端到端的三端协同**：三个 `TcpTransport` 连同一个服务端，并发插入后全部收敛。
 ///
 /// 这条把 `wire_link::cluster` 的三端判据搬到**真实 socket** 上：

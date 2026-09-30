@@ -19,9 +19,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-# 注：dev-dependencies 故意留空：场景驱动放在 crates/server/tests/，
-# 以免出现 sync ↔ server 的 dev-dependency 环。
-# 但 sync 自己的 L1 单元测试就在 src/ 里（`#[cfg(test)]`），不额外引包。
+# 注：这里**不**依赖 `draftlink-server`（哪怕只是 dev-dependencies）：
+# 场景驱动放在 crates/server/tests/，避免出现 sync ↔ server 的依赖环。
+# sync 自己的 L1 单元测试就在 src/ 里（`#[cfg(test)]`）。
+[dev-dependencies]
+# L2 属性测试（B-53 之后新增）：分页补齐这条性质必须**跨过"op 数 > 页大小"的边界**，
+# 而固定的例子只能在某个具体页大小上验证它 —— 属性测试才能在取值域上钉死。
+# 引外部测试库不构成任何环。
+proptest = { workspace = true }
 
 # 注：lint 表不会自动生效，必须显式声明（根 Cargo.toml 注释）。
 [lints]

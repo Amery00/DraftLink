@@ -698,16 +698,43 @@ impl LongRun {
             backfilled > 0,
             "{context}：全新副本没有补到任何 op —— 盘上的 op 流没有被服务端读出来"
         );
-        let incumbent = self
+        let incumbent_fp = self
             .sessions
             .first()
             .map(|(_, session)| session.confirmed_fingerprint())
             .unwrap_or_default();
+        let incumbent_keys: BTreeSet<OpKey> = self
+            .sessions
+            .first()
+            .map(|(_, session)| session.have().into_iter().collect())
+            .unwrap_or_default();
+        let observer_keys: BTreeSet<OpKey> = observer.have().into_iter().collect();
+        let observer_fp = observer.confirmed_fingerprint();
+        // **先说清"缺了哪些 op"**（B-53 的教训，来自一次真实的排障代价）：
+        // 第一版失败信息只打印两份指纹（实测 1.3 MB），读的人要自己把两份指纹做行级
+        // diff 才能看出"其实是**补发漏了 129 条 op**"。判据的职责就是把实况说清楚 ——
+        // 下面这些口径把"缺 / 多 / 都为零"三种成因当场分开。
+        let missing: Vec<&OpKey> = incumbent_keys.difference(&observer_keys).collect();
+        let extra: Vec<&OpKey> = observer_keys.difference(&incumbent_keys).collect();
+        let preview = |keys: &[&OpKey]| {
+            keys.iter()
+                .take(8)
+                .map(|key| format!("{key:?}"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         assert_eq!(
-            observer.confirmed_fingerprint(),
-            incumbent,
-            "{context}：回收重载之后，一个全新副本从服务端重建出的状态与在职者不同 \
-             —— 盘上的 op 流没能等价重建权威状态（回收就等于静默丢历史）"
+            observer_fp,
+            incumbent_fp,
+            "{context}：回收重载之后，一个全新副本从服务端重建出的状态与在职者不同。\n\
+             **op 口径先看**：观察者缺 {} 条、多 {} 条。\n缺：{}\n多：{}\n\
+             读法：**缺 op** ⇒ 补发不完整（消费者义务 / 分页 / 审计过滤）；\
+             **多 op** ⇒ 补发给了不该给的 op；**两者都为零而指纹不同** ⇒ op 集合相同、\
+             但**应用结果**不同（内核定序问题，见 B-52 那一族）。",
+            missing.len(),
+            extra.len(),
+            preview(&missing),
+            preview(&extra)
         );
         drop(observer_link);
 
