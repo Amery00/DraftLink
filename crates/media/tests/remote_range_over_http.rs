@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use draftlink_media::{
-    probe, AssetResolver, FfmpegFrameSource, HttpRangeClient, LayerDecoder, MediaError,
-    RangeFetcher, RemoteAssetResolver, ResolveVia,
+    frame_index_at, frame_time_of_index, probe, AssetResolver, FfmpegFrameSource, FrameRequest,
+    HttpRangeClient, LayerDecoder, MediaError, RangeFetcher, RemoteAssetResolver, ResolveVia,
 };
 use draftlink_model::Rational;
 
@@ -306,6 +306,9 @@ fn mdat_offset(bytes: &[u8]) -> Option<u64> {
 }
 
 /// 解一帧（给一个文件路径），返回 `RGB24` 字节。
+///
+/// 走**真实的取帧语义**：帧号由 30fps 的源帧率算出来，`-ss` 打到那一帧的起点
+/// （夹具素材是 `testsrc=rate=30`；取帧语义见 `crates/media/src/decode.rs` 的 B-66）。
 fn decode_frame(ffmpeg: &Path, file: &Path, micros: i64, width: u32, height: u32) -> Vec<u8> {
     let source = FfmpegFrameSource::with_ffmpeg(ffmpeg, width, height);
     let resolved = draftlink_media::ResolvedAsset {
@@ -313,11 +316,26 @@ fn decode_frame(ffmpeg: &Path, file: &Path, micros: i64, width: u32, height: u32
         path: file.to_path_buf(),
         via: ResolveVia::Original,
     };
+    let rate = rate_30();
     let key =
         draftlink_media::FrameKey::new("asset-remote", Rational::micros(micros), width, height);
+    let index = frame_index_at(rate, Rational::micros(micros)).expect("帧号");
+    let start = frame_time_of_index(rate, index).expect("帧起点");
     source
-        .decode_frame(&resolved, &key, micros)
+        .decode_frame(&resolved, &FrameRequest::new(key, index, start))
         .expect("解码一帧")
+}
+
+/// 夹具素材的源帧率（`make_remote_asset` 用 `rate=30` 生成）。
+fn rate_30() -> Rational {
+    Rational::frames_per_second(30, 1).unwrap_or(Rational::micros(33_333))
+}
+
+/// 夹具的帧率必须**探测得到**（探测不出来就是夹具的问题，判据要红 —— B-62 的教训）。
+fn rates_of(asset: &Path, asset_id: &str) -> draftlink_media::SourceRates {
+    let probed = probe(asset).expect("探测夹具素材");
+    draftlink_media::SourceRates::from_probe(asset_id, &probed)
+        .expect("夹具自检：素材必须探测得出帧率（make_remote_asset 用 rate=30 生成）")
 }
 
 /// **首帧**：只取一个前缀就能解出来，而且与"从完整文件解码"**逐字节相同**。
@@ -367,7 +385,8 @@ fn the_first_frame_decodes_from_a_remote_prefix_and_matches_the_complete_file() 
         64,
         36,
         8 * 64 * 36 * 3,
-    );
+    )
+    .with_rates(rates_of(&asset, "asset-remote"));
     let from_prefix = decoder
         .frame_owned("asset-remote", Rational::micros(0), &resolver)
         .expect("从「只取了前缀」的本地缓存里解出首帧");
@@ -531,7 +550,8 @@ fn sequential_playback_grows_the_prefix_and_every_frame_matches_the_complete_fil
         48,
         36,
         8 * 48 * 36 * 3,
-    );
+    )
+    .with_rates(rates_of(&asset, "asset-remote"));
     let mut previous_fetched = resolver.cache().bytes_fetched();
     for (frame, micros) in [(0i64, 0i64), (60, 1_000_000), (120, 2_000_000)] {
         // "边下边播"：为了排到这一帧，前缀要长到覆盖它的样本 —— 用简单的策略模拟，

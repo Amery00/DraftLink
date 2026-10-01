@@ -22,12 +22,47 @@
 //!    也就是说：**同一个"总解码量"下，提前量把"显示时现解"变成了"提前解好"** ——
 //!    前者会掉帧，后者不会。
 //!
+//! # 取哪一帧：**这一刻属于哪一帧**（不是"离哪一帧最近"）
+//!
+//! 显示语义只有一条：某一时刻 `t` 屏幕上那一帧是**包含 `t` 的那一帧**，即
+//! `帧号 = floor(t ÷ 1e6 × 帧率)`（[`frame_index_at`]）—— 与模型已经写死的
+//! `Rational::to_frames_floor` 是**同一条式子**。媒体层不许另立一套。
+//!
+//! 这条式子必须由**精确有理数**算一遍，而不能拿微秒下取整后的值再算：
+//! 29.97fps 第 1 帧的起点是 `100100/3 = 33366.67` 微秒，下取整成 `33366` 之后
+//! `floor(33366 × 30000 ÷ 1e9) = 0` —— **落回上一帧**。因此帧号随请求一起传递
+//! （[`FrameRequest::frame_index`]），而不是让每个解码器各自从微秒倒推。
+//!
+//! # 一次真实的取帧语义缺陷（B-66，已修）
+//!
+//! 修之前这里是"把请求时刻直接交给 `ffmpeg -ss`"。`-ss` 的语义是
+//! **"把目标时刻对齐到最近的流时间刻度，然后取第一个 pts ≥ 它的帧"** —— 于是请求
+//! 只要**落在某帧区间内部**（不是恰好落在帧起点上），拿到的就是**下一帧**。
+//! 实测（30fps 素材，帧 9 的区间是 `[300000, 333333)` 微秒）：
+//!
+//! | 请求时刻（微秒） | 这一时刻属于第几帧 | `-ss` 实际给出的帧 |
+//! |---|---|---|
+//! | 300000（恰好帧起点） | 9 | 9 ✅ |
+//! | **310000**（区间内） | **9** | **10** ❌ 下一帧 |
+//! | 316666 / 320000 / 333332 | 9 | 10 ❌ |
+//! | 999999 | 29 | 30 ❌ |
+//! | 1000000（恰好帧起点） | 30 | 30 ✅ |
+//! | 3966666 | 118 | 119 ❌ |
+//!
+//! 也就是说：**60fps 工程播放 30fps 素材时，凡奇数帧都取到了下一帧**
+//! （偶数帧的源时刻恰好落在 30fps 的帧起点上）。上一轮的判据没发现它，因为那些判据
+//! 用的位置恰好全是帧起点（第 6 帧、第 48 帧）—— 与 **B-61** 同族：
+//! **判据看起来在判边界，实际只喂了最不容易出错的那几个点**。
+//!
+//! 现在的做法：请求先把时刻换算成**帧号**与**该帧起点**（[`frame_index_at`] /
+//! [`frame_time_of_index`]），`-ss` 拿到的永远是帧起点 ⇒ 取到的永远是**包含该时刻的那一帧**。
+//!
 //! # 诚实边界（写给下一个改这里的人）
 //!
 //! - 本模块**每帧起一次 ffmpeg**（按需解码）。它正确、确定、可判，但**吞吐**不是播放级的：
-//!   一帧一次进程启动，实测在几十毫秒量级（见 L4 判据）。真正的播放要**常驻解码器**
-//!   （长驻进程 + seek 协议 + 环形缓冲），那需要一套新的失败模式（进程死了、seek 失败、
-//!   缓冲欠载），因此**没有**在这一轮里假装做掉 —— 登记为 G-76 的剩余项；
+//!   一帧一次进程启动，实测在几十毫秒量级（见 L4 判据）。播放级的吞吐在
+//!   [`crate::resident`]（**常驻解码器**，B2/IT11 落地）：同一个素材一个长驻进程、
+//!   顺序读帧、回看走环形缓冲、随机跳转才重启进程。两者**逐字节等价**，有真链路判据钉住；
 //! - **代理与原素材必须同一时间轴**：`source_time` 直接送给代理解码，前提是代理是**整段**转码
 //!   （`proxy_plan` 就是这么产出的）。这条前提有判据（真实 ffprobe 比时长），因为一旦将来的
 //!   代理改成"只转某段"，位置就会**静默错位**；
@@ -213,13 +248,195 @@ impl FrameKey {
     }
 }
 
+/// **时刻 → 源帧号**：`floor(微秒 ÷ 1e6 × 帧率)`。
+///
+/// 与模型的 `Rational::to_frames_floor` 是**同一条式子**（这里只是把它包成"媒体层的取帧口径"，
+/// 并把两种失败显式化）：负数时刻、溢出。禁止在媒体层另写一套取整规则 ——
+/// 模型说"某一时刻属于哪一帧"，解码就必须取那一帧。
+///
+/// # Errors
+/// - [`MediaError::InvalidMediaRequest`]：时刻为负；
+/// - [`MediaError::InvalidMediaRequest`]：帧率为 0/负，或换算溢出（**不许回绕**）。
+pub fn frame_index_at(rate: Rational, source_time: Rational) -> Result<i64, MediaError> {
+    if source_time.num() < 0 {
+        return Err(MediaError::InvalidMediaRequest {
+            detail: format!("取帧时刻不能是负数：{source_time:?} 微秒"),
+        });
+    }
+    if rate.num() <= 0 {
+        return Err(MediaError::InvalidMediaRequest {
+            detail: format!("源帧率必须是正的帧/秒，收到 {rate:?}"),
+        });
+    }
+    source_time
+        .to_frames_floor(rate)
+        .ok_or_else(|| MediaError::InvalidMediaRequest {
+            detail: format!("帧号换算溢出：时刻 {source_time:?} 微秒 × 帧率 {rate:?}"),
+        })
+}
+
+/// **源帧号 → 该帧起点**（微秒，**下取整**）。
+///
+/// 返回值要送给 `ffmpeg -ss`，也必须落在"该帧自己的区间"里：下取整只会把它往**左**挪
+/// 不到 1 微秒，而 `-ss` 把目标对齐到流时间刻度（实数容器通常是 1/15360 秒）后取
+/// "第一个 pts ≥ 它"的帧 —— 因此仍然落在同一帧上（有真链路判据逐个位置钉住）。
+///
+/// # Errors
+/// [`MediaError::InvalidMediaRequest`]：帧号为负、帧率非正、或换算溢出。
+pub fn frame_time_of_index(rate: Rational, index: i64) -> Result<i64, MediaError> {
+    if index < 0 {
+        return Err(MediaError::InvalidMediaRequest {
+            detail: format!("源帧号不能是负数：{index}"),
+        });
+    }
+    let duration =
+        Rational::frame_duration(rate).ok_or_else(|| MediaError::InvalidMediaRequest {
+            detail: format!("源帧率不合法，算不出一帧的时长：{rate:?}"),
+        })?;
+    duration
+        .checked_mul(Rational::micros(index))
+        .ok_or_else(|| MediaError::InvalidMediaRequest {
+            detail: format!("帧起点换算溢出：第 {index} 帧 × 帧率 {rate:?}"),
+        })
+        .map(|start| start.to_micros_floor())
+}
+
+/// **素材 → 源帧率**（单位：帧/秒，与 `Project.frame_rate` 同一约定）。
+///
+/// 为什么必须有这张表、而且必须由探测结果填：取帧语义（[`frame_index_at`]）的前提是
+/// **源帧率是真的**。声明错了，每一帧都会静默错位（"看起来在播放，其实一直差一帧"）。
+/// 因此**没有登记帧率的素材不许猜**：解码显式失败（[`MediaError::SourceRateUnknown`]），
+/// 这正是 WS3-02 的"未知 ≠ 一致"。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRates {
+    rates: BTreeMap<String, Rational>,
+}
+
+impl SourceRates {
+    /// 空表。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一条（链式）。
+    #[must_use]
+    pub fn with(mut self, asset_id: impl Into<String>, rate: Rational) -> Self {
+        self.rates.insert(asset_id.into(), rate);
+        self
+    }
+
+    /// 登记一条。
+    pub fn set(&mut self, asset_id: impl Into<String>, rate: Rational) {
+        self.rates.insert(asset_id.into(), rate);
+    }
+
+    /// 查一条。
+    #[must_use]
+    pub fn get(&self, asset_id: &str) -> Option<Rational> {
+        self.rates.get(asset_id).copied()
+    }
+
+    /// 查一条，查不到就是错误（调用方不必自己编错误信息）。
+    ///
+    /// # Errors
+    /// [`MediaError::SourceRateUnknown`]。
+    pub fn require(&self, asset_id: &str) -> Result<Rational, MediaError> {
+        self.get(asset_id)
+            .ok_or_else(|| MediaError::SourceRateUnknown {
+                asset_id: asset_id.to_string(),
+            })
+    }
+
+    /// 已登记素材数。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rates.len()
+    }
+
+    /// 是否为空。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rates.is_empty()
+    }
+
+    /// 从探测结果登记一条：**只认探测给出的帧率**，给不出就显式失败。
+    ///
+    /// 优先 `r_frame_rate`（名义帧率，逐帧播放按它走），退化到 `avg_frame_rate`。
+    ///
+    /// # Errors
+    /// [`MediaError::SourceRateUnknown`]：探测结果里没有帧率（VFR 素材也可能给不出）。
+    pub fn from_probe(
+        asset_id: &str,
+        probe: &crate::probe::MediaProbe,
+    ) -> Result<Self, MediaError> {
+        let video = probe.video.as_ref();
+        let rate = video
+            .and_then(|v| v.frame_rate.or(v.avg_frame_rate))
+            .ok_or_else(|| MediaError::SourceRateUnknown {
+                asset_id: asset_id.to_string(),
+            })?;
+        Ok(Self::new().with(asset_id, rate))
+    }
+}
+
+/// 一次取帧请求：**帧号与帧起点由调用方（[`LayerDecoder`]）算好**，解码器只管取。
+///
+/// 定成结构体而不是三个参数，是为了让"缓存键（请求身份）"与"取哪一帧（显示语义）"
+/// 两件事在类型上分得开：`key.source_micros` 是**请求来的时刻**（缓存身份，微秒下取整），
+/// `frame_start_micros` 是**那一帧的起点**（送给解码器的时间码）。两者不是一回事：
+/// 同一个源帧区间里的任何时刻都指向同一个 `frame_index`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameRequest {
+    /// 请求身份（缓存键）。
+    pub key: FrameKey,
+    /// 源帧号（`floor(时刻 × 帧率 ÷ 1e6)`）。
+    pub frame_index: i64,
+    /// 该帧起点（微秒，下取整）。
+    pub frame_start_micros: i64,
+}
+
+impl FrameRequest {
+    /// 构造。
+    #[must_use]
+    pub fn new(key: FrameKey, frame_index: i64, frame_start_micros: i64) -> Self {
+        Self {
+            key,
+            frame_index,
+            frame_start_micros,
+        }
+    }
+
+    /// 素材 id（转发键里的）。
+    #[must_use]
+    pub fn asset_id(&self) -> &str {
+        &self.key.asset_id
+    }
+
+    /// 目标宽。
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.key.width
+    }
+
+    /// 目标高。
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.key.height
+    }
+}
+
 /// 解码出来的一帧。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedFrame {
     /// 身份（含归一化位置与尺寸）。
     pub key: FrameKey,
-    /// 实际取帧位置（微秒，归一化后的值）。
+    /// 请求来的位置（微秒，归一化后的值）。
     pub source_micros: i64,
+    /// 源帧号（**实际取到的那一帧**）。
+    pub frame_index: i64,
+    /// 该帧起点（微秒，下取整）—— 送给解码器的时间码。
+    pub frame_start_micros: i64,
     /// `RGB24` 像素，长度恒为 `width × height × 3`（有判据）。
     pub rgb: Vec<u8>,
     /// 这一帧来自代理解码还是原始素材。
@@ -453,15 +670,17 @@ impl FrameCache {
 /// 判据用它换成**确定性假实现**：命中率与容量的会计等式因此**不依赖 ffmpeg**，
 /// 在没有 ffmpeg 的 CI 上照样在跑（媒体层别的真链路判据只能 `SKIP`）。
 pub trait FrameSource {
-    /// 解出"某素材的某一刻"的一帧。
+    /// 解出请求指定的那一帧。
+    ///
+    /// **帧号是算好的**（[`FrameRequest::frame_index`]）：解码器不需要自己从时刻倒推
+    /// "这一刻属于哪一帧" —— 那条规则只该有一处实现（见模块文档的 B-66）。
     ///
     /// # Errors
-    /// 见 [`FfmpegFrameSource::decode`]。
+    /// 见 [`FfmpegFrameSource::decode_frame`]。
     fn decode(
         &self,
         resolved: &ResolvedAsset,
-        key: &FrameKey,
-        source_micros: i64,
+        request: &FrameRequest,
     ) -> Result<Vec<u8>, MediaError>;
 }
 
@@ -502,6 +721,9 @@ impl FfmpegFrameSource {
 
     /// 解一帧（**真实实现**；trait 版本只是转发到这里）。
     ///
+    /// 时间码取 [`FrameRequest::frame_start_micros`]（**该帧的起点**），而不是请求来的时刻 ——
+    /// 这是 B-66 的修法：`-ss` 对"帧区间内部的时刻"会给出**下一帧**（见模块文档的实测表）。
+    ///
     /// # Errors
     /// - [`MediaError::FfmpegUnavailable`]：没有可用的 ffmpeg（显式失败，不静默跳过）；
     /// - [`MediaError::FfmpegFailed`]：ffmpeg 非零退出（stderr 截断带回）；
@@ -510,13 +732,12 @@ impl FfmpegFrameSource {
     pub fn decode_frame(
         &self,
         resolved: &ResolvedAsset,
-        key: &FrameKey,
-        source_micros: i64,
+        request: &FrameRequest,
     ) -> Result<Vec<u8>, MediaError> {
         let argv = frame_argv(
             &self.ffmpeg,
             &resolved.path,
-            source_micros,
+            request.frame_start_micros,
             self.width,
             self.height,
         )?;
@@ -556,10 +777,10 @@ impl FfmpegFrameSource {
                 stderr: truncate(&String::from_utf8_lossy(&output.stderr)),
             });
         }
-        let expected = key.frame_bytes();
+        let expected = request.key.frame_bytes();
         if output.stdout.len() != expected {
             return Err(MediaError::FrameSizeMismatch {
-                asset_id: key.asset_id.clone(),
+                asset_id: request.key.asset_id.clone(),
                 expected_width: self.width,
                 expected_height: self.height,
                 expected_bytes: expected,
@@ -574,10 +795,9 @@ impl FrameSource for FfmpegFrameSource {
     fn decode(
         &self,
         resolved: &ResolvedAsset,
-        key: &FrameKey,
-        source_micros: i64,
+        request: &FrameRequest,
     ) -> Result<Vec<u8>, MediaError> {
-        self.decode_frame(resolved, key, source_micros)
+        self.decode_frame(resolved, request)
     }
 }
 
@@ -586,6 +806,9 @@ impl FrameSource for FfmpegFrameSource {
 /// 顺序由这个函数**结构性**保证（B-54 的教训：选项类别决定位置）：
 /// `-ss` 是**输入**选项 ⇒ 必须在 `-i` 之前；`-frames:v` / `-vf` / `-f rawvideo` /
 /// `-pix_fmt` 都是**输出**选项 ⇒ 必须在 `-i` 之后。
+///
+/// **传进来的 `source_micros` 必须是帧起点**（[`frame_time_of_index`]）：
+/// `-ss` 对"帧区间内部的时刻"给出的是**下一帧**（B-66）。
 ///
 /// # Errors
 /// [`MediaError::InvalidMediaRequest`]：位置为负；[`MediaError::InvalidMediaRequest`]：尺寸为 0。
@@ -624,11 +847,16 @@ pub fn frame_argv(
 }
 
 /// 按播放计划驱动解码的解码器。
+///
+/// 它同时是**取帧语义的唯一落点**：把"某一时刻"换算成"源帧号 + 该帧起点"
+/// （[`frame_index_at`] / [`frame_time_of_index`]），再把 [`FrameRequest`] 交给解码源。
+/// 解码源因此不需要、也不许自己再算一遍"这一刻属于哪一帧"。
 pub struct LayerDecoder<S: FrameSource> {
     source: S,
     cache: FrameCache,
     width: u32,
     height: u32,
+    rates: SourceRates,
 }
 
 impl<S: FrameSource> std::fmt::Debug for LayerDecoder<S> {
@@ -638,6 +866,7 @@ impl<S: FrameSource> std::fmt::Debug for LayerDecoder<S> {
         f.debug_struct("LayerDecoder")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("assets_with_rate", &self.rates.len())
             .field("capacity_bytes", &self.cache.capacity_bytes())
             .field("stats", &self.cache.stats())
             .finish_non_exhaustive()
@@ -646,6 +875,9 @@ impl<S: FrameSource> std::fmt::Debug for LayerDecoder<S> {
 
 impl<S: FrameSource> LayerDecoder<S> {
     /// 建一个解码器：解码源 + 目标尺寸 + 缓存容量（字节）。
+    ///
+    /// 帧率表一开始是空的 ⇒ 任何取帧都会显式失败（[`MediaError::SourceRateUnknown`]）。
+    /// 用 [`Self::with_rate`] / [`Self::with_rates`] 登记真实帧率（来自探测）。
     #[must_use]
     pub fn new(source: S, width: u32, height: u32, cache_bytes: usize) -> Self {
         Self {
@@ -653,13 +885,66 @@ impl<S: FrameSource> LayerDecoder<S> {
             cache: FrameCache::new(cache_bytes),
             width,
             height,
+            rates: SourceRates::new(),
         }
     }
 
+    /// 登记一个素材的源帧率（链式）。
+    #[must_use]
+    pub fn with_rate(mut self, asset_id: impl Into<String>, rate: Rational) -> Self {
+        self.rates.set(asset_id, rate);
+        self
+    }
+
+    /// 换一整张帧率表。
+    #[must_use]
+    pub fn with_rates(mut self, rates: SourceRates) -> Self {
+        self.rates = rates;
+        self
+    }
+
+    /// 帧率表（只读）。
+    #[must_use]
+    pub fn rates(&self) -> &SourceRates {
+        &self.rates
+    }
+
     /// 这一帧的键（调用方要预取时用它）。
+    ///
+    /// **这是请求身份，不是"哪一帧"**：同一个源帧区间里的两个不同时刻会得到两个键
+    /// （缓存里各占一条），但它们指向同一个 `frame_index`（[`Self::frame_index_of`]）。
     #[must_use]
     pub fn key(&self, asset_id: &str, source_time: Rational) -> FrameKey {
         FrameKey::new(asset_id, source_time, self.width, self.height)
+    }
+
+    /// 这一时刻属于**源素材的第几帧**（`floor(时刻 × 帧率 ÷ 1e6)`）。
+    ///
+    /// # Errors
+    /// [`MediaError::SourceRateUnknown`]：该素材没登记帧率（**不许猜**）；
+    /// [`MediaError::InvalidMediaRequest`]：时刻为负或换算溢出。
+    pub fn frame_index_of(&self, asset_id: &str, source_time: Rational) -> Result<i64, MediaError> {
+        let rate = self.rates.require(asset_id)?;
+        frame_index_at(rate, source_time)
+    }
+
+    /// 把"某一时刻"变成一次取帧请求（帧号 + 帧起点 + 请求键）。
+    ///
+    /// # Errors
+    /// 同 [`Self::frame_index_of`]；另外帧起点换算溢出也是 [`MediaError::InvalidMediaRequest`]。
+    pub fn request(
+        &self,
+        asset_id: &str,
+        source_time: Rational,
+    ) -> Result<FrameRequest, MediaError> {
+        let rate = self.rates.require(asset_id)?;
+        let frame_index = frame_index_at(rate, source_time)?;
+        let frame_start_micros = frame_time_of_index(rate, frame_index)?;
+        Ok(FrameRequest::new(
+            self.key(asset_id, source_time),
+            frame_index,
+            frame_start_micros,
+        ))
     }
 
     /// 统计快照。
@@ -674,6 +959,15 @@ impl<S: FrameSource> LayerDecoder<S> {
         &self.cache
     }
 
+    /// 解码源（只读）。
+    ///
+    /// 给判据与外壳读源的**会计**用（例如常驻解码器的 `spawns` / `restarts` / `replays`）：
+    /// 那些数字不在缓存统计里，但它们正是"这一帧是从哪来的、贵不贵"的答案。
+    #[must_use]
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
     /// **确保**这一帧在缓存里：命中返回 `true`，未命中则当场解码并返回 `false`。
     ///
     /// **命中不碰素材**：缓存查找只用键（内容哈希 + 微秒），因此源文件被移走/断网时，
@@ -685,6 +979,7 @@ impl<S: FrameSource> LayerDecoder<S> {
     ///
     /// # Errors
     /// - [`MediaError::AssetUnresolved`]：解析不出本地文件（**未命中**时才会发生）；
+    /// - [`MediaError::SourceRateUnknown`]：该素材没登记源帧率；
     /// - [`MediaError::FfmpegUnavailable`] / [`MediaError::FfmpegFailed`] / [`MediaError::FrameSizeMismatch`]。
     pub fn ensure(
         &mut self,
@@ -692,17 +987,19 @@ impl<S: FrameSource> LayerDecoder<S> {
         source_time: Rational,
         resolver: &impl AssetResolver,
     ) -> Result<bool, MediaError> {
-        let key = self.key(asset_id, source_time);
-        if self.cache.touch(&key) {
+        let request = self.request(asset_id, source_time)?;
+        if self.cache.touch(&request.key) {
             return Ok(true);
         }
         let resolved = resolver.resolve(asset_id)?;
-        let rgb = self.source.decode(&resolved, &key, key.source_micros)?;
+        let rgb = self.source.decode(&resolved, &request)?;
         self.cache.record_display_decode();
-        let source_micros = key.source_micros;
+        let source_micros = request.key.source_micros;
         self.cache.insert(DecodedFrame {
-            key,
+            key: request.key,
             source_micros,
+            frame_index: request.frame_index,
+            frame_start_micros: request.frame_start_micros,
             rgb,
             via: resolved.via,
         });
@@ -751,20 +1048,22 @@ impl<S: FrameSource> LayerDecoder<S> {
     ) -> Result<usize, MediaError> {
         let mut decoded = 0usize;
         for layer in &plan.layers {
-            let key = self.key(&layer.asset_id, layer.source_time);
+            let request = self.request(&layer.asset_id, layer.source_time)?;
             // 已经在缓存里 ⇒ **保鲜**（见 `FrameCache::refresh`）而不是跳过：
             // 跳过会让它变成"最久未用"，然后在被显示之前淘汰掉。
-            if self.cache.refresh(&key) {
+            if self.cache.refresh(&request.key) {
                 continue;
             }
             let resolved = resolver.resolve(&layer.asset_id)?;
-            let rgb = self.source.decode(&resolved, &key, key.source_micros)?;
+            let rgb = self.source.decode(&resolved, &request)?;
             self.cache.record_prewarm_decode();
             decoded = decoded.saturating_add(1);
-            let source_micros = key.source_micros;
+            let source_micros = request.key.source_micros;
             self.cache.insert(DecodedFrame {
-                key,
+                key: request.key,
                 source_micros,
+                frame_index: request.frame_index,
+                frame_start_micros: request.frame_start_micros,
                 rgb,
                 via: resolved.via,
             });
@@ -818,10 +1117,10 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// 确定性假解码源：像素由键推出（同一个键永远同一份字节），并记下真的解了几次。
+    /// 确定性假解码源：像素由**帧号**推出（同一帧永远同一份字节），并记下真的解了几帧。
     #[derive(Default)]
     struct FakeSource {
-        decodes: RefCell<Vec<FrameKey>>,
+        decodes: RefCell<Vec<FrameRequest>>,
         fail: Option<String>,
     }
 
@@ -829,17 +1128,16 @@ mod tests {
         fn decode(
             &self,
             _resolved: &ResolvedAsset,
-            key: &FrameKey,
-            _source_micros: i64,
+            request: &FrameRequest,
         ) -> Result<Vec<u8>, MediaError> {
-            self.decodes.borrow_mut().push(key.clone());
+            self.decodes.borrow_mut().push(request.clone());
             if let Some(asset_id) = self.fail.as_ref() {
                 return Err(MediaError::AssetUnresolved {
                     asset_id: asset_id.clone(),
                 });
             }
-            let seed = u8::try_from(key.source_micros.rem_euclid(251)).unwrap_or(0);
-            Ok(vec![seed; key.frame_bytes()])
+            let seed = u8::try_from(request.frame_index.rem_euclid(251)).unwrap_or(0);
+            Ok(vec![seed; request.key.frame_bytes()])
         }
     }
 
@@ -896,6 +1194,31 @@ mod tests {
             examined: 0,
             degraded: 0,
         }
+    }
+
+    /// 30fps（判据里最常用的源帧率）。
+    fn rate_30() -> Rational {
+        Rational::frames_per_second(30, 1).unwrap_or(Rational::ZERO)
+    }
+
+    /// 29.97fps：一帧 = `100100/3` 微秒（除不尽 —— 单位陷阱的常客）。
+    fn rate_2997() -> Rational {
+        Rational::frames_per_second(30_000, 1001).unwrap_or(Rational::ZERO)
+    }
+
+    /// 60fps（工程帧率，显示语义判据用它）。
+    fn rate_60() -> Rational {
+        Rational::frames_per_second(60, 1).unwrap_or(Rational::ZERO)
+    }
+
+    /// 判据用的解码器：30fps 源素材 `asset-1`。
+    fn decoder_with(
+        source: FakeSource,
+        width: u32,
+        height: u32,
+        cache_bytes: usize,
+    ) -> LayerDecoder<FakeSource> {
+        LayerDecoder::new(source, width, height, cache_bytes).with_rate("asset-1", rate_30())
     }
 
     /// argv：**顺序由函数保证**（`-ss` 在 `-i` 之前；输出选项在 `-i` 之后；输出目标是 `-`）。
@@ -957,6 +1280,210 @@ mod tests {
             frame_argv(Path::new("ffmpeg"), Path::new("a.mp4"), -1, 160, 90),
             Err(MediaError::InvalidMediaRequest { .. })
         ));
+    }
+
+    /// **取帧语义**：某一时刻属于哪一帧 = `floor(时刻 × 帧率 ÷ 1e6)`（与模型同一条式子）。
+    ///
+    /// 期望值全部手算（不是从实现倒推）：
+    /// - 30fps：一帧 = `1000000/30` 微秒 ⇒ 第 `k` 帧覆盖 `[k×33333.33…, (k+1)×33333.33…)`；
+    /// - 29.97fps：一帧 = `100100/3` 微秒，除不尽 ⇒ 第 1 帧起点 `33366.67` 微秒；
+    /// - 60fps 工程播 30fps 素材：第 1 帧（`50000/3 = 16666.67` 微秒）落在**第 0 帧**区间内。
+    #[test]
+    fn the_frame_index_mapping_is_floor_of_time_times_rate() {
+        let r30 = rate_30();
+        let r2997 = rate_2997();
+        let r60 = rate_60();
+
+        // 30fps：精确的帧起点落在自己那一帧上。
+        for (micros, expected) in [
+            (0i64, 0i64),
+            (33_333, 0), // 尚在 [0, 33333.33) 内（下取整也算得回来）
+            (33_334, 1), // 过了第 0 帧的终点
+            (100_000, 3),
+            (1_000_000, 30),
+        ] {
+            assert_eq!(
+                frame_index_at(r30, us(micros)).expect("换算"),
+                expected,
+                "30fps 下 {micros} 微秒"
+            );
+        }
+
+        // 29.97fps：帧起点是除不尽的分数 —— 用精确有理数算才是对的。
+        let frame_1_start = Rational::new(100_100, 3).expect("100100/3");
+        assert_eq!(
+            frame_index_at(r2997, frame_1_start).expect("换算"),
+            1,
+            "精确的帧起点必须落在自己那一帧"
+        );
+        assert_eq!(
+            frame_index_at(r2997, Rational::new(100_099, 3).expect("100099/3")).expect("换算"),
+            0,
+            "比帧起点早 1/3 微秒 ⇒ 仍在上一帧"
+        );
+        // **微秒下取整会掉回上一帧** —— 这就是帧号必须由精确有理数算、
+        // 并随 `FrameRequest` 一起传递、而不许从微秒倒推的原因。
+        let start_micros = frame_time_of_index(r2997, 1).expect("帧起点");
+        assert_eq!(start_micros, 33_366, "100100/3 微秒下取整");
+        assert_eq!(
+            frame_index_at(r2997, us(start_micros)).expect("换算"),
+            0,
+            "拿下取整后的微秒倒推会掉回第 0 帧（B-66 的同族陷阱）"
+        );
+
+        // 60fps 工程播 30fps 素材：工程帧 k 的源时刻是 **精确有理数** `k×50000/3` 微秒。
+        // 偶数 k 恰好落在源帧起点上，奇数 k 落在源帧区间**内部**（修之前这里会取到下一帧）。
+        for (k, micros, expected) in [
+            (0i64, Rational::ZERO, 0i64),
+            (1, Rational::new(50_000, 3).expect("50000/3"), 0),
+            (2, Rational::new(100_000, 3).expect("100000/3"), 1),
+            (3, Rational::new(150_000, 3).expect("150000/3"), 1),
+            (4, Rational::new(200_000, 3).expect("200000/3"), 2),
+        ] {
+            assert_eq!(
+                frame_index_at(r30, micros).expect("换算"),
+                expected,
+                "60fps 第 {k} 帧（{micros:?} 微秒）落在源素材的第 {expected} 帧"
+            );
+        }
+        // 60fps 的帧率自己也要能用：60fps 的第 1 帧起点是 `50000/3` 微秒 ⇒ 帧号 1。
+        assert_eq!(
+            frame_index_at(r60, Rational::new(50_000, 3).expect("50000/3")).expect("换算"),
+            1
+        );
+        assert_eq!(
+            frame_index_at(r60, Rational::new(100_000, 3).expect("100000/3")).expect("换算"),
+            2
+        );
+
+        // 退化输入：负时刻、负帧号、零帧率、溢出 ⇒ 全部显式失败。
+        assert!(matches!(
+            frame_index_at(r30, us(-1)),
+            Err(MediaError::InvalidMediaRequest { .. })
+        ));
+        assert!(matches!(
+            frame_time_of_index(r30, -1),
+            Err(MediaError::InvalidMediaRequest { .. })
+        ));
+        assert!(matches!(
+            frame_index_at(Rational::ZERO, us(0)),
+            Err(MediaError::InvalidMediaRequest { .. })
+        ));
+        assert!(
+            frame_index_at(
+                Rational::frames_per_second(i64::MAX, 1).unwrap_or(Rational::ZERO),
+                Rational::micros(i64::MAX)
+            )
+            .is_err(),
+            "溢出必须显式失败，不许回绕成一个看起来合法的帧号"
+        );
+    }
+
+    /// 帧起点：**该帧自己的区间里**、且相邻两帧起点严格递增（预算与 seek 都靠它）。
+    #[test]
+    fn frame_starts_are_inside_their_own_frame_and_strictly_increasing() {
+        for rate in [rate_30(), rate_2997(), rate_60()] {
+            let mut previous = -1i64;
+            for index in 0..40i64 {
+                let start = frame_time_of_index(rate, index).expect("帧起点");
+                assert!(start > previous, "{rate:?} 第 {index} 帧起点必须严格递增");
+                previous = start;
+                // 帧起点落在自己那一帧：用它自己（微秒）去问"这是第几帧"，
+                // 允许因为下取整掉回上一帧 1 次（29.97fps 就是这种情形），但绝不许更远。
+                let back = frame_index_at(rate, us(start)).expect("换算");
+                assert!(
+                    back == index || back == index - 1,
+                    "{rate:?} 第 {index} 帧起点 {start} 微秒问回来是第 {back} 帧（差超过 1 帧）"
+                );
+            }
+            // 第 0 帧的起点必须是 0（否则播放头一开始就会取到"负帧"）。
+            assert_eq!(frame_time_of_index(rate, 0).expect("第 0 帧起点"), 0);
+        }
+    }
+
+    /// **B-66 的修法在 L1 层面可见**：请求被换算成"帧号 + 帧起点"，而不是原样时刻。
+    ///
+    /// 一半的工程帧（60fps 的奇数帧）落在源帧区间内部 ⇒ 修之前 `-ss` 会给**下一帧**。
+    #[test]
+    fn a_request_carries_the_containing_frame_and_its_exact_start() {
+        let source = FakeSource::default();
+        let decoder = LayerDecoder::new(source, 4, 2, 1024)
+            .with_rate("asset-1", rate_30())
+            .with_rate("asset-60", rate_60());
+        // 30fps 素材：请求时刻在帧区间内部 ⇒ 仍然是**这一帧**。
+        let request = decoder.request("asset-1", us(310_000)).expect("请求");
+        assert_eq!(request.frame_index, 9, "310000 微秒仍在第 9 帧区间内");
+        assert_eq!(
+            request.frame_start_micros, 300_000,
+            "seek 必须打到第 9 帧起点"
+        );
+        assert_eq!(request.key.source_micros, 310_000, "缓存键保留请求来的时刻");
+
+        // 60fps 工程播 30fps 素材：奇数帧与偶数帧指向同一源帧。
+        let even = decoder.request("asset-1", us(33_333)).expect("请求");
+        let odd = decoder.request("asset-1", us(50_000)).expect("请求");
+        assert_eq!(even.frame_index, 0, "33333 微秒在第 0 帧内");
+        assert_eq!(odd.frame_index, 1, "50000 微秒恰好是第 1 帧起点");
+        assert_ne!(even.key, odd.key, "不同请求时刻是两个缓存身份");
+        assert_eq!(even.key.source_micros, 33_333);
+        assert_eq!(odd.key.source_micros, 50_000);
+
+        // 同一源帧区间内的两个时刻 ⇒ 同一个帧号与同一个帧起点（只是缓存身份不同）。
+        let inside_a = decoder.request("asset-1", us(300_001)).expect("请求");
+        let inside_b = decoder.request("asset-1", us(333_332)).expect("请求");
+        assert_eq!(inside_a.frame_index, inside_b.frame_index);
+        assert_eq!(
+            inside_a.frame_start_micros, inside_b.frame_start_micros,
+            "同一个源帧的 seek 时间码必须一致"
+        );
+
+        // `-ss` 用的时间码就是帧起点（不是请求时刻）—— 判据把这件事钉在 argv 上。
+        let argv = frame_argv(
+            Path::new("ffmpeg"),
+            Path::new("D:/media/a.mp4"),
+            request.frame_start_micros,
+            4,
+            2,
+        )
+        .expect("argv");
+        let text: Vec<String> = argv
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let seek = text.iter().position(|p| p == "-ss").expect("-ss");
+        assert_eq!(
+            text.get(seek + 1).map(String::as_str),
+            Some("00:00:00.300000"),
+            "seek 时间码必须是第 9 帧的起点，而不是 310000 微秒"
+        );
+    }
+
+    /// 没有登记源帧率 ⇒ **显式失败**（不许猜 25fps 那种"默认值"）。
+    #[test]
+    fn an_unknown_source_rate_is_explicit_instead_of_guessed() {
+        let source = FakeSource::default();
+        let mut decoder = LayerDecoder::new(source, 4, 2, 1024);
+        let resolver = FixedResolver {
+            via: ResolveVia::Proxy,
+            fail: false,
+        };
+        let err = decoder
+            .ensure("asset-1", us(0), &resolver)
+            .expect_err("没登记帧率必须报错");
+        assert!(
+            matches!(err, MediaError::SourceRateUnknown { .. }),
+            "取帧语义的前提是「源帧率是真的」，猜一个就会静默错位：{err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("asset-1"), "{text}");
+        assert!(text.contains("帧率"), "{text}");
+        // 帧率表本身：查不到就是查不到，`require` 与 `get` 一致。
+        assert!(decoder.rates().get("asset-1").is_none());
+        assert!(decoder.rates().require("asset-1").is_err());
+        let rates = SourceRates::new().with("asset-1", rate_30());
+        assert_eq!(rates.require("asset-1").expect("登记过"), rate_30());
+        assert_eq!(rates.len(), 1);
+        assert!(!rates.is_empty());
     }
 
     /// 解析：**代理优先**，没有代理退到原始素材，都没有则显式失败。
@@ -1025,7 +1552,7 @@ mod tests {
     #[test]
     fn requests_split_into_hits_and_misses_and_each_frame_decodes_once() {
         let source = FakeSource::default();
-        let mut decoder = LayerDecoder::new(source, 4, 2, 1024);
+        let mut decoder = decoder_with(source, 4, 2, 1024);
         let resolver = FixedResolver {
             via: ResolveVia::Proxy,
             fail: false,
@@ -1062,7 +1589,7 @@ mod tests {
     fn prewarming_turns_every_display_request_except_the_first_into_a_hit() {
         let source = FakeSource::default();
         // 容量足够放 4 帧（活动 1 + 提前 2 + 上一帧 1）；提前量 2 帧。
-        let mut decoder = LayerDecoder::new(source, 4, 2, 24 * 4);
+        let mut decoder = decoder_with(source, 4, 2, 24 * 4);
         let resolver = FixedResolver {
             via: ResolveVia::Original,
             fail: false,
@@ -1114,7 +1641,7 @@ mod tests {
     fn a_cache_smaller_than_the_prefetch_window_makes_prewarming_useless() {
         let source = FakeSource::default();
         // 只给 2 帧（要求是 4）：必然淘汰到"提前解好的那一帧"头上。
-        let mut decoder = LayerDecoder::new(source, 4, 2, 24 * 2);
+        let mut decoder = decoder_with(source, 4, 2, 24 * 2);
         let resolver = FixedResolver {
             via: ResolveVia::Proxy,
             fail: false,
@@ -1153,7 +1680,7 @@ mod tests {
     #[test]
     fn without_prewarming_every_display_request_is_a_miss() {
         let source = FakeSource::default();
-        let mut decoder = LayerDecoder::new(source, 4, 2, 24 * 8);
+        let mut decoder = decoder_with(source, 4, 2, 24 * 8);
         let resolver = FixedResolver {
             via: ResolveVia::Proxy,
             fail: false,
@@ -1175,7 +1702,7 @@ mod tests {
     fn eviction_is_by_least_recent_use_and_never_exceeds_capacity() {
         let source = FakeSource::default();
         // 容量 = 2 帧（每帧 24 字节）。
-        let mut decoder = LayerDecoder::new(source, 4, 2, 48);
+        let mut decoder = decoder_with(source, 4, 2, 48);
         let resolver = FixedResolver {
             via: ResolveVia::Proxy,
             fail: false,
@@ -1203,11 +1730,20 @@ mod tests {
     #[test]
     fn a_resolution_failure_is_explicit_and_does_not_poison_the_cache() {
         let source = FakeSource::default();
-        let mut decoder = LayerDecoder::new(source, 4, 2, 1024);
+        let mut decoder = decoder_with(source, 4, 2, 1024);
         let broken = FixedResolver {
             via: ResolveVia::Proxy,
             fail: true,
         };
+        let err = decoder
+            .ensure("asset-missing", us(0), &broken)
+            .expect_err("解析不出来必须报错");
+        assert!(
+            matches!(err, MediaError::SourceRateUnknown { .. }),
+            "同一条判据先撞上的是「没登记帧率」：{err:?}"
+        );
+        // 登记帧率之后，撞上的才是「解析不出本地文件」。
+        decoder.rates.set("asset-missing", rate_30());
         let err = decoder
             .ensure("asset-missing", us(0), &broken)
             .expect_err("解析不出来必须报错");
@@ -1250,7 +1786,7 @@ mod tests {
             ) {
                 let frame_bytes = (width as usize) * (height as usize) * 3;
                 let source = FakeSource::default();
-                let mut decoder = LayerDecoder::new(source, width, height, frame_bytes * capacity_frames);
+                let mut decoder = decoder_with(source, width, height, frame_bytes * capacity_frames);
                 let resolver = FixedResolver { via: ResolveVia::Proxy, fail: false };
 
                 for (kind, position) in &script {

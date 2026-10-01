@@ -25,9 +25,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use draftlink_media::{
-    plan_proxy, probe, AssetResolver, AssetVideoSpec, CacheFirstResolver, FfmpegFrameSource,
-    FrameSource, LayerDecoder, MediaError, ProjectVideoSpec, ProxyDecision, ProxyEncoding,
-    ProxyRunner, ResolveVia,
+    frame_index_at, frame_time_of_index, plan_proxy, probe, AssetResolver, AssetVideoSpec,
+    CacheFirstResolver, FfmpegFrameSource, FrameKey, FrameRequest, FrameSource, LayerDecoder,
+    MediaError, ProjectVideoSpec, ProxyDecision, ProxyEncoding, ProxyRunner, ResolveVia,
+    SourceRates,
 };
 use draftlink_model::{
     Anchor, Clip, DerivedSpan, FrameLayer, FramePlan, LayerId, PlaybackIndex, Project, Rational,
@@ -173,6 +174,55 @@ fn rate_60() -> Rational {
     Rational::frames_per_second(60, 1).unwrap_or(Rational::micros(16_667))
 }
 
+/// 夹具素材的源帧率（`make_clip` 用 `rate=30` 生成）。
+fn rate_30() -> Rational {
+    Rational::frames_per_second(30, 1).unwrap_or(Rational::micros(33_333))
+}
+
+/// 夹具的源帧率必须**探测得到**（30fps 的 `testsrc`）。
+///
+/// 刻意 `expect` 而不是退回一个写死的 30fps：取帧语义完全依赖源帧率是真的
+/// （B-66 的同族），"探测不出来"应当让判据**响亮失败**，而不是让判据继续跑在一个假设上
+/// （B-62 的教训：夹具的问题必须让判据红）。
+fn rates_of(asset: &Path, asset_id: &str) -> SourceRates {
+    let probed = probe(asset).expect("探测夹具素材");
+    SourceRates::from_probe(asset_id, &probed)
+        .expect("夹具自检：素材必须探测得出帧率（make_clip 用 rate=30 生成）")
+}
+
+/// 手工构造一次取帧请求（判据要绕开 `LayerDecoder` 直接问解码源时用它）。
+fn request_at(
+    asset_id: &str,
+    rate: Rational,
+    source_time: Rational,
+    width: u32,
+    height: u32,
+) -> FrameRequest {
+    let key = FrameKey::new(asset_id, source_time, width, height);
+    let index = frame_index_at(rate, source_time).expect("帧号");
+    let start = frame_time_of_index(rate, index).expect("帧起点");
+    FrameRequest::new(key, index, start)
+}
+
+/// 手工构造"第 `index` 帧"的请求：帧时刻用**精确有理数** `index × 一帧时长`。
+///
+/// 不用微秒倒推帧号是刻意的：29.97fps 这类帧率下，帧起点的微秒下取整会把帧号算回上一帧
+/// （见 `decode.rs` 的实测）。判据要的是"确定的那一帧"，因此帧号自己给。
+fn request_of_index(
+    asset_id: &str,
+    rate: Rational,
+    index: i64,
+    width: u32,
+    height: u32,
+) -> FrameRequest {
+    let start = frame_time_of_index(rate, index).expect("帧起点");
+    let exact = Rational::frame_duration(rate)
+        .and_then(|duration| duration.checked_mul(Rational::micros(index)))
+        .expect("精确帧起点");
+    let key = FrameKey::new(asset_id, exact, width, height);
+    FrameRequest::new(key, index, start)
+}
+
 fn project_spec_of(asset: &Path) -> Option<ProjectVideoSpec> {
     let probed = probe(asset).ok()?;
     let video = probed.video.as_ref()?;
@@ -213,7 +263,8 @@ fn a_planned_frame_decodes_to_exactly_the_requested_pixels() {
         64,
         36,
         8 * 64 * 36 * 3,
-    );
+    )
+    .with_rates(rates_of(&clip, "asset-clip"));
 
     let first = decoder
         .frame_owned(
@@ -229,6 +280,10 @@ fn a_planned_frame_decodes_to_exactly_the_requested_pixels() {
         first.source_micros,
         early.layers[0].source_time.to_micros_floor(),
         "记录的位置必须是归一化后的实际位置"
+    );
+    assert!(
+        first.frame_start_micros <= first.source_micros,
+        "帧起点不可能晚于请求时刻（它属于这一帧）"
     );
 
     let second = decoder
@@ -324,8 +379,11 @@ fn the_proxy_is_preferred_and_decoding_survives_the_original_disappearing() {
     assert_eq!(resolved.via, ResolveVia::Proxy);
     assert_eq!(resolved.path, proxy_path);
     let key = draftlink_media::FrameKey::new("asset-clip", us(500_000), 48, 36);
+    let request = request_at("asset-clip", rate_30(), us(500_000), 48, 36);
+    assert_eq!(request.key, key, "判据自检：键必须与手工构造的一致");
+    assert_eq!(request.frame_index, 15, "500000 微秒在 30fps 下是第 15 帧");
     let frame = source
-        .decode_frame(&resolved, &key, 500_000)
+        .decode_frame(&resolved, &request)
         .expect("从代理解码");
     assert_eq!(frame.len(), 48 * 36 * 3);
 
@@ -336,7 +394,8 @@ fn the_proxy_is_preferred_and_decoding_survives_the_original_disappearing() {
         48,
         36,
         8 * 48 * 36 * 3,
-    );
+    )
+    .with_rate("asset-clip", rate_30());
     let after = decoder
         .frame_owned("asset-clip", us(1_200_000), &resolver)
         .expect("原件不在也必须能解码（走的是代理）");
@@ -369,7 +428,8 @@ fn a_cache_hit_needs_no_source_file() {
         32,
         24,
         8 * 32 * 24 * 3,
-    );
+    )
+    .with_rates(rates_of(&clip, "asset-clip"));
     let first = decoder
         .frame_owned("asset-clip", us(400_000), &resolver)
         .expect("第一次解码");
@@ -408,7 +468,8 @@ fn prewarming_keeps_the_display_path_off_the_decoder_on_real_media() {
         32,
         24,
         4 * 32 * 24 * 3,
-    );
+    )
+    .with_rates(rates_of(&clip, "asset-clip"));
     for (position, current) in frames.iter().enumerate() {
         let ahead: Vec<FramePlan> = frames.iter().skip(position + 1).take(2).cloned().collect();
         decoder.prewarm_plans(&ahead, &resolver).expect("预取");
@@ -455,7 +516,8 @@ fn a_missing_ffmpeg_is_an_explicit_error_not_a_blank_frame() {
         32,
         24,
         1024 * 1024,
-    );
+    )
+    .with_rates(rates_of(&clip, "asset-clip"));
     let err = decoder
         .frame_owned("asset-clip", us(100_000), &resolver)
         .expect_err("缺 ffmpeg 必须显式失败");
@@ -488,7 +550,8 @@ fn a_cache_hit_is_orders_of_magnitude_cheaper_than_decoding() {
         64,
         36,
         16 * 64 * 36 * 3,
-    );
+    )
+    .with_rates(rates_of(&clip, "asset-clip"));
     // 现解一次（计时）。
     let started = std::time::Instant::now();
     decoder
@@ -547,7 +610,129 @@ fn plan_for(at: Rational, layers: Vec<FrameLayer>) -> FramePlan {
 fn decode_via_trait<S: FrameSource>(
     source: &S,
     resolved: &draftlink_media::ResolvedAsset,
-    key: &draftlink_media::FrameKey,
+    request: &FrameRequest,
 ) -> Result<Vec<u8>, MediaError> {
-    source.decode(resolved, key, key.source_micros)
+    source.decode(resolved, request)
+}
+
+/// 两帧之间有多少字节不同（判据的失败信息不该把几 MB 像素倒出来 —— 那会把真正的
+/// 结论淹掉；这条教训来自本轮第一次证伪实验，见 B-66）。
+fn count_differing(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right.iter())
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+/// **B-66 回归判据（真链路）**：60fps 工程播 30fps 素材时，
+/// **奇数工程帧必须仍然是"包含它的那一帧"**，而不是下一帧。
+///
+/// # 这条判据为什么必须存在
+///
+/// 修之前解码路径把请求时刻直接交给 `ffmpeg -ss`，而 `-ss` 的语义是"对齐到最近的流时间刻度，
+/// 再取第一个 pts ≥ 它的帧" ⇒ 只要请求落在帧区间**内部**（不是恰好帧起点），拿到的就是
+/// **下一帧**。实况（本轮开工前用真 ffmpeg 量出来的原始记录）：
+///
+/// ```text
+/// t=310000 微秒（30fps 第 9 帧区间内部）  -> 第 10 帧
+/// t=999999 微秒（第 29 帧区间内部）        -> 第 30 帧
+/// t=3966666 微秒（第 118 帧区间内部）      -> 第 119 帧
+/// t=300000 / 1000000 / 2000000（恰在帧起点）-> 对（所以过去的判据没发现它）
+/// ```
+///
+/// 60fps 工程的**奇数**帧源时刻恰好落在 30fps 帧区间的内部（例如第 1 帧 = `50000/3`
+/// 微秒），因此"每隔一帧取错一帧"是**持续性**的，不是边缘情形。
+///
+/// # 期望值从哪来（不依赖实现）
+///
+/// 30fps 素材 + 60fps 工程 ⇒ **每个源帧应当被显示两次**。因此：
+/// ① 奇数工程帧的像素必须与**前一个**偶数工程帧**逐字节相同**；
+/// ② 而且必须与"真正的下一源帧"**不同**（否则说明它取的就是下一帧 —— 正是要排除的形态）。
+#[test]
+fn odd_project_frames_show_the_containing_source_frame_not_the_next_one() {
+    let Some(tools) = tools_or_skip("取帧语义：奇数工程帧必须是包含它的那一源帧")
+    else {
+        return;
+    };
+    let dir = temp_dir("frame-semantics");
+    let Some(clip) = make_clip(&tools, &dir, "clip.mp4", 2) else {
+        return;
+    };
+    let timeline = timeline_with_one_clip("asset-clip", 2_000_000);
+    let index = PlaybackIndex::build(&timeline);
+    let source_rate = rate_30();
+    let resolver = CacheFirstResolver::empty().with_original("asset-clip", &clip);
+    let decoder_source = FfmpegFrameSource::with_ffmpeg(&tools.ffmpeg, 64, 36);
+    let resolved = resolver.resolve("asset-clip").expect("解析");
+    let mut decoder = LayerDecoder::new(
+        FfmpegFrameSource::with_ffmpeg(&tools.ffmpeg, 64, 36),
+        64,
+        36,
+        8 * 64 * 36 * 3,
+    )
+    .with_rates(rates_of(&clip, "asset-clip"));
+
+    let mut previous: Option<draftlink_media::DecodedFrame> = None;
+    for project_frame in 0..8i64 {
+        let plan = index
+            .plan_at_frame(project_frame, rate_60())
+            .expect("工程帧计划");
+        let layer = plan.layers.first().expect("一层");
+        let decoded = decoder
+            .frame_owned(&layer.asset_id, layer.source_time, &resolver)
+            .expect("解码");
+        // ① 帧号必须是 `floor(时刻 × 源帧率 ÷ 1e6)`：60fps 的第 k 帧 ⇒ 源第 k/2 帧。
+        assert_eq!(
+            decoded.frame_index,
+            project_frame / 2,
+            "工程第 {project_frame} 帧必须是源素材第 {} 帧（实际帧起点 {} 微秒）",
+            project_frame / 2,
+            decoded.frame_start_micros
+        );
+        assert_eq!(
+            decoded.frame_start_micros,
+            frame_time_of_index(source_rate, project_frame / 2).expect("帧起点"),
+            "seek 必须打到那一帧的起点"
+        );
+        if project_frame % 2 == 1 {
+            // ② 与前一个工程帧**逐字节相同**（同一个源帧被显示两次）。
+            let even = previous.as_ref().expect("奇数帧之前一定有偶数帧");
+            let differing = count_differing(&decoded.rgb, &even.rgb);
+            assert_eq!(
+                differing, 0,
+                "工程第 {project_frame} 帧与第 {} 帧必须是同一个源帧（30fps 素材每帧显示两次），实测有 {differing} 字节不同",
+                project_frame - 1
+            );
+            assert_eq!(decoded.frame_index, even.frame_index);
+            // ③ 而且**不是**下一源帧（修之前它恰好就是下一帧）。
+            let next_index = decoded.frame_index + 1;
+            let next_request = request_of_index("asset-clip", source_rate, next_index, 64, 36);
+            assert_eq!(next_request.frame_index, next_index, "判据自检");
+            let next_rgb = decoder_source
+                .decode_frame(&resolved, &next_request)
+                .expect("解下一帧（判据的对照）");
+            let versus_next = count_differing(&decoded.rgb, &next_rgb);
+            assert!(
+                versus_next > 0,
+                "工程第 {project_frame} 帧取到的是**下一源帧**（第 {next_index} 帧）—— 这正是 B-66 的形态"
+            );
+            println!(
+                "实况：工程第 {project_frame} 帧 == 工程第 {} 帧（同一源帧，差 0 字节）· 与下一源帧（第 {next_index} 帧）差 {versus_next} 字节",
+                project_frame - 1
+            );
+        }
+        previous = Some(decoded);
+    }
+    // 会计：8 个工程帧、8 个不同请求位置（键）各解一次 —— 同一个源帧的两个工程帧是两个键。
+    let stats = decoder.stats();
+    println!(
+        "实况：60fps 工程播 30fps 素材 · 8 个工程帧的源帧号 0,0,1,1,2,2,3,3 · 请求 {} · 现解 {} · 每一帧的 seek 时间码都是该帧起点",
+        stats.requests, stats.decodes
+    );
+    assert_eq!(stats.requests, 8);
+    assert_eq!(
+        stats.decodes, 8,
+        "8 个请求位置各自解一次（缓存键是请求身份）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

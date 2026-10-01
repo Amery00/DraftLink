@@ -11,8 +11,10 @@
 //! | **音频波形峰值**（定点聚合 + 内容寻址缓存，B2/IT8） | **真实实现**（真调 ffmpeg 解码；无音轨 ⇒ 显式 `NoAudioStream`，**不画零线**） | WS3-02 |
 //! | **缩略图**（有理数取帧 + PNG 结构/尺寸校验 + 内容寻址缓存，B2/IT8） | **真实实现**（真调 ffmpeg 抽帧；尺寸不符 ⇒ 显式失败） | WS3-02 |
 //! | **按播放计划驱动解码**（本地优先解析 + 有界帧缓存 + 解码提前量，B2/IT9） | **真实实现**（真调 ffmpeg 解出 `RGB24`；命中不碰素材） | WS3-03 |
+//! | **取帧语义**（某一时刻属于哪一帧 = `floor(时刻 × 帧率 ÷ 1e6)`，与模型同一条式子；B2/IT11） | **真实实现**（B-66 修复：`-ss` 打到**帧起点**，不再取到下一帧；没登记源帧率 ⇒ 显式失败） | WS3-03 |
+//! | **常驻解码器**（一个素材一个长驻进程 + 环形缓冲回看 + 超环才重启，B2/IT11） | **真实实现**（实测 0.97 ms/帧 vs 每帧起进程 88.66 ms；预算 16.6 ms/帧） | WS3-03 |
 //! | **远端素材按需取用**（HTTP `Range` + 本地稀疏缓存 + 首帧前缀预算，B2/IT10） | **真实实现**（`std::net` 写的 HTTP/1.1，不引新依赖；服务端不支持 `Range` ⇒ 显式失败） | WS3-04 |
-//! | **服务端按需渲染 / 合成 / 上屏 / 常驻解码器**（60fps 与"首帧"的另外半边） | **未做**，登记在 `docs/process/known-gaps.md` 的 G-74 ③ 与 G-76 | WS3-03/04 |
+//! | **服务端按需渲染 / 合成 / 上屏**（60fps 与"首帧"的另外半边） | **未做**，登记在 `docs/process/known-gaps.md` 的 G-74 ③ 与 G-76 ②⑤ | WS3-03/04 |
 //!
 //! # 三条纪律
 //! 1. **时间量禁止浮点**：ffprobe 的 `"12.345000"` 解析成精确有理数，帧率 `30000/1001` 原样保留。
@@ -48,6 +50,7 @@ pub mod probe;
 pub mod proxy_plan;
 pub mod proxy_run;
 pub mod remote;
+pub mod resident;
 pub mod thumbnail;
 pub mod waveform;
 
@@ -56,8 +59,9 @@ pub use content_hash::{
     ContentHash, ASSET_ID_SCHEME, HASH_ALGORITHM, HASH_CHUNK_BYTES,
 };
 pub use decode::{
-    frame_argv, AssetResolver, CacheFirstResolver, DecodeStats, DecodedFrame, FfmpegFrameSource,
-    FrameCache, FrameKey, FrameSource, LayerDecoder, ResolveVia, ResolvedAsset,
+    frame_argv, frame_index_at, frame_time_of_index, AssetResolver, CacheFirstResolver,
+    DecodeStats, DecodedFrame, FfmpegFrameSource, FrameCache, FrameKey, FrameRequest, FrameSource,
+    LayerDecoder, ResolveVia, ResolvedAsset, SourceRates,
 };
 pub use error::MediaError;
 pub use probe::{
@@ -76,6 +80,10 @@ pub use proxy_run::{
 pub use remote::{
     build_range_request, parse_range_response, HttpRangeClient, RangeCache, RangeFetcher,
     RangeResponse, RangeSet, RemoteAssetResolver, DEFAULT_RANGE_TIMEOUT,
+};
+pub use resident::{
+    resident_argv, FfmpegResident, ResidentCursor, ResidentFrameSource, ResidentPool, ResidentSpec,
+    ResidentStats, ResidentStream, DEFAULT_RING_BYTES, DEFAULT_RING_FRAMES,
 };
 pub use thumbnail::{
     micros_to_timestamp, parse_timestamp, png_dimensions, render_thumbnail, thumbnail_argv,
