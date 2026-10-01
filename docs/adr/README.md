@@ -113,6 +113,7 @@ docs/adr/NNNN-<kebab-case-短标题>.md
 | [0005](0005-ordered-containers-only.md) | 状态容器一律用 BTreeMap / BTreeSet，禁止 HashMap / HashSet | accepted | 阶段 0 |
 | [0006](0006-rational-time-no-float.md) | 时间量用有理数，全项目禁止浮点时间运算 | accepted | 阶段 0 |
 | [0007](0007-rust-toolchain-1-98-for-edition2024.md) | Rust 工具链从 1.83.0 提到 1.98.1（依赖图已要求 edition2024） | accepted | 2026-09-25 |
+| [0008](0008-version-source-changes-need-an-adr-or-a-chg.md) | 版本真源的变更：工具链段走 ADR，契约版本段走 CHG（并引用本 ADR 作门禁证据） | accepted | 2026-10-01 |
 
 > 新增 ADR 时必须同步更新本表，否则视为 PR 不完整。
 >

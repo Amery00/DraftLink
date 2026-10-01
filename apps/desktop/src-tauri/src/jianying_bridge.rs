@@ -577,8 +577,17 @@ pub fn migration_to_json(list: &draftlink_jianying::MigrationList) -> Json {
             Json::Array(
                 list.pending_effect_intents
                     .iter()
-                    .cloned()
-                    .map(Json::str)
+                    .map(|change| {
+                        Json::object(vec![
+                            ("intent_id", Json::str(change.intent_id.clone())),
+                            ("kind", Json::str(change.kind.clone())),
+                            (
+                                "action",
+                                Json::str(change.kind_of_change.label_zh().to_string()),
+                            ),
+                            ("detail", Json::str(change.detail.clone())),
+                        ])
+                    })
                     .collect(),
             ),
         ),

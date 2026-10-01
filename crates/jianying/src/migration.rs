@@ -27,9 +27,10 @@
 //!
 //! # 诚实边界（写给下一个改这里的人）
 //!
-//! - **"需重做的效果意图"这一列今天恒为空**（[`MigrationList::pending_effect_intents`]）：
-//!   效果意图（Effect Intent）在**模型契约里还不存在**（WS4-03 未落地，且它是一次契约变更），
-//!   因此本模块**不能**凭空列出意图 —— 留着一列空着、并在文档里写明，比"列个空清单说迁移完了"诚实；
+//! - **"需重做的效果意图"这一列已经会列出来了**（WS4-03 / CHG-2026-006 落地后）：
+//!   新增的要做、删除的**要人工决定是否撤**（剪映里可能已经做过了）、变了的要核对位置 ——
+//!   三种各自的动作用 [`IntentChangeKind::label_zh`] 写清。**注意**：这一列描述的是
+//!   **结构上的差异**，"剪映里到底做过哪些效果"仍然只有人知道；
 //! - **剪映侧到底做了哪些效果，我们不知道**：清单只能基于**结构**的差异。哪条差异会导致剪映里
 //!   哪个效果失效，需要**人**判断（这正是"人工迁移清单"这五个字的含义）；
 //! - **不比较素材内容**：素材换了（同一个 `asset_id` 不可能变；换了就是新 `asset_id`）在这里
@@ -135,6 +136,44 @@ pub struct AffectedDelivery {
     pub delivered: Option<crate::pairing::DeliveredFile>,
 }
 
+/// 一条受影响的效果意图（WS4-03 落地后这一列不再为空 —— 见 G-82）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentChange {
+    /// 意图 id。
+    pub intent_id: String,
+    /// 种类（开放集合，原样）。
+    pub kind: String,
+    /// 说明。
+    pub label: String,
+    /// 变化类型。
+    pub kind_of_change: IntentChangeKind,
+    /// 中文说明（这条意图在剪映里要不要重做）。
+    pub detail: String,
+}
+
+/// 效果意图的变化类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum IntentChangeKind {
+    /// 新增：剪映里还没做过 ⇒ 要新做。
+    Added,
+    /// 删除：剪映里可能已经做过了 ⇒ 需要**人工决定**是否撤掉。
+    Removed,
+    /// 位置/跨度/说明变了：剪映里做过的效果位置可能已经不对 ⇒ 要核对。
+    Moved,
+}
+
+impl IntentChangeKind {
+    /// 中文名。
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Added => "新增意图（剪映里还没做）",
+            Self::Removed => "意图已删除（剪映里可能做过 —— 请人工决定是否撤掉）",
+            Self::Moved => "意图变了（位置/跨度/说明）—— 剪映里做过的要核对",
+        }
+    }
+}
+
 /// 人工迁移清单。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationList {
@@ -152,8 +191,9 @@ pub struct MigrationList {
     pub notices: Vec<String>,
     /// **受影响的已交付记录**：由调用方从配对表填（纯结构比较看不到账本）。
     pub affected_deliveries: Vec<AffectedDelivery>,
-    /// **需重做的效果意图**：今天恒为空（效果意图还没有模型契约，见模块文档与 WS4-03）。
-    pub pending_effect_intents: Vec<String>,
+    /// **需重做的效果意图**（WS4-03 / CHG-2026-006 落地后**真的会列出来**）：
+    /// 新增的要做、删除的要人工决定是否撤、变了的要核对 —— 三种都写清理由。
+    pub pending_effect_intents: Vec<IntentChange>,
 }
 
 impl MigrationList {
@@ -226,7 +266,18 @@ pub fn plan_migration(old: &Timeline, new: &Timeline) -> MigrationList {
     });
 
     let track_shifts = ripple_shifts(&before, &after, new);
-    let notices = build_notices(&changes, &track_shifts);
+    let pending_effect_intents = intent_changes(old, new);
+    let mut notices = build_notices(&changes, &track_shifts);
+    if !pending_effect_intents.is_empty() && !notices.is_empty() {
+        notices.push(format!(
+            "效果意图有 {} 条要处理（新增 {} / 删除 {} / 变更 {}）—— 剪映里做过的效果**不会自动迁移**，\
+             请逐条核对。",
+            pending_effect_intents.len(),
+            count_intent_kind(&pending_effect_intents, IntentChangeKind::Added),
+            count_intent_kind(&pending_effect_intents, IntentChangeKind::Removed),
+            count_intent_kind(&pending_effect_intents, IntentChangeKind::Moved)
+        ));
+    }
     MigrationList {
         from_ops_included: None,
         from_fingerprint: old.state_fingerprint(),
@@ -236,9 +287,87 @@ pub fn plan_migration(old: &Timeline, new: &Timeline) -> MigrationList {
         notices,
         // 账本里的事实（哪些草稿/成片交付过）由**调用方**填 —— 纯结构比较看不到日志。
         affected_deliveries: Vec::new(),
-        // 效果意图还没有模型契约 ⇒ 不能凭空列（见模块文档）。
-        pending_effect_intents: Vec::new(),
+        pending_effect_intents,
     }
+}
+
+/// 两份结构之间的**效果意图差异**（WS4-03 落地后的那一列）。
+///
+/// 三种变化各自对应一句"要做什么"（[`IntentChangeKind::label_zh`]），因为对效果师来说
+/// 它们的**动作不同**：新增的要新做、删除的要人工决定是否撤、变了的要核对位置。
+///
+/// 顺序确定：按 id 字典序（同一对输入永远同一份清单）。
+fn intent_changes(old: &Timeline, new: &Timeline) -> Vec<IntentChange> {
+    let ids: BTreeSet<&String> = old
+        .effect_intents
+        .keys()
+        .chain(new.effect_intents.keys())
+        .collect();
+    let mut out = Vec::new();
+    for intent_id in ids {
+        let before = old.effect_intents.get(intent_id);
+        let after = new.effect_intents.get(intent_id);
+        let (kind_of_change, detail) = match (before, after) {
+            (None, Some(intent)) => (
+                IntentChangeKind::Added,
+                format!(
+                    "新增：{}（位置 {} 微秒）—— 剪映里还没做",
+                    intent.kind,
+                    intent.at.to_micros_floor()
+                ),
+            ),
+            (Some(intent), None) => (
+                IntentChangeKind::Removed,
+                format!(
+                    "已删除：{}（原来在 {} 微秒）—— 剪映里可能已经做过了，请人工决定是否撤掉",
+                    intent.kind,
+                    intent.at.to_micros_floor()
+                ),
+            ),
+            (Some(before), Some(after)) => {
+                let mut what: Vec<String> = Vec::new();
+                if before.at != after.at || before.duration != after.duration {
+                    what.push(format!(
+                        "位置 {} → {} 微秒、跨度 {} → {} 微秒",
+                        before.at.to_micros_floor(),
+                        after.at.to_micros_floor(),
+                        before.duration.to_micros_floor(),
+                        after.duration.to_micros_floor()
+                    ));
+                }
+                if before.kind != after.kind {
+                    what.push(format!("种类 {} → {}", before.kind, after.kind));
+                }
+                if before.label != after.label {
+                    what.push(format!("说明「{}」→「{}」", before.label, after.label));
+                }
+                if what.is_empty() {
+                    continue;
+                }
+                (
+                    IntentChangeKind::Moved,
+                    format!("变更：{}", what.join("；")),
+                )
+            }
+            (None, None) => continue,
+        };
+        let intent = after.or(before);
+        out.push(IntentChange {
+            intent_id: intent_id.clone(),
+            kind: intent.map(|value| value.kind.clone()).unwrap_or_default(),
+            label: intent.map(|value| value.label.clone()).unwrap_or_default(),
+            kind_of_change,
+            detail,
+        });
+    }
+    out
+}
+
+fn count_intent_kind(changes: &[IntentChange], kind: IntentChangeKind) -> usize {
+    changes
+        .iter()
+        .filter(|change| change.kind_of_change == kind)
+        .count()
 }
 
 /// 把一份结构里的片段拍成快照（**位置取派生结果**，跳过已删除的片段）。
@@ -790,6 +919,99 @@ mod tests {
             "第二段跟着前移，说明里应当写出来：{:?}",
             list.changes
         );
+    }
+
+    /// **效果意图那一列真的会列出来**（WS4-03 落地后；三种变化各有各的动作）。
+    #[test]
+    fn intent_changes_are_listed_with_the_action_for_each() {
+        let old = in_order(vec![clip("c1", "track-seq", 0, 1_000_000)]);
+        let mut new = old.clone();
+        // 新增一条、删掉另一条、改第三条（位置变了）。
+        let kept = draftlink_model::EffectIntent {
+            intent_id: "keep".to_string(),
+            kind: "卡点转场".to_string(),
+            label: "转场".to_string(),
+            at: Rational::micros(0),
+            duration: Rational::ZERO,
+            track_id: None,
+            last_write: None,
+        };
+        new.effect_intents.insert("added".to_string(), {
+            let mut intent = kept.clone();
+            intent.intent_id = "added".to_string();
+            intent.at = Rational::micros(500_000);
+            intent
+        });
+        new.effect_intents.insert("keep".to_string(), {
+            let mut intent = kept.clone();
+            intent.at = Rational::micros(800_000);
+            intent
+        });
+        let mut old_with_intents = old.clone();
+        old_with_intents
+            .effect_intents
+            .insert("keep".to_string(), kept);
+        old_with_intents.effect_intents.insert("gone".to_string(), {
+            let mut intent = draftlink_model::EffectIntent {
+                intent_id: "gone".to_string(),
+                kind: "贴纸跟随".to_string(),
+                label: String::new(),
+                at: Rational::micros(1_000_000),
+                duration: Rational::ZERO,
+                track_id: None,
+                last_write: None,
+            };
+            intent.at = Rational::micros(1_000_000);
+            intent
+        });
+
+        let list = plan_migration(&old_with_intents, &new);
+        assert_eq!(
+            list.pending_effect_intents.len(),
+            3,
+            "新增/删除/变更各一条：{:?}",
+            list.pending_effect_intents
+        );
+        let by_id = |id: &str| {
+            list.pending_effect_intents
+                .iter()
+                .find(|change| change.intent_id == id)
+                .unwrap_or_else(|| {
+                    unreachable!("{id} 必须在清单里：{:?}", list.pending_effect_intents)
+                })
+        };
+        assert_eq!(by_id("added").kind_of_change, IntentChangeKind::Added);
+        assert_eq!(by_id("gone").kind_of_change, IntentChangeKind::Removed);
+        assert_eq!(by_id("keep").kind_of_change, IntentChangeKind::Moved);
+        assert!(
+            by_id("keep").detail.contains("位置 0 → 800000 微秒"),
+            "变更必须说清差在哪：{}",
+            by_id("keep").detail
+        );
+        assert!(
+            by_id("gone").detail.contains("人工决定"),
+            "删除必须说清要人工决定（剪映里可能做过了）：{}",
+            by_id("gone").detail
+        );
+        assert!(
+            list.notices
+                .iter()
+                .any(|notice| notice.contains("效果意图有 3 条要处理")),
+            "提示里要给出条数与分类：{:?}",
+            list.notices
+        );
+        // 顺序确定：按 id 字典序（added / gone / keep）。
+        assert_eq!(
+            list.pending_effect_intents
+                .iter()
+                .map(|change| change.intent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["added", "gone", "keep"]
+        );
+        // 没有意图差异时这一列是空的（"没有"与"没算"必须能区分）。
+        assert!(plan_migration(&old_with_intents, &old_with_intents)
+            .pending_effect_intents
+            .is_empty());
     }
 
     /// **L2 属性**：分类既要"报了就真"（可靠），也要"真了就报"（完整），而且完全确定。

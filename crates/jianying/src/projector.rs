@@ -452,32 +452,8 @@ pub fn project(
     }
 
     // ---- 2. 工程级设置 ----
-    //
-    // ---- 2.0 效果意图：**今天不投影，但绝不允许静默丢弃** ----
-    //
-    // 效果意图（WS4-03 / CHG-2026-006）已经是**结构的一部分**（在内核里、在指纹里、
-    // 在快照里），但"把它变成剪映草稿里的占位片段 + 片段名说明"这一步**还没做**。
-    // 因此这里产出一条**可见**提示，而不是安静地把它们丢掉 ——
-    // 用户标注了"这里要一个卡点转场"，导出后草稿里没有它，他必须能看出来，
-    // 而不是在剪映里发现少了一条说明（那种"静默丢内容"正是本仓库最忌讳的失败形态）。
-    //
-    // 每一条意图都点名（种类 + 位置），因为"有几条没投影"与"是哪几条"是两件事。
-    for intent in timeline.effect_intents.values() {
-        notices.push(ProjectionNotice {
-            rule: "effect_intent_not_projected".to_string(),
-            message_zh: format!(
-                "效果意图「{}」（{}，位置 {} 微秒）**未投影到草稿**：占位片段与说明这一步还没实现（WS4-03）。\
-                 它在结构里、在冻结点里都在，但这个草稿里没有它 —— 请人工记下这一条。",
-                intent.kind,
-                if intent.label.is_empty() {
-                    "无说明"
-                } else {
-                    intent.label.as_str()
-                },
-                intent.at.to_micros_floor()
-            ),
-        });
-    }
+    // （效果意图的占位片段在**轨道循环之后**追加，见下面的"---- 4b ----"：
+    //  它们要排在所有真实轨道之后，才不会改动真实片段的 render_index。）
     if timeline.project.frame_rate.is_non_positive() {
         return Err(ProjectionError::Invalid {
             detail: format!(
@@ -726,6 +702,121 @@ pub fn project(
         });
     }
 
+    // ---- 4b. 效果意图 → **占位片段 + 片段名说明**（WS4-03） ----
+    //
+    // 设计条目（手册 §5-3）："模型里的 Effect Intent 在草稿中表现为**带标记的占位片段 +
+    // 片段名说明**，效果师照做不迷路。"
+    //
+    // 四条实现决定，逐条讲理由：
+    //
+    // 1. **放在一条追加在最后的新轨道上**（`effect-intent`，video 类型）：真实轨道的
+    //    `render_index` 与段序因此**一个都不变** —— 占位片段是"附注"，不该改动正片。
+    // 2. **时间取模型给的 `at`/`duration`，不派生**：意图的位置是**时间**（不是顺序），
+    //    它自带位置 ⇒ 这正是它不参与序列轨道定序的原因（也不需要 `derive_track`）。
+    // 3. **片段名（`material_name`）承载说明**：剪映在片段上显示的就是素材名，因此
+    //    "说明"放在那里效果师才看得见。名字里带**种类 + 人写的说明 + 时间点**，
+    //    而且**从不认识的种类照原话写**（开放集合，见 `EffectIntent` 的文档）。
+    // 4. **时刻型意图（duration = 0）补到 1 帧**：零长度的片段在剪映里**看不见**，
+    //    而"这里需要一个效果"这样的意图恰恰是时刻型的。补长度是**投影侧的可视化决定**
+    //    （模型里它仍然是 0），因此它有一条可见记录（不是静默改写）。
+    let mut placeholder_count = 0_usize;
+    let mut extended_moments = 0_usize;
+    if !timeline.effect_intents.is_empty() {
+        // 一帧多长由内核给（帧率是工程设置 ⇒ 一帧的时长是它的纯函数）。
+        // `frame_duration` 对非正帧率返回 `None`，而上面已经挡过非正帧率 ⇒ 这里退回 1 微秒。
+        let one_frame_micros = draftlink_model::frame_duration(timeline.project.frame_rate)
+            .map(|frame| rational_to_micros(frame).map(|value| value.micros))
+            .transpose()?
+            .unwrap_or(1)
+            .max(1);
+        // 顺序确定：先按位置，再按 id（同一位置的两条意图也要有稳定顺序）。
+        let mut ordered: Vec<&draftlink_model::EffectIntent> =
+            timeline.effect_intents.values().collect();
+        ordered.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.intent_id.cmp(&b.intent_id)));
+
+        let mut segments: Vec<DraftSegment> = Vec::new();
+        for (position, intent) in ordered.iter().enumerate() {
+            let start = rational_to_micros(intent.at)?.micros;
+            let mut duration = rational_to_micros(intent.duration)?.micros;
+            if duration == 0 {
+                duration = one_frame_micros;
+                extended_moments = extended_moments.saturating_add(1);
+            }
+            // 占位素材：**空路径** + 名字里写明这是效果意图。
+            // 为什么用 video 素材而不是自造一个 text 素材：剪映的文本素材形状属于
+            // **未校正的私有格式**（VS-05/G-47），凭空写一个"看起来像文本素材"的东西
+            // 正是"猜私有格式"；而 video 素材是我们已经在用的字段子集，
+            // 配合 `is_placeholder = true` 表达"这里是个占位"。
+            let asset_key = format!("effect-intent:{}", intent.intent_id);
+            let material_id = deterministic_uuid("video-material", &asset_key);
+            videos
+                .entry(asset_key.clone())
+                .or_insert_with(|| VideoMaterial {
+                    id: material_id.clone(),
+                    material_name: placeholder_name(intent),
+                    path: String::new(),
+                    duration,
+                    width: timeline.project.resolution_width,
+                    height: timeline.project.resolution_height,
+                    has_audio: false,
+                    kind: "video".to_string(),
+                    material_id: asset_key,
+                });
+            segments.push(DraftSegment {
+                id: deterministic_uuid(
+                    "segment",
+                    &format!(
+                        "{}|effect-intent|{}",
+                        timeline.project.project_id, intent.intent_id
+                    ),
+                ),
+                material_id,
+                source_timerange: None,
+                target_timerange: TimeRange { start, duration },
+                render_index: i32::try_from(position).unwrap_or(i32::MAX),
+                // 追加轨道的层序 = 现有轨道数 + 1（不占用任何真实轨道的层序）。
+                track_render_index: u32::try_from(timeline.tracks.len()).unwrap_or(u32::MAX) + 1,
+                speed: decimal_number("1.0").unwrap_or_else(|| integer_number(1)),
+                volume: decimal_number("1.0").unwrap_or_else(|| integer_number(1)),
+                visible: true,
+                clip: identity_transform(),
+                extra_material_refs: Vec::new(),
+                common_keyframes: Vec::new(),
+                keyframe_refs: Vec::new(),
+                uniform_scale: UniformScale {
+                    on: true,
+                    value: decimal_number("1.0").unwrap_or_else(|| integer_number(1)),
+                },
+                // **这就是"带标记"**：剪映草稿里这一段自报是占位片段。
+                is_placeholder: true,
+                template_scene: "default".to_string(),
+                track_attribute: 0,
+                reverse: false,
+                intensifies_audio: false,
+                group_id: String::new(),
+                hdr_settings: HdrSettings {
+                    mode: 1,
+                    nits: integer_number(1000),
+                    intensity: decimal_number("1.0").unwrap_or_else(|| integer_number(1)),
+                },
+            });
+            total_micros = total_micros.max(start.saturating_add(duration));
+            placeholder_count = placeholder_count.saturating_add(1);
+        }
+        tracks.push(DraftTrack {
+            id: deterministic_uuid(
+                "track",
+                &format!("{}|effect-intent", timeline.project.project_id),
+            ),
+            kind: "video".to_string(),
+            attribute: 0,
+            flag: 0,
+            is_default_name: false,
+            name: "效果意图（占位）".to_string(),
+            segments,
+        });
+    }
+
     // 素材时长以 source_out 的最大值为准（写入时统一修正，保持一次遍历的确定性）。
     for (asset_id, out_micros) in &max_source_out {
         if let Some(material) = videos.get_mut(asset_id) {
@@ -737,6 +828,23 @@ pub fn project(
     }
 
     // ---- 5. 可见化提示 ----
+    if placeholder_count > 0 {
+        notices.push(ProjectionNotice {
+            rule: "effect_intent_placeholders".to_string(),
+            message_zh: format!(
+                "{placeholder_count} 条效果意图已投影为**占位片段 + 片段名说明**（轨道「效果意图（占位）」）—— \
+                 效果师照片段名做即可。{}",
+                if extended_moments > 0 {
+                    format!(
+                        "其中 {extended_moments} 条是时刻型（跨度 0），已补到 1 帧的可视长度\
+                         （模型里它们仍然是 0 长度：补长度只是投影侧的可视化决定）。"
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        });
+    }
     if inexact_micros > 0 {
         notices.push(ProjectionNotice {
             rule: "micros_rounded".to_string(),
@@ -821,6 +929,36 @@ pub fn project(
 }
 
 /// 恒等画面变换（阶段 0 不做缩放/位移：任何变换都会改变画面，必须由用户显式设置）。
+/// **占位片段的"片段名"**（效果师在剪映里看到的那一行字）。
+///
+/// 名字里必须能回答三个问题，缺一个效果师就要回来问人：
+/// ① **这里要做什么**（种类，未知种类**照原话写** —— 它是开放集合）；
+/// ② **为什么**（人写的说明，没有就不写，而不是编一句）；
+/// ③ **在哪**（时间点，读到毫秒，便于在剪映里对位置）。
+///
+/// 刻意**不**把 `intent_id` 放进名字：那是给机器溯源用的（冻结点/配对表都记着它），
+/// 摆在效果师眼前只会是噪声。
+#[must_use]
+fn placeholder_name(intent: &draftlink_model::EffectIntent) -> String {
+    let label = intent.label.trim();
+    let mut name = format!("【效果意图】{}", intent.kind.trim());
+    if !label.is_empty() {
+        name.push_str(" · ");
+        name.push_str(label);
+    }
+    // 时间点用**整数**写成「秒.毫秒」：ADR-0006 禁止浮点时间运算，
+    // 而 clippy 的 `float_arithmetic` 当场拦下了我第一版的 `as f64 / 1e6`
+    // （一条**显示用**的字符串也算 —— 这就是"全仓禁止"的含义）。
+    // 负值理论上到不了这里（apply 会把负位置夹到 0），仍然按 0 兜底而不是 panic。
+    let micros = intent.at.to_micros_floor().max(0);
+    let seconds = micros / 1_000_000;
+    let millis = micros % 1_000_000 / 1_000;
+    name.push_str(&format!("（@{seconds}.{millis:03}s）"));
+    name
+}
+
+/// sha256 十六进制（与冻结点/配对表**同一套**哈希：溯源要能对上）。
+#[must_use]
 fn identity_transform() -> SegmentClipTransform {
     let one = || decimal_number("1.0").unwrap_or_else(|| integer_number(1));
     let zero = || decimal_number("0.0").unwrap_or_else(|| integer_number(0));
@@ -1074,14 +1212,16 @@ mod tests {
         assert_eq!(first.chars().filter(|c| *c == '-').count(), 4);
     }
 
-    /// **效果意图今天不投影，但绝不允许静默丢弃**（WS4-03 / CHG-2026-006）。
+    /// **效果意图 → 占位片段 + 片段名说明**（WS4-03 的出口判据；CHG-2026-006 的下一半）。
     ///
-    /// 两条断言缺一不可：
-    /// ① 每一条意图都产出**点名**的提示（种类 + 位置）；② 草稿字节与"没有意图"时**相同**
-    /// —— 后者是诚实的边界声明：今天意图**不**改变产物，因此"我们的内容哈希"不能用来
-    /// 区分两份只差意图的结构（实体身份由冻结点的 `state_fingerprint` 承担）。
+    /// 五条断言，逐条对应设计文档 §5-3 与四条实现决定：
+    /// ① 追加一条**排在最后**的轨道（真实轨道的片段**一个字节都不变**）；
+    /// ② 每条意图恰好一个片段，`is_placeholder = true`（"带标记"）；
+    /// ③ **片段名**里能读出"要做什么 / 为什么 / 在哪"（效果师照做不迷路）；
+    /// ④ 时刻型意图补到 **1 帧**（零长度在剪映里看不见），而且这件事**可见**；
+    /// ⑤ **未知种类照原话写**（开放集合纪律）。
     #[test]
-    fn effect_intents_are_reported_as_not_projected_and_do_not_change_the_draft() {
+    fn effect_intents_become_placeholder_segments_with_their_names() {
         let mut timeline = project_with_tracks();
         timeline.clips.insert(
             "clip-1".to_string(),
@@ -1101,40 +1241,136 @@ mod tests {
                 kind: "卡点转场".to_string(),
                 label: "这里要一个转场".to_string(),
                 at: Rational::micros(500_000),
+                // 时刻型（跨度 0）：必须被补到 1 帧。
                 duration: Rational::ZERO,
                 track_id: None,
                 last_write: None,
             },
         );
-        let with_intent = project(&timeline, &options).expect("有意图时也必须能投影");
+        timeline.effect_intents.insert(
+            "i2".to_string(),
+            draftlink_model::EffectIntent {
+                intent_id: "i2".to_string(),
+                // **未知种类**：必须原样出现在名字里。
+                kind: "某个 2088 年才有的新效果".to_string(),
+                label: String::new(),
+                at: Rational::micros(1_500_000),
+                duration: Rational::micros(300_000),
+                track_id: None,
+                last_write: None,
+            },
+        );
+        let with_intents = project(&timeline, &options).expect("有意图时也必须能投影");
 
-        let notice = with_intent
-            .notices
+        // ① 真实轨道逐字节不变（占位是附注，不该改动正片）。
+        let video_before = without
+            .content
+            .tracks
             .iter()
-            .find(|notice| notice.rule == "effect_intent_not_projected")
-            .unwrap_or_else(|| {
-                unreachable!(
-                    "有未投影的意图时必须产出可见提示，实际：{:?}",
-                    with_intent.notices
-                )
-            });
-        assert!(
-            notice.message_zh.contains("卡点转场") && notice.message_zh.contains("500000"),
-            "提示必须点名是哪一条、在哪：{}",
-            notice.message_zh
+            .find(|track| track.name == "track-video-1")
+            .expect("正片轨道");
+        let video_after = with_intents
+            .content
+            .tracks
+            .iter()
+            .find(|track| track.name == "track-video-1")
+            .expect("正片轨道");
+        assert_eq!(
+            video_before.segments, video_after.segments,
+            "占位片段不许改动真实轨道的任何片段（含 render_index）"
         );
         assert_eq!(
-            with_intent.to_bytes().ok(),
-            without.to_bytes().ok(),
-            "今天意图不改变草稿字节（这是边界，必须写明而不是靠猜）"
+            with_intents.content.tracks.len(),
+            without.content.tracks.len() + 1,
+            "只多一条占位轨道"
+        );
+
+        // ② 占位轨道排在**最后**，且恰好两个片段。
+        let placeholder_track = with_intents.content.tracks.last().expect("必须有轨道");
+        assert_eq!(placeholder_track.name, "效果意图（占位）");
+        assert_eq!(placeholder_track.kind, "video");
+        assert_eq!(placeholder_track.segments.len(), 2, "两条意图各一个片段");
+        assert!(
+            placeholder_track
+                .segments
+                .iter()
+                .all(|segment| segment.is_placeholder),
+            "占位片段必须自报 is_placeholder = true"
+        );
+
+        // ③④ 名字与位置：按 at 排序（i1 在 0.5s、i2 在 1.5s）。
+        let first = placeholder_track.segments.first().expect("第一条");
+        assert_eq!(first.target_timerange.start, 500_000);
+        assert_eq!(
+            first.target_timerange.duration, 33_367,
+            // 夹具工程是 **30fps** ⇒ 一帧 = 1000000/30 = 33333.33 微秒 ⇒ 就近取整 33367。
+            // （我第一版按 60fps 写成 16666，判据当场纠正 —— 期望值必须按**夹具的**帧率算。）
+            "时刻型补到 1 帧"
+        );
+        let first_material = with_intents
+            .content
+            .materials
+            .videos
+            .iter()
+            .find(|material| material.id == first.material_id)
+            .expect("占位素材");
+        assert_eq!(
+            first_material.material_name, "【效果意图】卡点转场 · 这里要一个转场（@0.500s）",
+            "片段名必须能读出「要做什么 / 为什么 / 在哪」"
+        );
+        assert!(
+            first_material.path.is_empty(),
+            "占位素材没有真实文件：路径必须是空的（不许指向一个不存在的文件）"
+        );
+
+        let second = placeholder_track.segments.get(1).expect("第二条");
+        assert_eq!(second.target_timerange.start, 1_500_000);
+        assert_eq!(
+            second.target_timerange.duration, 300_000,
+            "有跨度的意图按原跨度投影（不补）"
+        );
+        let second_material = with_intents
+            .content
+            .materials
+            .videos
+            .iter()
+            .find(|material| material.id == second.material_id)
+            .expect("占位素材");
+        assert_eq!(
+            second_material.material_name, "【效果意图】某个 2088 年才有的新效果（@1.500s）",
+            "⑤ 未知种类必须**照原话**写进名字（开放集合纪律）"
+        );
+
+        // ④ 补长度这件事必须**可见**。
+        let notice = with_intents
+            .notices
+            .iter()
+            .find(|notice| notice.rule == "effect_intent_placeholders")
+            .unwrap_or_else(|| {
+                unreachable!("有意图时必须产出可见提示，实际：{:?}", with_intents.notices)
+            });
+        assert!(
+            notice.message_zh.contains("2 条") && notice.message_zh.contains("1 条是时刻型"),
+            "提示要写清数量与「补了 1 帧」：{}",
+            notice.message_zh
         );
         assert!(
             without
                 .notices
                 .iter()
-                .all(|notice| notice.rule != "effect_intent_not_projected"),
+                .all(|notice| notice.rule != "effect_intent_placeholders"),
             "没有意图时不该出现这条提示"
         );
+
+        // 产物真的变了（与"不投影"那一版相反 —— 这正是 WS4-03 的目的）。
+        assert_ne!(
+            with_intents.to_bytes().ok(),
+            without.to_bytes().ok(),
+            "占位片段必须真的出现在产物里（否则等于没做）"
+        );
+        // 确定性：同一份输入两次投影逐字节相同。
+        let again = project(&timeline, &options).expect("再投一次");
+        assert_eq!(with_intents.to_bytes().ok(), again.to_bytes().ok());
     }
 
     #[test]
