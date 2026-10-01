@@ -452,6 +452,32 @@ pub fn project(
     }
 
     // ---- 2. 工程级设置 ----
+    //
+    // ---- 2.0 效果意图：**今天不投影，但绝不允许静默丢弃** ----
+    //
+    // 效果意图（WS4-03 / CHG-2026-006）已经是**结构的一部分**（在内核里、在指纹里、
+    // 在快照里），但"把它变成剪映草稿里的占位片段 + 片段名说明"这一步**还没做**。
+    // 因此这里产出一条**可见**提示，而不是安静地把它们丢掉 ——
+    // 用户标注了"这里要一个卡点转场"，导出后草稿里没有它，他必须能看出来，
+    // 而不是在剪映里发现少了一条说明（那种"静默丢内容"正是本仓库最忌讳的失败形态）。
+    //
+    // 每一条意图都点名（种类 + 位置），因为"有几条没投影"与"是哪几条"是两件事。
+    for intent in timeline.effect_intents.values() {
+        notices.push(ProjectionNotice {
+            rule: "effect_intent_not_projected".to_string(),
+            message_zh: format!(
+                "效果意图「{}」（{}，位置 {} 微秒）**未投影到草稿**：占位片段与说明这一步还没实现（WS4-03）。\
+                 它在结构里、在冻结点里都在，但这个草稿里没有它 —— 请人工记下这一条。",
+                intent.kind,
+                if intent.label.is_empty() {
+                    "无说明"
+                } else {
+                    intent.label.as_str()
+                },
+                intent.at.to_micros_floor()
+            ),
+        });
+    }
     if timeline.project.frame_rate.is_non_positive() {
         return Err(ProjectionError::Invalid {
             detail: format!(
@@ -1046,6 +1072,69 @@ mod tests {
         assert_ne!(first, other);
         assert_eq!(first.len(), 36);
         assert_eq!(first.chars().filter(|c| *c == '-').count(), 4);
+    }
+
+    /// **效果意图今天不投影，但绝不允许静默丢弃**（WS4-03 / CHG-2026-006）。
+    ///
+    /// 两条断言缺一不可：
+    /// ① 每一条意图都产出**点名**的提示（种类 + 位置）；② 草稿字节与"没有意图"时**相同**
+    /// —— 后者是诚实的边界声明：今天意图**不**改变产物，因此"我们的内容哈希"不能用来
+    /// 区分两份只差意图的结构（实体身份由冻结点的 `state_fingerprint` 承担）。
+    #[test]
+    fn effect_intents_are_reported_as_not_projected_and_do_not_change_the_draft() {
+        let mut timeline = project_with_tracks();
+        timeline.clips.insert(
+            "clip-1".to_string(),
+            clip("clip-1", "track-video-1", 0, 1_000_000),
+        );
+        timeline
+            .sequences
+            .insert("track-video-1".to_string(), vec!["clip-1".to_string()]);
+        let mut options = options();
+        with_material(&mut options);
+        let without = project(&timeline, &options).expect("无意图时必须能投影");
+
+        timeline.effect_intents.insert(
+            "i1".to_string(),
+            draftlink_model::EffectIntent {
+                intent_id: "i1".to_string(),
+                kind: "卡点转场".to_string(),
+                label: "这里要一个转场".to_string(),
+                at: Rational::micros(500_000),
+                duration: Rational::ZERO,
+                track_id: None,
+                last_write: None,
+            },
+        );
+        let with_intent = project(&timeline, &options).expect("有意图时也必须能投影");
+
+        let notice = with_intent
+            .notices
+            .iter()
+            .find(|notice| notice.rule == "effect_intent_not_projected")
+            .unwrap_or_else(|| {
+                unreachable!(
+                    "有未投影的意图时必须产出可见提示，实际：{:?}",
+                    with_intent.notices
+                )
+            });
+        assert!(
+            notice.message_zh.contains("卡点转场") && notice.message_zh.contains("500000"),
+            "提示必须点名是哪一条、在哪：{}",
+            notice.message_zh
+        );
+        assert_eq!(
+            with_intent.to_bytes().ok(),
+            without.to_bytes().ok(),
+            "今天意图不改变草稿字节（这是边界，必须写明而不是靠猜）"
+        );
+        assert!(
+            without
+                .notices
+                .iter()
+                .all(|notice| notice.rule != "effect_intent_not_projected"),
+            "没有意图时不该出现这条提示"
+        );
     }
 
     #[test]

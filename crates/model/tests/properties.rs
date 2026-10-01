@@ -37,13 +37,26 @@ enum Step {
     Move { target: u8, anchor: u8 },
     /// 裁剪某个片段的出点（秒数按 0.1 秒粒度）
     Trim { target: u8, tenths: u8 },
+    /// 写入一条效果意图（CHG-2026-006）：id 与 kind 由整数决定，位置按 0.1 秒粒度
+    SetIntent { id: u8, kind: u8, at_tenths: u8 },
+    /// 删除一条效果意图（CHG-2026-006）
+    RemoveIntent { id: u8 },
 }
 
 fn step_strategy() -> impl Strategy<Value = Vec<Step>> {
     let insert = (0u8..8, 0u8..8).prop_map(|(seq, anchor)| Step::Insert { seq, anchor });
     let mv = (0u8..8, 0u8..8).prop_map(|(target, anchor)| Step::Move { target, anchor });
     let trim = (0u8..8, 0u8..60).prop_map(|(target, tenths)| Step::Trim { target, tenths });
-    prop::collection::vec(prop_oneof![insert, mv, trim], 1..12)
+    let set_intent = (0u8..4, 0u8..4, 0u8..60).prop_map(|(id, kind, at_tenths)| Step::SetIntent {
+        id,
+        kind,
+        at_tenths,
+    });
+    let remove_intent = (0u8..4).prop_map(|id| Step::RemoveIntent { id });
+    prop::collection::vec(
+        prop_oneof![insert, mv, trim, set_intent, remove_intent],
+        1..12,
+    )
 }
 
 fn us(v: i64) -> Rational {
@@ -148,6 +161,54 @@ fn compile(steps: &[Step], actor: &str) -> Vec<Op> {
                         new_source_in: Rational::ZERO,
                         new_source_out: out,
                         ripple: (i % 2) == 0,
+                    }),
+                ));
+            }
+            // 效果意图（CHG-2026-006）：写一条 / 删一条。
+            // 它们进 P1/P2 的生成器之后，"任意到达顺序 → 同一指纹"与"重复投递无副作用"
+            // 这两条核心属性就自动覆盖了新 op —— 这正是契约变更必须重跑**全量**属性的原因。
+            // 注意：这里的绑定名**不能叫 `id`** —— 外层 `id` 是这一步的 `OpId`，
+            // 遮蔽它会把 u8 传进 `envelope`（编译期就报错，但改名更清楚）。
+            Step::SetIntent {
+                id: intent,
+                kind,
+                at_tenths,
+            } => {
+                ops.push(envelope(
+                    id,
+                    SKELETON_ROOM,
+                    "0.1.0",
+                    Operation::SetEffectIntent(Box::new(draftlink_model::SetEffectIntentOp {
+                        intent: draftlink_model::EffectIntent {
+                            intent_id: format!("i{}", intent % 4),
+                            // **开放集合**：这里刻意用两种以上的 kind（含不常见的），
+                            // 因为"未知种类必须原样穿过"是这一次契约变更的核心纪律。
+                            kind: match kind % 4 {
+                                0 => "片头模板".to_string(),
+                                1 => "卡点转场".to_string(),
+                                2 => "贴纸跟随".to_string(),
+                                _ => "某个未来的新种类".to_string(),
+                            },
+                            label: format!("第 {at_tenths} 个十分之一秒"),
+                            at: us(i64::from(*at_tenths) * 100_000),
+                            duration: if kind % 2 == 0 {
+                                Rational::ZERO
+                            } else {
+                                us(500_000)
+                            },
+                            track_id: None,
+                            last_write: None,
+                        },
+                    })),
+                ));
+            }
+            Step::RemoveIntent { id: intent } => {
+                ops.push(envelope(
+                    id,
+                    SKELETON_ROOM,
+                    "0.1.0",
+                    Operation::RemoveEffectIntent(draftlink_model::RemoveEffectIntentOp {
+                        intent_id: format!("i{}", intent % 4),
                     }),
                 ));
             }

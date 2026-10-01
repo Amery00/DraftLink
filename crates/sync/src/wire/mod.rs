@@ -413,6 +413,7 @@ pub fn project_to_wire(project: &Project) -> v1::Project {
         color_space: project.color_space.clone(),
         tracks: Vec::new(),
         clips: Vec::new(),
+        effect_intents: Vec::new(),
     }
 }
 
@@ -436,25 +437,49 @@ pub fn project_from_wire(value: &v1::Project) -> SyncResult<Project> {
     })
 }
 
-/// 把一个 `Timeline` 的 `Project` + 轨道 + 片段打包成 wire 快照。
+/// 把一个 `Timeline` 的 `Project` + 轨道 + 片段 + **效果意图**打包成 wire 快照。
 ///
-/// `tracks` / `clips` **按 id 排序后**写入：proto 的 `repeated` 是有序的，
+/// `tracks` / `clips` / `effect_intents` **按 id 排序后**写入：proto 的 `repeated` 是有序的，
 /// 而两端的 `BTreeMap` 迭代序本来相同，因此排序在这里是"把不变量写死"，
 /// 让 `encode(join_response)` 的字节**逐字节可复现**（L2 收敛与取证包都依赖这一点）。
+///
+/// **为什么签名里必须有 `effect_intents`**（CHG-2026-006）：它是结构的一部分，
+/// 少了这一列，后加入房间的客户端就会**看不到**别人标注过的效果意图 ——
+/// 而那正是"两个人在同一条时间线上看法不同"的入口。把参数做成必需的，
+/// 编译器就会替我们盯住每一个快照出口（而不是靠谁记得填）。
 #[must_use]
-pub fn snapshot_to_wire(project: &Project, tracks: &[Track], clips: &[Clip]) -> v1::Project {
+pub fn snapshot_to_wire(
+    project: &Project,
+    tracks: &[Track],
+    clips: &[Clip],
+    effect_intents: &[draftlink_model::EffectIntent],
+) -> v1::Project {
     let mut out = project_to_wire(project);
     let mut tracks: Vec<&Track> = tracks.iter().collect();
     tracks.sort_by(|a, b| a.track_id.cmp(&b.track_id));
     let mut clips: Vec<&Clip> = clips.iter().collect();
     clips.sort_by(|a, b| a.clip_id.cmp(&b.clip_id));
+    let mut intents: Vec<&draftlink_model::EffectIntent> = effect_intents.iter().collect();
+    intents.sort_by(|a, b| a.intent_id.cmp(&b.intent_id));
     out.tracks = tracks.into_iter().map(track_to_wire).collect();
     out.clips = clips.into_iter().map(clip_to_wire).collect();
+    out.effect_intents = intents.into_iter().map(effect_intent_to_wire).collect();
     out
 }
 
-/// wire 快照 → `(Project, Vec<Track>, Vec<Clip>)`。
-pub fn snapshot_from_wire(value: &v1::Project) -> SyncResult<(Project, Vec<Track>, Vec<Clip>)> {
+/// 一次 wire 快照解码的结果：工程元数据 + 轨道 + 片段 + **效果意图**（CHG-2026-006）。
+///
+/// 做成别名而不是裸元组：四个元素里有两个同类型的 `Vec`，裸元组在调用点看不出谁是谁，
+/// 而"把意图漏在快照外"正是这次契约变更要防的事（后加入的客户端会看不到它们）。
+pub type TimelineSnapshot = (
+    Project,
+    Vec<Track>,
+    Vec<Clip>,
+    Vec<draftlink_model::EffectIntent>,
+);
+
+/// wire 快照 → [`TimelineSnapshot`]。
+pub fn snapshot_from_wire(value: &v1::Project) -> SyncResult<TimelineSnapshot> {
     let project = project_from_wire(value)?;
     let tracks = value
         .tracks
@@ -466,7 +491,12 @@ pub fn snapshot_from_wire(value: &v1::Project) -> SyncResult<(Project, Vec<Track
         .iter()
         .map(clip_from_wire)
         .collect::<SyncResult<Vec<_>>>()?;
-    Ok((project, tracks, clips))
+    let intents = value
+        .effect_intents
+        .iter()
+        .map(effect_intent_from_wire)
+        .collect::<SyncResult<Vec<_>>>()?;
+    Ok((project, tracks, clips, intents))
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +548,60 @@ pub fn operation_to_wire(operation: &Operation) -> v1::op::Kind {
             undone_op_ids: payload.undone_op_ids.iter().map(op_id_to_wire).collect(),
             redo: payload.redo,
         }),
+        // 效果意图（CHG-2026-006）。
+        Operation::SetEffectIntent(payload) => Kind::SetEffectIntent(v1::SetEffectIntentOp {
+            intent: Some(effect_intent_to_wire(&payload.intent)),
+        }),
+        Operation::RemoveEffectIntent(payload) => {
+            Kind::RemoveEffectIntent(v1::RemoveEffectIntentOp {
+                intent_id: payload.intent_id.clone(),
+            })
+        }
     }
+}
+
+/// 效果意图 → wire（CHG-2026-006）。
+///
+/// `kind` 原样搬运**不做任何校验或映射**：它是开放集合，未知种类必须原样穿过
+/// （见 `EffectIntent` 的文档与变更单 §2.2）。
+#[must_use]
+pub fn effect_intent_to_wire(intent: &draftlink_model::EffectIntent) -> v1::EffectIntent {
+    v1::EffectIntent {
+        intent_id: intent.intent_id.clone(),
+        kind: intent.kind.clone(),
+        label: intent.label.clone(),
+        at: Some(rational_to_wire(intent.at)),
+        duration: Some(rational_to_wire(intent.duration)),
+        track_id: intent.track_id.clone().unwrap_or_default(),
+        last_write: intent.last_write.as_ref().map(clock_to_wire),
+    }
+}
+
+/// wire → 效果意图（CHG-2026-006）。
+///
+/// 空 `track_id` ⇄ `None`：与 K-02 的空串约定**逐字对齐**（空串与缺失在这里是同一件事，
+/// 因为 proto3 的 `string` 无法区分二者 —— 把这条写下来，免得下一处又各解各的）。
+pub fn effect_intent_from_wire(
+    value: &v1::EffectIntent,
+) -> SyncResult<draftlink_model::EffectIntent> {
+    let at = value.at.as_ref().ok_or_else(|| SyncError::Backend {
+        message: format!("EffectIntent {} 缺少 at（位置没有依据）", value.intent_id),
+    })?;
+    let duration = value.duration.as_ref().ok_or_else(|| SyncError::Backend {
+        message: format!(
+            "EffectIntent {} 缺少 duration（跨度没有依据）",
+            value.intent_id
+        ),
+    })?;
+    Ok(draftlink_model::EffectIntent {
+        intent_id: value.intent_id.clone(),
+        kind: value.kind.clone(),
+        label: value.label.clone(),
+        at: rational_from_wire(at)?,
+        duration: rational_from_wire(duration)?,
+        track_id: Some(value.track_id.clone()).filter(|id| !id.is_empty()),
+        last_write: value.last_write.as_ref().map(clock_from_wire).transpose()?,
+    })
 }
 
 /// wire 的 `oneof kind` → `Operation`。
@@ -616,6 +699,21 @@ pub fn operation_from_wire(kind: Option<&v1::op::Kind>) -> SyncResult<Operation>
             })?;
             Operation::SetTrack(SetTrackOp {
                 track: track_from_wire(track)?,
+            })
+        }
+        // 效果意图（CHG-2026-006）：`kind` 是开放集合 ⇒ **原样穿过**，
+        // 这里**没有**"认不出就报错"的分支（那会让旧端拒绝一条合法意图）。
+        Kind::SetEffectIntent(payload) => {
+            let intent = payload.intent.as_ref().ok_or_else(|| SyncError::Backend {
+                message: "SetEffectIntentOp.intent 缺失（没有要写入的意图）".to_string(),
+            })?;
+            Operation::SetEffectIntent(Box::new(draftlink_model::SetEffectIntentOp {
+                intent: effect_intent_from_wire(intent)?,
+            }))
+        }
+        Kind::RemoveEffectIntent(payload) => {
+            Operation::RemoveEffectIntent(draftlink_model::RemoveEffectIntentOp {
+                intent_id: payload.intent_id.clone(),
             })
         }
         Kind::Undo(payload) => Operation::Undo(UndoOp {
@@ -804,14 +902,20 @@ pub fn join_response_to_wire(
     }
 }
 
-/// wire → 本地 `JoinRoomResponse` + 快照的轨道与片段。
-pub fn join_response_from_wire(
-    value: &v1::JoinRoomResponse,
-) -> SyncResult<(crate::message::JoinRoomResponse, Vec<Track>, Vec<Clip>)> {
+/// 一次 join 响应解码的结果：本地响应 + 快照的轨道、片段与**效果意图**。
+pub type JoinSnapshot = (
+    crate::message::JoinRoomResponse,
+    Vec<Track>,
+    Vec<Clip>,
+    Vec<draftlink_model::EffectIntent>,
+);
+
+/// wire → 本地 [`JoinSnapshot`]。
+pub fn join_response_from_wire(value: &v1::JoinRoomResponse) -> SyncResult<JoinSnapshot> {
     let snapshot = value.snapshot.as_ref().ok_or_else(|| SyncError::Backend {
         message: "JoinRoomResponse.snapshot 缺失：新客户端拿不到起始状态".to_string(),
     })?;
-    let (project, tracks, clips) = snapshot_from_wire(snapshot)?;
+    let (project, tracks, clips, effect_intents) = snapshot_from_wire(snapshot)?;
     Ok((
         crate::message::JoinRoomResponse {
             room_id: value.room_id.clone(),
@@ -829,6 +933,7 @@ pub fn join_response_from_wire(
         },
         tracks,
         clips,
+        effect_intents,
     ))
 }
 

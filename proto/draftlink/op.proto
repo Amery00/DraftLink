@@ -63,6 +63,20 @@ message SetTrackOp {
   Track track = 1;
 }
 
+// 效果意图：写入或更新一条（按 `intent_id` 幂等覆盖，并发时按 `last_write` LWW 决胜）。
+// 契约变更单：CHG-2026-006（协议 0.5.0，向后兼容的增量）。
+message SetEffectIntentOp {
+  EffectIntent intent = 1;
+}
+
+// 删除一条效果意图。
+//
+// **没有回收区**（与删除片段相反）：意图是**标注**，不是素材 ——
+// 删掉它就是"这里不需要效果了"，不存在"并发插入还要锚定到它"的问题。
+message RemoveEffectIntentOp {
+  string intent_id = 1;
+}
+
 // 撤销 / 重做：按人独立（WS1-05）。逆操作栈只影响本人的操作，
 // 因此 undone_op_ids 必须是「本人 opId 列表」，绝不能跨人回滚。
 message UndoOp {
@@ -92,6 +106,11 @@ message Op {
     SetPropertyOp set_property = 14;
     SetTrackOp set_track = 15;
     UndoOp undo = 16;
+    // 效果意图（CHG-2026-006，协议 0.5.0）。**空位刻意跳号留出**：
+    // 老客户端遇到不认识的 oneof 标签必须**报错**（帧无边界，静默跳过会越滑越远），
+    // 因此新种类只能靠**版本闸门**放行，不能靠"猜一个默认值"。
+    SetEffectIntentOp set_effect_intent = 17;
+    RemoveEffectIntentOp remove_effect_intent = 18;
   }
 }
 

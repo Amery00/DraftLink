@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::operations::{
-    DeleteClipOp, InsertClipOp, MoveClipOp, Op, Operation, SetPropertyOp, SetTrackOp, TrimClipOp,
-    UndoOp,
+    DeleteClipOp, InsertClipOp, MoveClipOp, Op, Operation, RemoveEffectIntentOp, SetEffectIntentOp,
+    SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
 };
 use crate::time::{LogicalClock, OpId, Rational};
 use crate::timeline::{OpStatus, RepairNotice, Timeline};
@@ -113,6 +113,8 @@ pub fn apply_operation(
         Operation::DeleteClip(o) => apply_delete(timeline, op, o, repairs),
         Operation::SetProperty(o) => apply_set_property(timeline, op, o, repairs),
         Operation::SetTrack(o) => apply_set_track(timeline, op, o, repairs),
+        Operation::SetEffectIntent(o) => apply_set_effect_intent(timeline, op, o.as_ref(), repairs),
+        Operation::RemoveEffectIntent(o) => apply_remove_effect_intent(timeline, op, o, repairs),
         Operation::Undo(_) => OpStatus::Rejected,
     };
     // **布局重算必须发生在每一次生效之后**（B-52）。
@@ -708,6 +710,246 @@ fn apply_set_property(
     }
 }
 
+/// **效果意图：写入 / 更新**（CHG-2026-006）。
+///
+/// 三条规则，都与既有语义对齐而不是另立一套：
+/// 1. **空的 `intent_id` 或 `kind` ⇒ 终局拒绝**（`Refused`）：一条没有种类的意图
+///    没法给效果师看，而"替它猜一个种类"就是**凭空造出用户没写过的编辑** —— 那比拒绝糟得多；
+/// 2. **负位置 / 负时长 ⇒ 修复**（夹到 0）并产出可见通知：负时长是非法输入，
+///    夹成"点状意图"是**最小忠实修复**（用户的意思是"这里需要一个效果"）；
+/// 3. **LWW**：与属性覆盖同一条规则（`last_write` 全序决胜）。败者不是"没发生"，
+///    而是**被更新的一次覆盖**了 ⇒ 必须可见（`superseded_notice`）。
+fn apply_set_effect_intent(
+    timeline: &mut Timeline,
+    op: &Op,
+    set: &SetEffectIntentOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let mut intent = set.intent.clone();
+    let intent_id = intent.intent_id.trim().to_string();
+    if intent_id.is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "effect_intent_without_id".to_string(),
+            message: "效果意图没有 id，无法写入：一条没有身份的意图没法被删除或更新".to_string(),
+            before: String::new(),
+            after: intent.kind.clone(),
+        });
+        return OpStatus::Refused;
+    }
+    if intent.kind.trim().is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "effect_intent_without_kind".to_string(),
+            message: format!(
+                "效果意图 {intent_id} 没有种类（kind）：给不了效果师任何可执行的说明，因此不写入 —— \
+                 这里**不会**替它猜一个种类"
+            ),
+            before: String::new(),
+            after: intent.label.clone(),
+        });
+        return OpStatus::Refused;
+    }
+    intent.intent_id = intent_id.clone();
+    // 负值夹到 0（可见）。
+    if intent.at.num() < 0 {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "effect_intent_negative_at".to_string(),
+            message: format!(
+                "效果意图 {intent_id} 的位置是负的（{}），已夹到 0：时间线没有负时间",
+                intent.at.num()
+            ),
+            before: format!("{}", intent.at.num()),
+            after: "0".to_string(),
+        });
+        intent.at = Rational::ZERO;
+    }
+    if intent.duration.num() < 0 {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "effect_intent_negative_duration".to_string(),
+            message: format!(
+                "效果意图 {intent_id} 的时长是负的（{}），已夹成 0（= 一个时刻的意图）",
+                intent.duration.num()
+            ),
+            before: format!("{}", intent.duration.num()),
+            after: "0".to_string(),
+        });
+        intent.duration = Rational::ZERO;
+    }
+
+    match timeline.effect_intents.get(&intent_id) {
+        Some(existing) => {
+            let write = op.id.clock.clone();
+            let existing_clock = existing.last_write.clone().unwrap_or_else(|| write.clone());
+            // **墓碑先判**：删除也是一次写入，同样按时钟全序决胜。
+            if let Some(removed_at) = timeline.effect_intent_tombstones.get(&intent_id) {
+                if *removed_at >= write {
+                    repairs.push(superseded_notice(
+                        op,
+                        "effect_intent_removed_after_write",
+                        &format!("效果意图 {intent_id}"),
+                        format!("{:?}", intent),
+                        removed_at,
+                    ));
+                    return OpStatus::Duplicate;
+                }
+                // 新的写入支配了那次删除 ⇒ 墓碑可以丢掉（活着的那条已经更新）。
+                timeline.effect_intent_tombstones.remove(&intent_id);
+            }
+            if write > existing_clock {
+                repairs.push(RepairNotice {
+                    op_id: op.id.clone(),
+                    rule: "effect_intent_lww_overwrite".to_string(),
+                    message: format!(
+                        "效果意图 {intent_id} 被更新的写入覆盖（{} → {}）",
+                        existing.kind, intent.kind
+                    ),
+                    before: format!("{existing:?}"),
+                    after: format!("{intent:?}"),
+                });
+                intent.last_write = Some(write);
+                timeline.effect_intents.insert(intent_id, intent);
+                timeline.bump_revision();
+                OpStatus::Applied
+            } else {
+                // 败者：当前那条是**别人写的那一份**，本端想写的没生效 ⇒ 必须可见。
+                repairs.push(superseded_notice(
+                    op,
+                    "effect_intent_superseded",
+                    &format!("效果意图 {intent_id}"),
+                    format!("{:?}", intent),
+                    &existing_clock,
+                ));
+                OpStatus::Duplicate
+            }
+        }
+        None => {
+            // 目标不存在：可能"从没写过"，也可能"写过又被删了"。墓碑按同一规则决胜。
+            if let Some(removed_at) = timeline.effect_intent_tombstones.get(&intent_id) {
+                if *removed_at >= op.id.clock {
+                    repairs.push(superseded_notice(
+                        op,
+                        "effect_intent_removed_after_write",
+                        &format!("效果意图 {intent_id}"),
+                        format!("{:?}", intent),
+                        removed_at,
+                    ));
+                    return OpStatus::Duplicate;
+                }
+                // **新的写入支配了那次删除 ⇒ 墓碑必须一起清掉**。
+                // 不清就会出现"活的意图 + 过期的墓碑"这种状态，而它的指纹取决于
+                // "写入与删除谁先到" —— L2 属性 P1/P4 当场给了这个反例。
+                timeline.effect_intent_tombstones.remove(&intent_id);
+            }
+            intent.last_write = Some(op.id.clock.clone());
+            // P6（任何状态变化都必须可见）：写入也留一条账 —— 效果意图是给**下游的人**
+            // 看的（效果师照做），它进出的每一步都该有人能查到。
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "effect_intent_written".to_string(),
+                message: format!(
+                    "效果意图 {intent_id}（{}）已记下：位置 {} 微秒、跨度 {} 微秒{}",
+                    intent.kind,
+                    intent.at.to_micros_floor(),
+                    intent.duration.to_micros_floor(),
+                    if intent.label.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，说明「{}」", intent.label)
+                    }
+                ),
+                before: String::new(),
+                after: format!("{intent:?}"),
+            });
+            timeline.effect_intents.insert(intent_id, intent);
+            timeline.bump_revision();
+            OpStatus::Applied
+        }
+    }
+}
+
+/// **效果意图：删除**（CHG-2026-006）。
+///
+/// 语义是 **LWW 元素集合**：删除带自己的时钟，与写入按全序决胜，并留下墓碑。
+///
+/// 为什么**不是**"删不存在 ⇒ 暂缓"（第一版就是这么写的，被 L2 属性当场否掉）：
+/// 那会让"谁先到"决定最终状态（暂缓后何时重放取决于到达顺序）—— P1 给出了
+/// 同一组 op 在正序/交错序下**指纹不同**的反例。删除一条还没写到的意图是
+/// **完全正常**的并发形态（B 先删、A 的写入随后到达），它必须有一个与顺序无关的答案。
+///
+/// 因此：删除**永远会生效**（写进墓碑），除非目标上有一条**更新的写入**。
+fn apply_remove_effect_intent(
+    timeline: &mut Timeline,
+    op: &Op,
+    remove: &RemoveEffectIntentOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let intent_id = remove.intent_id.trim().to_string();
+    if intent_id.is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "remove_effect_intent_without_id".to_string(),
+            message: "删除效果意图时没给 id：这条 op 什么也删不掉".to_string(),
+            before: String::new(),
+            after: String::new(),
+        });
+        return OpStatus::Refused;
+    }
+    let clock = op.id.clock.clone();
+    // 有一条更新的写入 ⇒ 这次删除不生效（可见）。
+    if let Some(existing) = timeline.effect_intents.get(&intent_id) {
+        let existing_clock = existing.last_write.clone().unwrap_or_else(|| clock.clone());
+        if existing_clock > clock {
+            repairs.push(superseded_notice(
+                op,
+                "effect_intent_removal_superseded",
+                &format!("效果意图 {intent_id}"),
+                "删除".to_string(),
+                &existing_clock,
+            ));
+            return OpStatus::Duplicate;
+        }
+    }
+    // 已经有更新的删除 ⇒ 状态不变，但**必须可见**（P6：变化或被暂缓之外，
+    // 还有一类"什么都没发生"，它同样要有记录，否则用户以为删掉了新的东西）。
+    if let Some(removed_at) = timeline.effect_intent_tombstones.get(&intent_id) {
+        if *removed_at >= clock {
+            repairs.push(superseded_notice(
+                op,
+                "effect_intent_removal_already_newer",
+                &format!("效果意图 {intent_id}"),
+                "删除".to_string(),
+                removed_at,
+            ));
+            return OpStatus::Duplicate;
+        }
+    }
+    let removed = timeline.effect_intents.remove(&intent_id);
+    timeline
+        .effect_intent_tombstones
+        .insert(intent_id.clone(), clock);
+    repairs.push(RepairNotice {
+        op_id: op.id.clone(),
+        rule: "effect_intent_removed".to_string(),
+        message: match &removed {
+            Some(intent) => format!("效果意图 {intent_id}（{}）已删除", intent.kind),
+            None => format!(
+                "效果意图 {intent_id} 的删除已记下（这条意图此刻还没写到 —— \
+                 并发的写入会按逻辑时钟与它决胜，后到的旧写入不会让它复活）"
+            ),
+        },
+        before: removed
+            .as_ref()
+            .map(|intent| format!("{intent:?}"))
+            .unwrap_or_default(),
+        after: String::new(),
+    });
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
 fn apply_set_track(
     timeline: &mut Timeline,
     op: &Op,
@@ -909,6 +1151,8 @@ fn invert(op: &Op) -> Option<Operation> {
         | Operation::DeleteClip(_)
         | Operation::SetProperty(_)
         | Operation::SetTrack(_)
+        | Operation::SetEffectIntent(_)
+        | Operation::RemoveEffectIntent(_)
         | Operation::Undo(_) => None,
     }
 }

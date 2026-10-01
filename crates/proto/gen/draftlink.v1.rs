@@ -84,6 +84,23 @@ pub struct PropertyOverrides {
     pub last_write: ::core::option::Option<LogicalClock>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EffectIntent {
+    #[prost(string, tag = "1")]
+    pub intent_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "4")]
+    pub at: ::core::option::Option<Rational>,
+    #[prost(message, optional, tag = "5")]
+    pub duration: ::core::option::Option<Rational>,
+    #[prost(string, tag = "6")]
+    pub track_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "7")]
+    pub last_write: ::core::option::Option<LogicalClock>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Project {
     #[prost(string, tag = "1")]
     pub project_id: ::prost::alloc::string::String,
@@ -103,6 +120,8 @@ pub struct Project {
     pub tracks: ::prost::alloc::vec::Vec<Track>,
     #[prost(message, repeated, tag = "9")]
     pub clips: ::prost::alloc::vec::Vec<Clip>,
+    #[prost(message, repeated, tag = "10")]
+    pub effect_intents: ::prost::alloc::vec::Vec<EffectIntent>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Cursor {
@@ -261,6 +280,16 @@ pub struct SetTrackOp {
     pub track: ::core::option::Option<Track>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetEffectIntentOp {
+    #[prost(message, optional, tag = "1")]
+    pub intent: ::core::option::Option<EffectIntent>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveEffectIntentOp {
+    #[prost(string, tag = "1")]
+    pub intent_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UndoOp {
     #[prost(string, tag = "1")]
     pub actor: ::prost::alloc::string::String,
@@ -279,7 +308,7 @@ pub struct Op {
     pub deps: ::prost::alloc::vec::Vec<OpId>,
     #[prost(string, tag = "5")]
     pub model_version: ::prost::alloc::string::String,
-    #[prost(oneof = "op::Kind", tags = "10, 11, 12, 13, 14, 15, 16")]
+    #[prost(oneof = "op::Kind", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
     pub kind: ::core::option::Option<op::Kind>,
 }
 /// Nested message and enum types in `Op`.
@@ -300,6 +329,10 @@ pub mod op {
         SetTrack(super::SetTrackOp),
         #[prost(message, tag = "16")]
         Undo(super::UndoOp),
+        #[prost(message, tag = "17")]
+        SetEffectIntent(super::SetEffectIntentOp),
+        #[prost(message, tag = "18")]
+        RemoveEffectIntent(super::RemoveEffectIntentOp),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

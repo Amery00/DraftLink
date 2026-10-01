@@ -109,6 +109,32 @@ pub struct Timeline {
     /// 而那一刻的位置正是随到达顺序变化的派生结果。
     #[serde(default)]
     pub placement_intents: BTreeMap<String, Rational>,
+    /// **效果意图**（WS4-03 / CHG-2026-006）：`intent_id` → 意图。
+    ///
+    /// 它是**结构的一部分**（因此在指纹里、也要进快照）："这里需要一个卡点转场"
+    /// 是剪辑师的编辑内容，不是某一端的本地标注 —— 丢掉它，效果师就不知道要做什么。
+    ///
+    /// 用 `BTreeMap`（有序）而不是 `HashMap`：指纹必须稳定（两端对同一组 op 必须得到
+    /// 同一个指纹），而 map 的迭代顺序是收敛判定的前提。
+    #[serde(default)]
+    pub effect_intents: BTreeMap<String, crate::types::EffectIntent>,
+    /// **已删除的效果意图的"删除时钟"**（墓碑，CHG-2026-006）。
+    ///
+    /// # 为什么必须有它（这是 L2 属性当场判出来的，不是设计时想到的）
+    ///
+    /// 第一版实现把"删除一条还不存在的意图"当成**暂缓**（`Rejected`）。属性测试 P1
+    /// 立刻给出反例：同一组 op（`Set i0` + `Remove i0`）在正序与交错序下
+    /// **收敛到不同状态**（一个有一条意图、一个没有）—— 因为"暂缓后何时重放"
+    /// 取决于到达顺序。也就是说：**"删一条别人还没写的意图"这件事必须留下痕迹**，
+    /// 否则它就是一个顺序相关的操作。
+    ///
+    /// 正确语义是 LWW 元素集合：删除带自己的时钟，写与删按**时钟全序**决胜。
+    /// 于是墓碑**必须参与状态指纹** —— "被删过"与"从没存在过"在将来遇到一条
+    /// 更旧的写入时**结果不同**（前者挡住，后者放行）。
+    ///
+    /// 值 = 删除那一次的时钟（同一条 id 取最大者）。
+    #[serde(default)]
+    pub effect_intent_tombstones: BTreeMap<String, LogicalClock>,
     /// 派生引擎版本，每次结构变化自增。
     pub derivation_revision: u64,
     /// 本副本当前**观测到的最大 lamport**。
@@ -145,6 +171,8 @@ impl Timeline {
             clips: BTreeMap::new(),
             sequences: BTreeMap::new(),
             placement_intents: BTreeMap::new(),
+            effect_intents: BTreeMap::new(),
+            effect_intent_tombstones: BTreeMap::new(),
             derivation_revision: 0,
             observed_lamport: 0,
         }
@@ -437,6 +465,34 @@ impl Timeline {
         }
         for (track_id, ids) in &self.sequences {
             s.push_str(&format!("S|{track_id}|{}\n", ids.join(",")));
+        }
+        // **效果意图也在指纹里**（CHG-2026-006）：它是编辑内容，不是某一端的本地标注。
+        // 不含它就会出现"两端结构不同却判为收敛"——而下一个导出的人会少看到一条要做的效果。
+        // `kind`/`label` 都进指纹：改写别人的意图也必须被看见（LWW 只会让**最后一次**写入生效，
+        // 但"最后写入的是哪一份"本身必须参与收敛判定）。
+        for (intent_id, intent) in &self.effect_intents {
+            s.push_str(&format!(
+                "E|{intent_id}|{}|{}|{:?}|{:?}|{}|{}\n",
+                intent.kind,
+                intent.label,
+                intent.at,
+                intent.duration,
+                intent.track_id.as_deref().unwrap_or(""),
+                // **写入时钟也在指纹里**：它决定"将来哪一次写入会赢"，
+                // 而"谁赢了"是状态的一部分（与 `P|` 行里带 `last_write` 同一个理由）。
+                intent
+                    .last_write
+                    .as_ref()
+                    .map(|c| format!("{}.{}.{}", c.lamport, c.actor, c.seq))
+                    .unwrap_or_default()
+            ));
+        }
+        // 墓碑也在指纹里：见 `effect_intent_tombstones` 的文档（"删过"与"没存在过"不同）。
+        for (intent_id, removed_at) in &self.effect_intent_tombstones {
+            s.push_str(&format!(
+                "X|{intent_id}|{}.{}.{}\n",
+                removed_at.lamport, removed_at.actor, removed_at.seq
+            ));
         }
         s
     }

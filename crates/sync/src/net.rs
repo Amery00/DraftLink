@@ -251,7 +251,7 @@ pub fn handle_one_frame<B: Backend>(
             let response = backend.handle_join(request)?;
             let bytes = crate::wire::encode(&crate::wire::join_response_to_wire(
                 &response,
-                crate::wire::snapshot_to_wire(&response.snapshot, &[], &[]),
+                crate::wire::snapshot_to_wire(&response.snapshot, &[], &[], &[]),
             ));
             write_frame(stream, MessageTag::Join, &bytes)
         }
@@ -590,7 +590,8 @@ impl Transport for TcpTransport {
         let wire = crate::wire::join_request_to_wire(&request);
         self.round_trip(MessageTag::Join, &wire, |payload| {
             let decoded: draftlink_proto::v1::JoinRoomResponse = crate::wire::decode(payload)?;
-            let (response, _tracks, _clips) = crate::wire::join_response_from_wire(&decoded)?;
+            let (response, _tracks, _clips, _intents) =
+                crate::wire::join_response_from_wire(&decoded)?;
             Ok(response)
         })
     }

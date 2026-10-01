@@ -323,3 +323,53 @@ pub struct DerivedSpan {
     /// 派生引擎版本，用于诊断"为什么两端位置不同"。
     pub revision: u64,
 }
+
+/// **效果意图**（WS4-03 / CHG-2026-006）：结构里"这里需要一个效果"的说明。
+///
+/// 它是**说明**，不是效果的实现：投影时变成剪映草稿里**带标记的占位片段 + 片段名说明**，
+/// 效果师照做不迷路（设计文档 §5-3）。
+///
+/// # 为什么 `kind` 是 `String` 而不是枚举（刻意的，与 `TrackKind` 相反）
+///
+/// 效果意图的种类是**开放集合** —— 剪辑师会不断发明新的（"片头模板"/"卡点转场"/"贴纸跟随"…）。
+/// 而"未知枚举值 ⇒ 报错、绝不取默认值"那条纪律（K-06 那一族）在这里会**拒绝一条完全合法的
+/// 意图**：旧客户端遇到新种类时，两个人在同一条时间线上一个看得到、一个看不到 ——
+/// 那正是协同产品最贵的分歧。因此契约规定：**`kind` 原样保存、原样显示**；
+/// 投影遇到不认识的 kind，照原话写成占位说明（而不是猜它的语义）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectIntent {
+    /// 意图 id（客户端生成，全局唯一）。
+    pub intent_id: String,
+    /// 种类（**开放集合**，原样保留）。
+    pub kind: String,
+    /// 人写的一句话（给效果师看，允许为空）。
+    pub label: String,
+    /// 位置（时间线坐标）。
+    pub at: Rational,
+    /// 跨度；`ZERO` = 一个"时刻"（点状意图，如"这里来一个转场"）。
+    pub duration: Rational,
+    /// 可选：希望落在哪条轨（空 = 由效果师定）。
+    pub track_id: Option<String>,
+    /// 最后一次写入的时钟（LWW 决胜依据，与属性覆盖同一条规则）。
+    pub last_write: Option<LogicalClock>,
+}
+
+impl EffectIntent {
+    /// 结束点（`at + duration`）；溢出或非法时长时返回 `None`。
+    #[must_use]
+    pub fn end(&self) -> Option<Rational> {
+        self.at.checked_add(self.duration)
+    }
+
+    /// 是不是"一个时刻"（跨度为零）。
+    #[must_use]
+    pub fn is_moment(&self) -> bool {
+        self.duration == Rational::ZERO
+    }
+
+    /// 时长是不是合法的（非负）。
+    #[must_use]
+    pub fn has_valid_span(&self) -> bool {
+        self.duration.num() >= 0 && self.at.num() >= 0
+    }
+}

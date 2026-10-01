@@ -136,12 +136,12 @@ impl Codec {
         //
         // 全量状态由 `recent_ops` 承载（新客户端按 op 流重建），因此功能上不缺口；
         // 但"snapshot 里没有时间线"这件事必须写下来，免得有人以为它是全量快照。
-        let snapshot = wire::snapshot_to_wire(&response.snapshot, &[], &[]);
+        let snapshot = wire::snapshot_to_wire(&response.snapshot, &[], &[], &[]);
         let bytes = wire::join_response_to_wire(&response, snapshot).encode_to_vec();
         self.sent(&bytes);
         let decoded = self.decode::<draftlink_proto::v1::JoinRoomResponse>(&bytes)?;
         self.received(bytes.len());
-        let (response, _tracks, _clips) =
+        let (response, _tracks, _clips, _intents) =
             wire::join_response_from_wire(&decoded).inspect_err(|_| self.fail())?;
         Ok(response)
     }

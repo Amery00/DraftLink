@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::time::{LogicalClock, OpId, Rational};
-use crate::types::{Anchor, Clip, DeletePolicy, PropertyValue, Track};
+use crate::types::{Anchor, Clip, DeletePolicy, EffectIntent, PropertyValue, Track};
 
 /// 移动片段（纵切骨架要打通的第一个闭环）。
 ///
@@ -81,6 +81,26 @@ pub struct SetTrackOp {
     pub track: Track,
 }
 
+/// 效果意图：写入或更新一条（CHG-2026-006，协议 0.5.0）。
+///
+/// 按 `intent.intent_id` 幂等覆盖；并发写同一条时按 `last_write`（LWW）决胜 ——
+/// 与属性覆盖**同一条规则**，不另立一套。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SetEffectIntentOp {
+    /// 意图本体。
+    pub intent: EffectIntent,
+}
+
+/// 删除一条效果意图（CHG-2026-006，协议 0.5.0）。
+///
+/// **没有回收区**（与 [`DeleteClipOp`] 相反）：意图是**标注**，不是素材 ——
+/// 删掉它就是"这里不需要效果了"，不存在"并发插入还要锚定到它"的问题。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoveEffectIntentOp {
+    /// 目标意图 id。
+    pub intent_id: String,
+}
+
 /// 撤销 / 重做。**按人独立**（WS1-05）：逆操作栈只影响本人的操作。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UndoOp {
@@ -117,6 +137,10 @@ pub enum Operation {
     SetProperty(SetPropertyOp),
     /// 轨道。
     SetTrack(SetTrackOp),
+    /// 效果意图：写入 / 更新（CHG-2026-006）。
+    SetEffectIntent(Box<SetEffectIntentOp>),
+    /// 效果意图：删除（CHG-2026-006）。
+    RemoveEffectIntent(RemoveEffectIntentOp),
     /// 撤销 / 重做。
     Undo(UndoOp),
 }
@@ -164,6 +188,8 @@ impl Op {
             Operation::DeleteClip(_) => "delete_clip",
             Operation::SetProperty(_) => "set_property",
             Operation::SetTrack(_) => "set_track",
+            Operation::SetEffectIntent(_) => "set_effect_intent",
+            Operation::RemoveEffectIntent(_) => "remove_effect_intent",
             Operation::Undo(_) => "undo",
         }
     }

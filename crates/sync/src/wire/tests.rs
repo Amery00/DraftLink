@@ -628,8 +628,8 @@ fn snapshot_round_trips_project_tracks_and_clips() {
         "插入之后必须真有片段，否则这条测试等于没测"
     );
 
-    let wire = snapshot_to_wire(&timeline.project, &tracks, &clips);
-    let (project, restored_tracks, restored_clips) =
+    let wire = snapshot_to_wire(&timeline.project, &tracks, &clips, &[]);
+    let (project, restored_tracks, restored_clips, _restored_intents) =
         snapshot_from_wire(&wire).unwrap_or_else(|e| unreachable!("{e}"));
 
     assert_eq!(project, timeline.project, "工程元数据必须保真");
@@ -703,8 +703,8 @@ fn snapshot_encoding_is_byte_deterministic() {
     let tracks: Vec<Track> = store.timeline.tracks.values().cloned().collect();
     let clips: Vec<Clip> = store.timeline.clips.values().cloned().collect();
 
-    let a = snapshot_to_wire(&store.timeline.project, &tracks, &clips).encode_to_vec();
-    let b = snapshot_to_wire(&store.timeline.project, &tracks, &clips).encode_to_vec();
+    let a = snapshot_to_wire(&store.timeline.project, &tracks, &clips, &[]).encode_to_vec();
+    let b = snapshot_to_wire(&store.timeline.project, &tracks, &clips, &[]).encode_to_vec();
     assert_eq!(a, b, "同一份快照两次编码必须逐字节相同");
 
     // 传入顺序被打乱也必须编出同样的字节（内部先排序）。
@@ -712,8 +712,13 @@ fn snapshot_encoding_is_byte_deterministic() {
     shuffled_tracks.reverse();
     let mut shuffled_clips = clips.clone();
     shuffled_clips.reverse();
-    let c = snapshot_to_wire(&store.timeline.project, &shuffled_tracks, &shuffled_clips)
-        .encode_to_vec();
+    let c = snapshot_to_wire(
+        &store.timeline.project,
+        &shuffled_tracks,
+        &shuffled_clips,
+        &[],
+    )
+    .encode_to_vec();
     assert_eq!(
         a, c,
         "传入顺序不得影响字节 —— 否则两端各自的迭代序会让快照不可比"
@@ -746,7 +751,7 @@ fn backfill_has_more_survives_the_wire_in_both_directions() {
         let bytes = encode(&wire);
         let decoded: v1::JoinRoomResponse =
             decode(&bytes).unwrap_or_else(|e| unreachable!("解码失败：{e}"));
-        let (back, _, _) =
+        let (back, _, _, _) =
             join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("转换失败：{e}"));
         assert_eq!(
             back.has_more, flag,
@@ -973,7 +978,7 @@ fn join_supports_presence_survives_the_wire_in_both_directions() {
         let bytes = encode(&wire);
         let decoded: v1::JoinRoomResponse =
             decode(&bytes).unwrap_or_else(|e| unreachable!("解码失败：{e}"));
-        let (back, _, _) =
+        let (back, _, _, _) =
             join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("转换失败：{e}"));
         assert_eq!(
             back.supports_presence, flag,
@@ -1005,10 +1010,122 @@ fn a_join_response_without_the_capability_field_reads_as_unsupported() {
     };
     let bytes = encode(&old);
     let decoded: v1::JoinRoomResponse = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
-    let (back, _, _) = join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    let (back, _, _, _) = join_response_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
     assert!(
         !back.supports_presence,
         "旧服务端（不带字段 6）必须被读成「不支持 presence」——\
          客户端据此不发标签 4，这条连接因此不会被旧服务端终止"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 效果意图（CHG-2026-006，协议 0.5.0）
+// ---------------------------------------------------------------------------
+
+/// 两条新 op **字节级往返逐字段保真**，且未知种类原样穿过。
+///
+/// 为什么"未知种类原样穿过"值得一条判据：它是这次契约变更的**核心纪律** ——
+/// 效果意图的种类是开放集合，把"不认识的种类"当成错误或默认值，就等于
+/// 让两个人在同一条时间线上一个看得到、一个看不到。
+#[test]
+fn effect_intent_ops_round_trip_byte_for_byte_and_keep_unknown_kinds() {
+    let intent = draftlink_model::EffectIntent {
+        intent_id: "i-1".to_string(),
+        // 一个"今天还不存在"的种类：必须原样保留。
+        kind: "某个未来的新效果".to_string(),
+        label: "这里要一个卡点转场".to_string(),
+        at: draftlink_model::Rational::micros(1_234_567),
+        // 除不尽的一帧（60fps = 50000/3 微秒）：时间量必须精确保真。
+        duration: draftlink_model::Rational::new(50_000, 3)
+            .unwrap_or_else(|| unreachable!("50000/3 是合法有理数")),
+        track_id: Some("track-video-1".to_string()),
+        last_write: Some(draftlink_model::LogicalClock::new(7, "alice", 3)),
+    };
+    let set =
+        draftlink_model::Operation::SetEffectIntent(Box::new(draftlink_model::SetEffectIntentOp {
+            intent: intent.clone(),
+        }));
+    let bytes = encode(&op_to_wire(&draftlink_model::envelope(
+        draftlink_model::OpId::new(draftlink_model::LogicalClock::new(7, "alice", 3)),
+        "room-1",
+        "0.1.0",
+        set,
+    )));
+    let decoded: v1::Op = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let back = op_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    match &back.kind {
+        draftlink_model::Operation::SetEffectIntent(payload) => {
+            assert_eq!(payload.intent.intent_id, intent.intent_id);
+            assert_eq!(
+                payload.intent.kind, intent.kind,
+                "未知种类必须原样穿过（不许报错、不许改写）"
+            );
+            assert_eq!(payload.intent.label, intent.label);
+            assert_eq!(payload.intent.at, intent.at);
+            assert_eq!(
+                payload.intent.duration, intent.duration,
+                "除不尽的一帧必须精确"
+            );
+            assert_eq!(payload.intent.track_id, intent.track_id);
+            assert_eq!(payload.intent.last_write, intent.last_write);
+        }
+        other => unreachable!("必须是 SetEffectIntent，实际 {other:?}"),
+    }
+
+    // 删除：同样往返保真。
+    let remove =
+        draftlink_model::Operation::RemoveEffectIntent(draftlink_model::RemoveEffectIntentOp {
+            intent_id: "i-1".to_string(),
+        });
+    let bytes = encode(&op_to_wire(&draftlink_model::envelope(
+        draftlink_model::OpId::new(draftlink_model::LogicalClock::new(8, "alice", 4)),
+        "room-1",
+        "0.1.0",
+        remove,
+    )));
+    let decoded: v1::Op = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    match op_from_wire(&decoded)
+        .unwrap_or_else(|e| unreachable!("{e}"))
+        .kind
+    {
+        draftlink_model::Operation::RemoveEffectIntent(payload) => {
+            assert_eq!(payload.intent_id, "i-1");
+        }
+        other => unreachable!("必须是 RemoveEffectIntent，实际 {other:?}"),
+    }
+
+    // JSON 落盘形态（`.dlproj` / IPC 用的那一条路）也必须往返保真。
+    let json = crate::op_json::op_to_json(&back);
+    let restored =
+        crate::op_json::op_from_json(&json).unwrap_or_else(|e| unreachable!("JSON 往返：{e}"));
+    assert_eq!(restored, back, "op JSON 必须逐字段往返");
+    // 快照里也带意图（新客户端靠它建状态）。
+    let wire_snapshot = snapshot_to_wire(
+        &draftlink_model::Project::empty("proj-wire", "意图快照"),
+        &[],
+        &[],
+        std::slice::from_ref(&intent),
+    );
+    let (_, _, _, intents) =
+        snapshot_from_wire(&wire_snapshot).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents.first().map(|i| i.kind.clone()),
+        Some("某个未来的新效果".to_string())
+    );
+    // 缺 `at` / `duration` 的记录必须报错（不许凭空补一个位置）。
+    let broken = v1::EffectIntent {
+        intent_id: "i-2".to_string(),
+        kind: "卡点转场".to_string(),
+        label: String::new(),
+        at: None,
+        duration: None,
+        track_id: String::new(),
+        last_write: None,
+    };
+    let err = match effect_intent_from_wire(&broken) {
+        Ok(_) => unreachable!("缺位置必须报错"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("at"), "{err}");
 }

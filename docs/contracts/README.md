@@ -107,6 +107,7 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 | CHG-2026-003 | 推送响应新增 `refused`：**终局拒绝必须回传发起端**，否则意图永久挂起（`docs/contracts/CHG-2026-003-refused-ops-must-be-reported.md`） | archived | 2026 | 2026-09-26 | 无 |
 | CHG-2026-004 | 时间型轨道的「位置」改为**派生结果**：位置意图是真相、布局是全局纯函数（B-52）（`docs/contracts/CHG-2026-004-timed-layout-is-derived-from-intent.md`） | archived | 2026 | 2026-09-27 | ADR-0002（修订） |
 | CHG-2026-005 | 推送响应里的修复项必须在**推送那一刻**落地，且**同一条只记一次**（G-68）（`docs/contracts/CHG-2026-005-repairs-visible-at-push-time.md`） | archived | 2026 | 2026-09-30 | 无 |
+| CHG-2026-006 | **效果意图进契约**：新增 `SetEffectIntent` / `RemoveEffectIntent` 两种 op 与 `Project.effect_intents`；`kind` 是**开放集合**（字符串，未知值原样保留）；写删按逻辑时钟 LWW 决胜、删除留墓碑（B-71）（`docs/contracts/CHG-2026-006-effect-intents.md`） | implemented | 2026 | 2026-10-01 | 无 |
 
 **消费者义务（由 CHG-2026-001 引入，所有实现方都必须遵守）**：
 

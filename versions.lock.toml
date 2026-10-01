@@ -35,6 +35,6 @@ artifact_registry = "internal://draftlink/third-party/ffmpeg"
 
 [protocol]
 # op 协议版本；与 proto/draftlink/VERSION 必须一致（CI 校验）
-protocol_version = "0.4.0"
+protocol_version = "0.5.0"
 model_version = "0.1.0"
 projection_version = "0.0.0"

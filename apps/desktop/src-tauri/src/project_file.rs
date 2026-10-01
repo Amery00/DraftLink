@@ -290,6 +290,33 @@ pub fn op_to_json(op: &Op) -> Json {
                 ),
             ]),
         ),
+        // 效果意图（CHG-2026-006）：与 `crates/sync/src/op_json.rs` 的 JSON 形状**逐字段一致**
+        // （同一个 `.dlproj` 也能被 sync 侧的解析器读），`kind` 原样存取。
+        Operation::SetEffectIntent(set) => (
+            "set_effect_intent",
+            Json::object(vec![
+                ("intent_id", Json::str(set.intent.intent_id.clone())),
+                ("kind", Json::str(set.intent.kind.clone())),
+                ("label", Json::str(set.intent.label.clone())),
+                ("at", rational_json(set.intent.at)),
+                ("duration", rational_json(set.intent.duration)),
+                (
+                    "track_id",
+                    Json::str(set.intent.track_id.clone().unwrap_or_default()),
+                ),
+                (
+                    "last_write",
+                    match &set.intent.last_write {
+                        Some(clock) => clock_json(clock),
+                        None => Json::Null,
+                    },
+                ),
+            ]),
+        ),
+        Operation::RemoveEffectIntent(remove) => (
+            "remove_effect_intent",
+            Json::object(vec![("intent_id", Json::str(remove.intent_id.clone()))]),
+        ),
         Operation::Undo(undo) => (
             "undo",
             Json::object(vec![

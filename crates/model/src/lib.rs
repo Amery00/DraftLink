@@ -36,7 +36,8 @@ pub use apply::{
 };
 pub use operations::{
     add_time, clock_of, envelope, is_from, DeleteClipOp, InsertClipOp, Intent, IntentState,
-    MoveClipOp, Op, Operation, SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
+    MoveClipOp, Op, Operation, RemoveEffectIntentOp, SetEffectIntentOp, SetPropertyOp, SetTrackOp,
+    TrimClipOp, UndoOp,
 };
 pub use playback::{
     frame_duration, frame_time, FollowStats, FrameDelta, FrameLayer, FramePlan, LayerId,
@@ -50,7 +51,7 @@ pub use timeline::{
 };
 pub use types::{
     logical_ticks_from_millis, Anchor, AnnotatedAnchor, Clip, DeletePolicy, DerivedSpan,
-    PropertyOverride, PropertyValue, ResolutionVia, Tombstone, Track, TrackKind,
+    EffectIntent, PropertyOverride, PropertyValue, ResolutionVia, Tombstone, Track, TrackKind,
 };
 
 /// 模型版本。与 `proto/draftlink/VERSION`、`versions.lock.toml` 的 `model_version` 同源，

@@ -33,9 +33,9 @@
 //! 未知 `kind` **必须报错**，不许跳过：跳过一条读不懂的 op 等于默默接受一份有洞的历史。
 
 use draftlink_model::{
-    Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp, LogicalClock, MoveClipOp, Op, OpId,
-    Operation, PropertyValue, Rational, SetPropertyOp, SetTrackOp, Timeline, Track, TrackKind,
-    TrimClipOp, UndoOp,
+    Anchor, Clip, DeleteClipOp, DeletePolicy, EffectIntent, InsertClipOp, LogicalClock, MoveClipOp,
+    Op, OpId, Operation, PropertyValue, Rational, RemoveEffectIntentOp, SetEffectIntentOp,
+    SetPropertyOp, SetTrackOp, Timeline, Track, TrackKind, TrimClipOp, UndoOp,
 };
 
 use crate::error::{SyncError, SyncResult};
@@ -182,6 +182,32 @@ pub fn op_to_json(op: &Op) -> Json {
                     Json::str(set.track.owner_hint.clone().unwrap_or_default()),
                 ),
             ]),
+        ),
+        Operation::SetEffectIntent(set) => (
+            "set_effect_intent",
+            Json::object(vec![
+                ("intent_id", Json::str(set.intent.intent_id.clone())),
+                // `kind` 是**开放集合** ⇒ 原样存取，不从字符串猜语义（CHG-2026-006）。
+                ("kind", Json::str(set.intent.kind.clone())),
+                ("label", Json::str(set.intent.label.clone())),
+                ("at", rational_json(set.intent.at)),
+                ("duration", rational_json(set.intent.duration)),
+                (
+                    "track_id",
+                    Json::str(set.intent.track_id.clone().unwrap_or_default()),
+                ),
+                (
+                    "last_write",
+                    match &set.intent.last_write {
+                        Some(clock) => clock_json(clock),
+                        None => Json::Null,
+                    },
+                ),
+            ]),
+        ),
+        Operation::RemoveEffectIntent(remove) => (
+            "remove_effect_intent",
+            Json::object(vec![("intent_id", Json::str(remove.intent_id.clone()))]),
         ),
         Operation::Undo(undo) => (
             "undo",
@@ -433,6 +459,47 @@ pub fn op_from_json(value: &Json) -> SyncResult<Op> {
                 },
             })
         }
+        "set_effect_intent" => Operation::SetEffectIntent(Box::new(SetEffectIntentOp {
+            intent: EffectIntent {
+                intent_id: need_str(payload, "intent_id", &ctx)?,
+                // **不校验 kind 的取值**：它是开放集合，未知种类必须原样穿过
+                // （CHG-2026-006 §2.2）—— 这里只要求它非空。
+                kind: {
+                    let kind = need_str(payload, "kind", &ctx)?;
+                    if kind.trim().is_empty() {
+                        return Err(malformed(format!(
+                            "{ctx}.kind 不能为空（空种类的意图没法给效果师看）"
+                        )));
+                    }
+                    kind
+                },
+                label: payload
+                    .get("label")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                at: rational_of(
+                    payload
+                        .get("at")
+                        .ok_or_else(|| malformed(format!("{ctx} 缺少 at")))?,
+                    &format!("{ctx}.at"),
+                )?,
+                duration: rational_of(
+                    payload
+                        .get("duration")
+                        .ok_or_else(|| malformed(format!("{ctx} 缺少 duration")))?,
+                    &format!("{ctx}.duration"),
+                )?,
+                track_id: optional_id(payload, "track_id"),
+                last_write: match payload.get("last_write") {
+                    None | Some(Json::Null) => None,
+                    Some(value) => Some(clock_of(value, &format!("{ctx}.last_write"))?),
+                },
+            },
+        })),
+        "remove_effect_intent" => Operation::RemoveEffectIntent(RemoveEffectIntentOp {
+            intent_id: need_str(payload, "intent_id", &ctx)?,
+        }),
         "undo" => Operation::Undo(UndoOp {
             actor: need_str(payload, "actor", &ctx)?,
             undone_op_ids: payload
