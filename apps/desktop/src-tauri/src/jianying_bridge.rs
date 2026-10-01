@@ -438,6 +438,153 @@ pub fn pairing_log_path_for(freeze_log_path: &Path) -> PathBuf {
     PathBuf::from(replaced)
 }
 
+/// **从某个冻结点派生到当前结构的人工迁移清单**（WS4-05）。
+///
+/// 三个来源拼在一起：① 冻结点记录给**切点**（`ops_included`）与旧结构指纹；
+/// ② 工程文件重放到那个切点 ⇒ **旧结构**；③ 配对表里那次冻结交付出去的草稿/成片
+/// ⇒ **受影响的交付**（"已应用于 D3 的剪映效果不会自动迁移"里的 D3 到底是谁）。
+///
+/// **只给清单，不做迁移**：本函数**没有**任何改写剪映草稿的分支（见 `migration` 模块文档）。
+///
+/// # Errors
+/// 读日志失败、切点越界、重放失败都返回可读的中文错误（**不返回一份空清单** ——
+/// 空清单会被读成"没什么要迁移的"）。
+pub fn plan_migration_from_freeze(
+    project_path: &Path,
+    freeze_id: u64,
+    current: &Timeline,
+) -> Result<draftlink_jianying::MigrationList, String> {
+    let freeze_log_path = freeze_log_path_for(project_path);
+    let log = draftlink_jianying::FreezeLog::open(&freeze_log_path).map_err(|e| e.to_string())?;
+    let record = log.get(freeze_id).ok_or_else(|| {
+        format!(
+            "冻结点日志里没有第 {freeze_id} 条（{}）",
+            freeze_log_path.display()
+        )
+    })?;
+    let (file, _loaded) = crate::project_file::load(project_path).map_err(|e| e.to_string())?;
+    // 切点越界 ⇒ `replay_to` 显式报错（不许悄悄截断到末尾）。
+    let cut =
+        crate::project_file::replay_to(&file, record.ops_included).map_err(|e| e.to_string())?;
+
+    let mut list = draftlink_jianying::plan_migration(&cut.timeline, current);
+    list.from_ops_included = Some(record.ops_included);
+    // 把"那次冻结交付了什么"填进去（配对表是我们账本里的事实，结构比较看不到它）。
+    let pairing = draftlink_jianying::PairingLog::open(pairing_log_path_for(&freeze_log_path))
+        .map_err(|e| e.to_string())?;
+    list.affected_deliveries = pairing
+        .trace_by_freeze(freeze_id)
+        .into_iter()
+        .map(|row| draftlink_jianying::AffectedDelivery {
+            pairing_id: row.pairing_id,
+            draft_hash: row.draft_hash.clone(),
+            delivered: row.delivered.clone(),
+        })
+        .collect();
+    if !list.affected_deliveries.is_empty() && !list.is_empty() {
+        list.notices.push(format!(
+            "这次冻结交付过 {} 份草稿 —— 它们的剪映效果都要按清单人工核对。",
+            list.affected_deliveries.len()
+        ));
+    }
+    Ok(list)
+}
+
+/// 迁移清单 → JSON（宿主交给前端时用）。
+#[must_use]
+pub fn migration_to_json(list: &draftlink_jianying::MigrationList) -> Json {
+    let changes: Vec<Json> = list
+        .changes
+        .iter()
+        .map(|change| {
+            Json::object(vec![
+                ("clip_id", Json::str(change.clip_id.clone())),
+                (
+                    "tracks",
+                    Json::Array(change.track_ids.iter().cloned().map(Json::str).collect()),
+                ),
+                (
+                    "kinds",
+                    Json::Array(
+                        change
+                            .kinds
+                            .iter()
+                            .map(|kind| Json::str(kind.label_zh().to_string()))
+                            .collect(),
+                    ),
+                ),
+                ("detail", Json::str(change.detail.clone())),
+            ])
+        })
+        .collect();
+    let shifts: Vec<Json> = list
+        .track_shifts
+        .iter()
+        .map(|shift| {
+            Json::object(vec![
+                ("track_id", Json::str(shift.track_id.clone())),
+                ("shift_micros", Json::Int(shift.shift_micros)),
+                (
+                    "affected",
+                    Json::Int(i64::try_from(shift.affected).unwrap_or(i64::MAX)),
+                ),
+            ])
+        })
+        .collect();
+    let deliveries: Vec<Json> = list
+        .affected_deliveries
+        .iter()
+        .map(|delivery| {
+            Json::object(vec![
+                (
+                    "pairing_id",
+                    Json::Int(i64::try_from(delivery.pairing_id).unwrap_or(i64::MAX)),
+                ),
+                ("draft_hash", Json::str(delivery.draft_hash.clone())),
+                (
+                    "delivered_name",
+                    match &delivery.delivered {
+                        Some(file) => Json::str(file.name.clone()),
+                        None => Json::Null,
+                    },
+                ),
+            ])
+        })
+        .collect();
+    Json::object(vec![
+        (
+            "from_ops_included",
+            match list.from_ops_included {
+                Some(value) => Json::Int(i64::try_from(value).unwrap_or(i64::MAX)),
+                None => Json::Null,
+            },
+        ),
+        ("from_fingerprint", Json::str(list.from_fingerprint.clone())),
+        ("to_fingerprint", Json::str(list.to_fingerprint.clone())),
+        (
+            "affected_clips",
+            Json::Int(i64::try_from(list.affected_clips()).unwrap_or(i64::MAX)),
+        ),
+        ("changes", Json::Array(changes)),
+        ("track_shifts", Json::Array(shifts)),
+        ("affected_deliveries", Json::Array(deliveries)),
+        (
+            "notices",
+            Json::Array(list.notices.iter().cloned().map(Json::str).collect()),
+        ),
+        (
+            "pending_effect_intents",
+            Json::Array(
+                list.pending_effect_intents
+                    .iter()
+                    .cloned()
+                    .map(Json::str)
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
 /// 原子写：临时文件 → `sync_all` → `rename`。
 ///
 /// 直接写 `draft_content.json` 时，写到一半崩溃会留下**半截 JSON** ——
@@ -1319,6 +1466,154 @@ mod tests {
         let value = outcome_to_json(&outcome);
         assert!(value.get("freeze").is_some());
         assert!(value.get("freeze_error").and_then(Json::as_str).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 二次结构改动的迁移清单（WS4-05）------------------------------------
+
+    /// **从冻结点算迁移清单**：切点、旧结构、受影响的交付三样都要有。
+    ///
+    /// 走的是完整路径：真的工程文件（含 op 流）→ 真的冻结点日志 → 真的配对表
+    /// → 真的结构改动 → 清单。它要回答的正是设计文档那句话里的"D3 到底是谁"。
+    #[test]
+    fn a_freeze_point_derives_a_migration_list_naming_the_affected_deliveries() {
+        let dir = temp_dir("migration");
+        let project_path = dir.join("film.dlproj");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+
+        // ① 工程文件：来自**已确认的 op 流**（这样才有东西可以重放到切点）。
+        let mut store = timeline_with_two_clips();
+        let request = request_for(&store.timeline);
+        let file = crate::project_file::project_file_of(&store, draftlink_model::SKELETON_ROOM);
+        let op_count = u64::try_from(file.ops.len()).unwrap_or(0);
+        assert!(op_count > 0, "夹具自检：工程文件里必须有 op 流");
+        crate::project_file::save(&project_path, &file)
+            .unwrap_or_else(|e| unreachable!("保存工程：{e}"));
+
+        // ② 导出（切点 = 当前全部 op）：这一次就是"已经交付出去"的那一次。
+        let freeze = FreezeRequest {
+            log_path: freeze_log_path_for(&project_path),
+            ops_included: op_count,
+            clock: store.clock(),
+        };
+        let outcome = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+            .unwrap_or_else(|e| unreachable!("导出：{e}"));
+        let freeze_id = outcome
+            .freeze
+            .as_ref()
+            .map(|recorded| recorded.freeze_id)
+            .unwrap_or_else(|| unreachable!("必须有冻结点"));
+
+        // ③ 结构改一下：删掉一个片段（工程文件仍是旧的 ⇒ 重放切点得到旧结构）。
+        let victim = store
+            .timeline
+            .clips
+            .values()
+            .map(|clip| clip.clip_id.clone())
+            .next()
+            .unwrap_or_default();
+        let op = draftlink_model::envelope(
+            store.next_op_id(),
+            draftlink_model::SKELETON_ROOM,
+            store.timeline.project.model_version.clone(),
+            draftlink_model::Operation::DeleteClip(draftlink_model::DeleteClipOp {
+                clip_id: victim.clone(),
+                policy: draftlink_model::DeletePolicy::Eager,
+                recycle_window_ms: 0,
+            }),
+        );
+        let _ = store.apply(&op);
+        let _ = store.drain_deferred();
+
+        // ④ 清单：切点对得上、那一处删除被报出来、受影响的交付被点名。
+        let list = plan_migration_from_freeze(&project_path, freeze_id, &store.timeline)
+            .unwrap_or_else(|e| unreachable!("算清单：{e}"));
+        assert_eq!(list.from_ops_included, Some(op_count));
+        // 删掉第一段之后，**后面那段会跟着前移** —— 所以清单里应当有两条：
+        // "删了 c1" + "c2 前移 1 秒"。只报一条才是漏报（这正是 L2 的"完整性"要防的）。
+        assert_eq!(
+            list.affected_clips(),
+            2,
+            "删除 + 波纹位移都要报：{:?}",
+            list.changes
+        );
+        let removed = list
+            .changes
+            .iter()
+            .find(|change| change.clip_id == victim)
+            .unwrap_or_else(|| unreachable!("被删的片段必须在清单里：{:?}", list.changes));
+        assert!(
+            removed
+                .kinds
+                .contains(&draftlink_jianying::ClipChangeKind::Removed),
+            "{removed:?}"
+        );
+        assert_eq!(
+            list.count_of(draftlink_jianying::ClipChangeKind::Moved),
+            1,
+            "跟着前移的那一段也要报：{:?}",
+            list.changes
+        );
+        assert_eq!(
+            list.affected_deliveries.len(),
+            1,
+            "那次冻结交付过 1 份草稿，必须点出来：{:?}",
+            list.affected_deliveries
+        );
+        assert_eq!(
+            list.affected_deliveries
+                .first()
+                .map(|delivery| delivery.pairing_id),
+            Some(1)
+        );
+        assert!(
+            list.notices
+                .iter()
+                .any(|notice| notice.contains("不会自动迁移")),
+            "提示必须写明不会自动迁移：{:?}",
+            list.notices
+        );
+        assert!(
+            list.notices
+                .iter()
+                .any(|notice| notice.contains("交付过 1 份草稿")),
+            "提示里要说清是哪次交付：{:?}",
+            list.notices
+        );
+
+        // ⑤ JSON 要给前端三样：切点、变化、受影响交付（外加"效果意图还没有"这一列）。
+        let value = migration_to_json(&list);
+        assert_eq!(
+            value.get("from_ops_included").and_then(Json::as_i64),
+            Some(i64::try_from(op_count).unwrap_or(i64::MAX))
+        );
+        assert_eq!(value.get("affected_clips").and_then(Json::as_i64), Some(2));
+        assert_eq!(
+            value
+                .get("affected_deliveries")
+                .and_then(Json::as_array)
+                .map(<[Json]>::len),
+            Some(1)
+        );
+        assert!(
+            value
+                .get("pending_effect_intents")
+                .and_then(Json::as_array)
+                .is_some_and(<[Json]>::is_empty),
+            "效果意图还没落地 ⇒ 这一列必须是空数组（不许假装列过）"
+        );
+
+        // ⑥ 不存在的冻结点必须报错（不许拿"最近的一条"凑合）。
+        let err = match plan_migration_from_freeze(
+            &project_path,
+            freeze_id.saturating_add(9),
+            &store.timeline,
+        ) {
+            Ok(_) => unreachable!("不存在的冻结点必须报错"),
+            Err(err) => err,
+        };
+        assert!(err.contains("没有第"), "错误要写清原因：{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

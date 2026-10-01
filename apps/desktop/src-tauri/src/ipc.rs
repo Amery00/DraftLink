@@ -450,7 +450,6 @@ pub fn export_draft(
 }
 
 /// `probe_jianying_env`：探测本机剪映环境（WS4-07 / G-47）。
-///
 /// 返回 JSON 文本：`{user_data, app_version, drafts_root{path,source,configured_missing},
 /// draft_count, drafts[], notes[], summary}`；探测不到时返回 `{"found": false}` ——
 /// **不返回一个空壳**，前端据此提示"没有检测到剪映"。
@@ -462,6 +461,25 @@ pub fn probe_jianying_env() -> IpcResult<String> {
             "found",
             crate::json::Json::Bool(false),
         )]))),
+    }
+}
+
+/// `plan_migration`：**从某个冻结点派生到当前结构**的人工迁移清单（WS4-05）。
+///
+/// 这是"二次结构改动"那条提示的后端：前端拿到清单之后要**明确告诉用户**
+/// "已应用于剪映的效果不会自动迁移"，并把受影响的片段与交付摆出来。
+/// **本命令不改任何东西**（没有自动迁移这条路，见 `jianying_bridge` 的迁移文档）。
+#[tauri::command]
+pub fn plan_migration(state: State<'_, SharedShell>, freeze_id: u64) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let Some(project_path) = shell.project_file() else {
+        return Err("工程还没有保存过：不知道把它派生到了哪里，也读不到旧结构".to_string());
+    };
+    // 比较的是**当前画面**（合成视图）：用户看到的形状才是"要迁移到的那一份"。
+    let current = shell.store().timeline.clone();
+    match jianying_bridge::plan_migration_from_freeze(project_path, freeze_id, &current) {
+        Ok(list) => Ok(render(&jianying_bridge::migration_to_json(&list))),
+        Err(message) => Err(message),
     }
 }
 
@@ -603,6 +621,7 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::should_auto_save,
             $crate::ipc::export_draft,
             $crate::ipc::probe_jianying_env,
+            $crate::ipc::plan_migration,
             $crate::ipc::export_evidence_pack_text,
             $crate::ipc::export_evidence_bundle,
             $crate::ipc::journal_len,

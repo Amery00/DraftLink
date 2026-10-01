@@ -79,6 +79,17 @@ pub enum ProjectFileError {
     /// 文件结构不对（缺字段、类型不符）。
     #[error("工程文件结构不对：{0}")]
     Malformed(String),
+    /// 切点越界：工程文件里只有 `available` 条 op，却要求重放到第 `requested` 条。
+    #[error(
+        "工程文件的 op 流只有 {available} 条，但冻结点说切点在第 {requested} 条 —— \
+         不能悄悄截断到末尾（那会让迁移清单比较错的两份结构，用户会看到「没什么要迁移的」）"
+    )]
+    OpsCutOutOfRange {
+        /// 冻结点记录的切点。
+        requested: u64,
+        /// 文件里实际有多少条 op。
+        available: u64,
+    },
     /// 重放结果与文件里记录的快照指纹不一致 ⇒ 文件损坏或被改过。
     #[error(
         "工程文件自检失败：重放 op 流得到的状态与文件记录的指纹不一致\
@@ -522,6 +533,33 @@ pub fn replay(file: &ProjectFile) -> Result<LoadedProject, ProjectFileError> {
     })
 }
 
+/// 把工程文件重放到**某一个切点**（前 `ops_included` 条 op）得到当时的结构。
+///
+/// 冻结点记录的正是这个切点（WS4-01）⇒"从冻结点 v12 派生 v13"这类判断需要它
+/// （WS4-05 的人工迁移清单）。
+///
+/// **切点越界必须显式失败**：悄悄截断到末尾会让迁移清单比较**错的两份结构**，
+/// 而用户看到的是"没什么要迁移的"——那是最坏的一种错（比报错更糟）。
+///
+/// # Errors
+/// [`ProjectFileError::OpsCutOutOfRange`]（切点超过 op 总数）；重放本身的错误见 [`replay`] 的说明。
+pub fn replay_to(file: &ProjectFile, ops_included: u64) -> Result<TimelineStore, ProjectFileError> {
+    let available = u64::try_from(file.ops.len()).unwrap_or(u64::MAX);
+    if ops_included > available {
+        return Err(ProjectFileError::OpsCutOutOfRange {
+            requested: ops_included,
+            available,
+        });
+    }
+    let mut store = TimelineStore::new(file.project.clone(), "__project_file_cut__");
+    let take = usize::try_from(ops_included).unwrap_or(usize::MAX);
+    for op in file.ops.iter().take(take) {
+        let _ = store.apply(op);
+    }
+    let _ = store.drain_deferred();
+    Ok(store)
+}
+
 /// 打开工程文件。
 pub fn load(path: &Path) -> Result<(ProjectFile, LoadedProject), ProjectFileError> {
     let text = std::fs::read_to_string(path).map_err(|e| ProjectFileError::Read {
@@ -835,5 +873,70 @@ mod tests {
         assert_eq!(with_project_extension(&q), q, "扩展名比对应忽略大小写");
         let r = PathBuf::from("a/b/c");
         assert_eq!(with_project_extension(&r), PathBuf::from("a/b/c.dlproj"));
+    }
+
+    /// **切点越界必须显式报错**（WS4-05 的迁移清单靠它）。
+    ///
+    /// 悄悄截断到末尾是最坏的失败形态：用户会看到"没什么要迁移的"，
+    /// 而实际上比较的是**两份错的结构**。因此这里把越界钉成一条判据。
+    #[test]
+    fn replaying_to_a_cut_beyond_the_op_stream_is_refused() {
+        let mut store = draftlink_model::skeleton_timeline("alice");
+        let op = draftlink_model::envelope(
+            store.next_op_id(),
+            draftlink_model::SKELETON_ROOM,
+            store.timeline.project.model_version.clone(),
+            draftlink_model::Operation::InsertClip(Box::new(draftlink_model::InsertClipOp {
+                clip: draftlink_model::Clip {
+                    clip_id: "c1".to_string(),
+                    track_id: "track-video-1".to_string(),
+                    asset_id: "draftlink-asset-v1:sha256:c1:100".to_string(),
+                    source_in: Rational::micros(0),
+                    source_out: Rational::micros(1_000_000),
+                    anchor: draftlink_model::Anchor::tail(),
+                    order_clock: None,
+                    start: Rational::ZERO,
+                    cut_clock: None,
+                    place_clock: None,
+                    properties: Vec::new(),
+                    tombstone: None,
+                },
+                anchor: draftlink_model::Anchor::tail(),
+                on_anchor_deleted: draftlink_model::DeletePolicy::Recycle,
+            })),
+        );
+        let _ = store.apply(&op);
+        let _ = store.drain_deferred();
+        let file = project_file_of(&store, draftlink_model::SKELETON_ROOM);
+        let available = u64::try_from(file.ops.len()).unwrap_or(0);
+        assert!(available > 0, "夹具自检：文件里必须有 op");
+
+        // 切点正好在末尾：合法，而且重放出来的指纹与文件记录的一致。
+        let full = replay_to(&file, available)
+            .unwrap_or_else(|e| unreachable!("切点 = 全部 op 必须合法：{e}"));
+        assert_eq!(full.state_fingerprint(), file.snapshot.state_fingerprint);
+        // 切点在中间：合法，而且**不是**全量状态（少应用了 op）。
+        let partial = replay_to(&file, available.saturating_sub(1))
+            .unwrap_or_else(|e| unreachable!("中间切点必须合法：{e}"));
+        assert_ne!(
+            partial.state_fingerprint(),
+            file.snapshot.state_fingerprint,
+            "少应用一条 op 就不该得到同一个状态（夹具自检）"
+        );
+        // 越界：必须报错，而不是悄悄截断。
+        let err = match replay_to(&file, available.saturating_add(1)) {
+            Ok(_) => unreachable!("越界必须报错"),
+            Err(err) => err,
+        };
+        match err {
+            ProjectFileError::OpsCutOutOfRange {
+                requested,
+                available: seen,
+            } => {
+                assert_eq!(requested, available.saturating_add(1));
+                assert_eq!(seen, available);
+            }
+            other => unreachable!("必须是 OpsCutOutOfRange，实际 {other:?}"),
+        }
     }
 }

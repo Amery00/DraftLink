@@ -13,6 +13,7 @@
 //! | **真实剪映环境探测**（草稿目录 / 本机版本 / 既有草稿内容可读性，B3/IT11） | **真实实现**（三处来源按序推导 + 只接受存在的目录 + 版本是配置推断且来源可见；本机实测 9.5.0 的草稿内容是**加密**的 ⇒ 见 G-80） | WS4-07 / G-47 |
 //! | **配对表**（结构 ↔ 我们的草稿 ↔ 成片；成片由人登记，B3/IT12） | **真实实现**（只追加 + 链校验；三列各自可溯源；空身份拒绝、同一成片两份候选都返回） | WS4-04 |
 //! | **只追加链式日志**（冻结点与配对表共用的那一份实现） | **真实实现**（记录指纹 / 链 / 编号三道关；末尾半截尾巴可见并会被截掉；末尾截断与整链重写查不出 ⇒ G-79） | WS4-01 / WS4-04 |
+//! | **二次结构改动的人工迁移清单**（B3/IT12） | **真实实现**（片段级：六类变化 + 序列轨整体位移 + 受影响的已交付记录；**只提示、不做自动迁移**；"需重做的效果意图"要等 WS4-03 ⇒ G-82） | WS4-05 |
 //!
 //! # 三条纪律
 //! 1. **不重写工程模型**：投影位置一律取自 `draftlink-model` 的派生引擎
@@ -38,6 +39,7 @@
 pub mod chain;
 pub mod env;
 pub mod freeze;
+pub mod migration;
 pub mod pairing;
 pub mod projector;
 pub mod schema;
@@ -58,6 +60,10 @@ pub use freeze::{
     FreezeRecord, FREEZE_FORMAT_VERSION, FREEZE_LOG_SUFFIX,
 };
 
+pub use migration::{
+    plan_migration, AffectedDelivery, ClipChange, ClipChangeKind, ClipSnapshot, MigrationList,
+    TrackShift, NO_AUTOMATION_NOTICE,
+};
 pub use pairing::{
     DeliveredFile, PairingError, PairingInput, PairingLog, PairingRecord, PairingTrace,
     PAIRING_FORMAT_VERSION, PAIRING_LOG_SUFFIX,
