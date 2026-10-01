@@ -641,6 +641,216 @@ pub fn subtitle_clip(project_id: &str, track_id: &str, cue: &SrtCue) -> draftlin
     }
 }
 
+// ---------------------------------------------------------------------------
+// 回贴导出（SP6 的降级路径："单向导入 + 人工回贴"）
+// ---------------------------------------------------------------------------
+
+/// 从片段属性里读一个键，**按 LWW 决胜**（取 `last_write` 最大的那一条）。
+///
+/// 为什么不直接 `find(...)` 取第一条：模型的 `apply` 会把同一个键**折叠成一条**
+/// （每次写入替换上一条），所以"一个键只有一条"在**经过 apply 的状态里**成立；
+/// 但读的一方**不该依赖**这个前提 —— 手搓的夹具、从别的来源合并进来的一份快照、
+/// 以及将来可能出现的"保留历史的属性"都会出现一个键多条记录。
+/// 那时"取第一条"就会**读出旧值**，而属性契约说的是 **LWW**。
+/// 本轮的判据当场抓到了这一点（我第一版就是 `find`，测试里第二次写入根本没生效）。
+#[must_use]
+pub fn property_text(clip: &draftlink_model::Clip, key: &str) -> Option<String> {
+    clip.properties
+        .iter()
+        .filter(|property| property.key == key)
+        .max_by(|left, right| left.last_write.cmp(&right.last_write))
+        .and_then(|property| property.value.as_str().map(str::to_string))
+}
+
+/// 这句字幕**现在的**文本（校订结果）。
+#[must_use]
+pub fn subtitle_text_of(clip: &draftlink_model::Clip) -> Option<String> {
+    property_text(clip, SUBTITLE_TEXT_KEY)
+}
+
+/// 这句字幕的**负责人**（没人认领时为 `None`）。
+#[must_use]
+pub fn subtitle_owner_of(clip: &draftlink_model::Clip) -> Option<String> {
+    property_text(clip, SUBTITLE_OWNER_KEY)
+}
+
+/// 把时间线上的字幕片段导出成一份 SRT（**校订结果**，给人贴回剪映）。
+///
+/// 三条口径（都写进判据）：
+/// 1. **按时间排序**：剪映只认时间顺序，原文件里的乱序不能带到导出件里；
+/// 2. **时间是片段的时间**（起点 + 派生时长换算出的出点），**不是**原文件的时间 ——
+///    校订过程中有人调过位置，导出件必须反映**当前**的形状；
+/// 3. **已删除的片段不进导出件**（墓碑 = 用户删掉了这句）。
+#[must_use]
+pub fn export_reviewed_srt(clips: &[&draftlink_model::Clip]) -> SrtDocument {
+    let mut live: Vec<&draftlink_model::Clip> = clips
+        .iter()
+        .copied()
+        .filter(|clip| !clip.is_deleted())
+        .collect();
+    live.sort_by(|left, right| {
+        left.start
+            .cmp(&right.start)
+            .then_with(|| left.clip_id.cmp(&right.clip_id))
+    });
+    let cues = live
+        .iter()
+        .enumerate()
+        .map(|(position, clip)| {
+            let duration = clip
+                .source_out
+                .to_micros_floor()
+                .saturating_sub(clip.source_in.to_micros_floor())
+                .max(0);
+            SrtCue {
+                index: u64::try_from(position).unwrap_or(0) + 1,
+                start: clip.start,
+                end: Rational::micros(clip.start.to_micros_floor().saturating_add(duration)),
+                // 文本取校订结果；**没有**那条属性时退化为空串并在报告里点出来
+                // （宁可导出空句让人补，也不静默丢掉这一句的时间轴）。
+                text: subtitle_text_of(clip).unwrap_or_default(),
+            }
+        })
+        .collect();
+    SrtDocument {
+        cues,
+        notes: Vec::new(),
+    }
+}
+
+/// 校订报告（人看的那份）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewReport {
+    /// 句数（活着的字幕片段数）。
+    pub cues: usize,
+    /// 每人的句数（有序）。
+    pub per_actor: BTreeMap<String, usize>,
+    /// **没人认领**的句子（按时间顺序的序号）。
+    pub unclaimed: Vec<u64>,
+    /// **文本为空**的句子（要补）—— 空文本在剪映里就是一句空白字幕。
+    pub empty_text: Vec<u64>,
+    /// **文本被改过**的句子（与原文件不同）。
+    pub changed: Vec<u64>,
+    /// 被删掉的句子（原文件里有、时间线上没有）—— 删除也是校订决定，必须可见。
+    pub removed: Vec<u64>,
+    /// 说明（可见）。
+    pub notes: Vec<String>,
+}
+
+impl ReviewReport {
+    /// 有没有需要人再看一眼的东西。
+    #[must_use]
+    pub fn needs_attention(&self) -> bool {
+        !self.unclaimed.is_empty() || !self.empty_text.is_empty() || !self.removed.is_empty()
+    }
+}
+
+/// 出一份校订报告：**认领情况 + 空文本 + 改过的句子 + 删掉的句子**。
+///
+/// `original` 是导入时那份 SRT（用来判断"改过"与"删掉"）；
+/// `clips` 是时间线上当前的字幕片段。
+#[must_use]
+pub fn review_report(original: &SrtDocument, clips: &[&draftlink_model::Clip]) -> ReviewReport {
+    let live: Vec<&draftlink_model::Clip> = clips
+        .iter()
+        .copied()
+        .filter(|clip| !clip.is_deleted())
+        .collect();
+    let mut per_actor: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unclaimed: Vec<u64> = Vec::new();
+    let mut empty_text: Vec<u64> = Vec::new();
+    let mut changed: Vec<u64> = Vec::new();
+    let mut present: BTreeSet<String> = BTreeSet::new();
+
+    let mut ordered = live.clone();
+    ordered.sort_by(|left, right| {
+        left.start
+            .cmp(&right.start)
+            .then_with(|| left.clip_id.cmp(&right.clip_id))
+    });
+    for (position, clip) in ordered.iter().enumerate() {
+        let number = u64::try_from(position).unwrap_or(0) + 1;
+        match subtitle_owner_of(clip) {
+            Some(owner) if !owner.trim().is_empty() => {
+                *per_actor.entry(owner).or_insert(0) += 1;
+            }
+            _ => unclaimed.push(number),
+        }
+        let text = subtitle_text_of(clip).unwrap_or_default();
+        if text.trim().is_empty() {
+            empty_text.push(number);
+        }
+        if let Some(key) = property_text(clip, SUBTITLE_CUE_KEY) {
+            present.insert(key.clone());
+            // 原句里找得到 ⇒ 比文本；找不到 ⇒ 它是新加的（不算"改过"）。
+            if let Some(original_cue) = original.cues.iter().find(|cue| cue.cue_key() == key) {
+                if original_cue.text != text {
+                    changed.push(number);
+                }
+            }
+        }
+    }
+
+    // 删掉的句子：原文件里有、时间线上没有（按原文件顺序报序号）。
+    let removed: Vec<u64> = original
+        .cues
+        .iter()
+        .filter(|cue| !present.contains(&cue.cue_key()))
+        .map(|cue| cue.index)
+        .collect();
+
+    let mut notes = Vec::new();
+    if !unclaimed.is_empty() {
+        notes.push(format!(
+            "还有 {} 句没人认领 —— 它们可能根本没被人看过",
+            unclaimed.len()
+        ));
+    }
+    if !empty_text.is_empty() {
+        notes.push(format!(
+            "{} 句文本是空的（在剪映里会是一句空白字幕），请补上",
+            empty_text.len()
+        ));
+    }
+    if !removed.is_empty() {
+        notes.push(format!(
+            "{} 句在原文件里有、时间线上没有 —— 删除也是校订决定，请确认是有意删的",
+            removed.len()
+        ));
+    }
+    if notes.is_empty() {
+        notes.push("全部句子都已认领、都有文本，且没有句子被删 —— 可以直接回贴。".to_string());
+    }
+
+    ReviewReport {
+        cues: live.len(),
+        per_actor,
+        unclaimed,
+        empty_text,
+        changed,
+        removed,
+        notes,
+    }
+}
+
+/// 把报告写成一段人读的文本（**确定**：同一份报告永远同一段文字）。
+#[must_use]
+pub fn review_report_text(report: &ReviewReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("字幕校订报告：共 {} 句\n", report.cues));
+    for (actor, count) in &report.per_actor {
+        out.push_str(&format!("  {actor}：{count} 句\n"));
+    }
+    out.push_str(&format!("  已改：{} 句\n", report.changed.len()));
+    out.push_str(&format!("  未认领：{} 句\n", report.unclaimed.len()));
+    out.push_str(&format!("  空文本：{} 句\n", report.empty_text.len()));
+    out.push_str(&format!("  已删除：{} 句\n", report.removed.len()));
+    for note in &report.notes {
+        out.push_str(&format!("  · {note}\n"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     // 测试代码允许 unwrap/expect/panic —— 生产路径由 workspace lint 禁止。
@@ -897,6 +1107,194 @@ mod tests {
             ),
             Err(SubtitleError::BadAssignment { .. })
         ));
+    }
+
+    /// **回贴导出**：校订结果导出成 SRT（按时间排序、时间是**当前**的、已删除的不进导出件）。
+    #[test]
+    fn exporting_reviewed_cues_sorts_by_time_and_uses_current_times() {
+        // 三条片段：故意插成乱序，其中一条被删、一条被改过文本、一条没人认领。
+        let original = SrtDocument {
+            cues: vec![
+                cue(1, 1_000, 2_000, "原一"),
+                cue(2, 3_000, 4_000, "原二"),
+                cue(3, 5_000, 6_000, "原三"),
+            ],
+            notes: Vec::new(),
+        };
+        let mut clips: Vec<draftlink_model::Clip> = original
+            .cues
+            .iter()
+            .map(|cue| subtitle_clip("proj", "track-subtitle-1", cue))
+            .collect();
+        // 第三条：删掉（墓碑）。
+        if let Some(third) = clips.get_mut(2) {
+            third.tombstone = Some(draftlink_model::Tombstone {
+                deleted_by: "小王".to_string(),
+                deleted_at: draftlink_model::LogicalClock::new(9, "小王", 9),
+                recycle_window_ms: 0,
+                policy: draftlink_model::DeletePolicy::Eager,
+            });
+        }
+        // 第一条：改文本 + 认领；位置也往前挪（导出必须反映**当前**时间）。
+        if let Some(first) = clips.first_mut() {
+            first.properties.push(draftlink_model::PropertyOverride {
+                key: SUBTITLE_TEXT_KEY.to_string(),
+                value: serde_json::json!("改过的第一句"),
+                last_write: draftlink_model::LogicalClock::new(5, "小王", 5),
+            });
+            first.properties.push(draftlink_model::PropertyOverride {
+                key: SUBTITLE_OWNER_KEY.to_string(),
+                value: serde_json::json!("小王"),
+                last_write: draftlink_model::LogicalClock::new(5, "小王", 5),
+            });
+            first.start = Rational::micros(500_000);
+        }
+        // 第二条：认领但没改。
+        if let Some(second) = clips.get_mut(1) {
+            second.properties.push(draftlink_model::PropertyOverride {
+                key: SUBTITLE_OWNER_KEY.to_string(),
+                value: serde_json::json!("小李"),
+                last_write: draftlink_model::LogicalClock::new(6, "小李", 6),
+            });
+        }
+        let refs: Vec<&draftlink_model::Clip> = clips.iter().collect();
+
+        // 导出：两条（第三条被删），按时间排序（改过的那条现在在 0.5s ⇒ 排最前）。
+        let exported = export_reviewed_srt(&refs);
+        assert_eq!(exported.len(), 2, "已删除的片段不进导出件");
+        let first = exported.cues.first().expect("第一条");
+        assert_eq!(
+            first.start.to_micros_floor(),
+            500_000,
+            "时间是**当前**的时间"
+        );
+        assert_eq!(first.text, "改过的第一句", "导出的是校订结果");
+        assert_eq!(
+            first.end.to_micros_floor(),
+            1_500_000,
+            "出点 = 起点 + 片段时长（不是原文件的出点）"
+        );
+        assert_eq!(
+            exported.cues.get(1).map(|cue| cue.text.clone()),
+            Some("原二".to_string())
+        );
+        // 导出件自己是合法 SRT（往返保真）。
+        round_trip_is_lossless(&exported).expect("导出件必须能读回来");
+
+        // 报告：认领 / 空文本 / 改过 / 删除四类都要点名。
+        let report = review_report(&original, &refs);
+        assert_eq!(report.cues, 2);
+        assert_eq!(report.per_actor.get("小王").copied(), Some(1));
+        assert_eq!(report.per_actor.get("小李").copied(), Some(1));
+        assert!(report.unclaimed.is_empty(), "两条都认领了");
+        assert!(report.empty_text.is_empty(), "两条都有文本");
+        assert_eq!(report.changed, vec![1], "改过的是第 1 条（按当前时间排序）");
+        assert_eq!(report.removed, vec![3], "删掉的是原文件第 3 句");
+        assert!(report.needs_attention(), "有删除就必须让人看一眼");
+        let text = review_report_text(&report);
+        assert!(
+            text.contains("小王：1 句") && text.contains("已删除：1 句"),
+            "{text}"
+        );
+        assert!(text.contains("删除也是校订决定"), "{text}");
+    }
+
+    /// 没人认领 / 空文本都要**点名**（它们是最容易漏掉的两种"没做完"）。
+    #[test]
+    fn the_report_names_unclaimed_and_empty_cues() {
+        let original = SrtDocument {
+            cues: vec![cue(1, 0, 1_000, "原文"), cue(2, 2_000, 3_000, "原文二")],
+            notes: Vec::new(),
+        };
+        let mut clips: Vec<draftlink_model::Clip> = original
+            .cues
+            .iter()
+            .map(|cue| subtitle_clip("proj", "track", cue))
+            .collect();
+        // 第二条：把文本清空。
+        if let Some(second) = clips.get_mut(1) {
+            second.properties.push(draftlink_model::PropertyOverride {
+                key: SUBTITLE_TEXT_KEY.to_string(),
+                value: serde_json::json!("   "),
+                last_write: draftlink_model::LogicalClock::new(3, "alice", 3),
+            });
+        }
+        let refs: Vec<&draftlink_model::Clip> = clips.iter().collect();
+        let report = review_report(&original, &refs);
+        assert_eq!(report.unclaimed, vec![1, 2], "两条都没人认领");
+        assert_eq!(report.empty_text, vec![2], "第二条文本是空白");
+        assert_eq!(
+            report.changed,
+            vec![2],
+            "空白**也是**与原文不同 —— `changed` 是事实（文本变了），`empty_text` 是另一件事\
+             （它现在不可用）。两张表回答不同问题，因此允许重叠；我第一版断言它们互斥，是错的"
+        );
+        assert!(report.needs_attention());
+        let text = review_report_text(&report);
+        assert!(
+            text.contains("没人认领") && text.contains("空白字幕"),
+            "{text}"
+        );
+    }
+
+    /// **L2 属性**：任何时间线状态导出的 SRT 都能读回来，而且逐句对得上。
+    mod export_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn any_reviewed_timeline_exports_a_readable_srt(
+                texts in proptest::collection::vec("[^\\r\\n]{0,10}", 1..8),
+                starts in proptest::collection::vec(0u32..20_000, 1..8),
+            ) {
+                let mut clips = Vec::new();
+                for (position, text) in texts.iter().enumerate() {
+                    let start = starts.get(position).copied().unwrap_or(0);
+                    let mut clip = subtitle_clip(
+                        "proj",
+                        "track",
+                        &SrtCue {
+                            index: u64::try_from(position).unwrap_or(0) + 1,
+                            start: Rational::micros(i64::from(start) * 1_000),
+                            end: Rational::micros(i64::from(start) * 1_000 + 1_000_000),
+                            text: text.clone(),
+                        },
+                    );
+                    clip.properties.push(draftlink_model::PropertyOverride {
+                        key: SUBTITLE_TEXT_KEY.to_string(),
+                        value: serde_json::json!(text),
+                        last_write: draftlink_model::LogicalClock::new(2, "alice", 2),
+                    });
+                    clips.push(clip);
+                }
+                let refs: Vec<&draftlink_model::Clip> = clips.iter().collect();
+                let exported = export_reviewed_srt(&refs);
+                prop_assert_eq!(exported.len(), clips.len());
+                // 导出件是**按时间排序**的 ⇒ 比较也要按同一顺序（否则是拿 A 的文本对 B）。
+                let mut expected: Vec<&draftlink_model::Clip> = clips.iter().collect();
+                expected.sort_by(|left, right| {
+                    left.start.cmp(&right.start).then_with(|| left.clip_id.cmp(&right.clip_id))
+                });
+                for (position, clip) in expected.iter().enumerate() {
+                    let cue = exported.cues.get(position).unwrap();
+                    prop_assert_eq!(
+                        &cue.text,
+                        &subtitle_text_of(clip).unwrap_or_default(),
+                        "导出的必须是校订结果"
+                    );
+                    prop_assert!(cue.end >= cue.start, "出点不得早于起点");
+                }
+                // 按时间排序（导出件的顺序是剪映能读的顺序）。
+                for pair in exported.cues.windows(2) {
+                    prop_assert!(pair[0].start <= pair[1].start, "必须按时间排序");
+                }
+                // 导出件是合法 SRT，且往返保真。
+                let reparsed = parse_srt(&to_srt(&exported)).expect("导出件必须能读回来");
+                prop_assert_eq!(reparsed.len(), exported.len());
+                prop_assert!(round_trip_is_lossless(&exported).is_ok());
+            }
+        }
     }
 
     /// **L2 属性**：任意"合法字幕"往返零丢失；任意分派覆盖完整且均衡。

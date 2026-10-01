@@ -283,6 +283,154 @@ fn concurrent_claims_converge_to_one_owner_per_cue() {
     assert!(unique.len() <= 3, "负责人只可能是那三个人");
 }
 
+/// **完整的回贴闭环（SP6 的降级路径）**：真 SRT → 导入 → 分派 → 三人校订（走真 op）
+/// → 导出校订后的 SRT 与报告 → 从盘上重读 → 逐项对得上。
+///
+/// 这条判据证明"**今天就能用**"：不等 VS-05 校正文本素材形状，字幕闭环也能走完 ——
+/// 只是最后一步靠**人**把导出的 SRT 贴回剪映（这正是研发计划 SP6 写明的降级路径）。
+#[test]
+fn the_manual_paste_loop_closes_on_real_files() {
+    let dir = temp_dir("paste-loop");
+    let imported_path = dir.join("导入.srt");
+    std::fs::write(&imported_path, realistic_srt(30)).expect("写导入件");
+    let document =
+        parse_srt(&std::fs::read_to_string(&imported_path).expect("读")).expect("30 句必须能读");
+    assert_eq!(document.len(), 30);
+
+    // ① 分派给三个人。
+    let actors = ["小王".to_string(), "小李".to_string(), "小张".to_string()];
+    let plan = dispatch(&document, &actors, DispatchMode::RoundRobin, None).expect("分派");
+    assert!(plan.covers(&document));
+
+    // ② 用**真 op** 建时间线：建轨 + 插句 + 每人认领自己的句子 + 其中一人改两句文本。
+    let mut store = skeleton_timeline("alice");
+    let track_op = envelope(
+        store.next_op_id(),
+        SKELETON_ROOM,
+        "0.1.0",
+        Operation::SetTrack(draftlink_model::SetTrackOp {
+            track: draftlink_model::Track {
+                track_id: "track-subtitle-1".to_string(),
+                kind: draftlink_model::TrackKind::Timed,
+                index: 3,
+                locked: false,
+                owner_hint: None,
+            },
+        }),
+    );
+    let _ = store.apply(&track_op);
+    let mut ops: Vec<Op> = vec![track_op];
+    for cue in &document.cues {
+        let clip =
+            draftlink_media::subtitle::subtitle_clip("proj-subtitle", "track-subtitle-1", cue);
+        let op = envelope(
+            store.next_op_id(),
+            SKELETON_ROOM,
+            "0.1.0",
+            Operation::InsertClip(Box::new(draftlink_model::InsertClipOp {
+                clip,
+                anchor: draftlink_model::Anchor::tail(),
+                on_anchor_deleted: draftlink_model::DeletePolicy::Recycle,
+            })),
+        );
+        let _ = store.apply(&op);
+    }
+    let _ = store.drain_deferred();
+
+    // 认领：每句按分派结果写 subtitle.owner；再给第 1、5 句改文本（模拟校订）。
+    let mut lamport = 100_u64;
+    for cue in &document.cues {
+        let clip_id = cue_clip_id("proj-subtitle", cue);
+        let owner = plan
+            .owners
+            .get(&cue.cue_key())
+            .cloned()
+            .unwrap_or_else(|| "小王".to_string());
+        lamport = lamport.saturating_add(1);
+        let op = envelope(
+            draftlink_model::OpId::new(LogicalClock::new(lamport, owner.as_str(), lamport)),
+            SKELETON_ROOM,
+            "0.1.0",
+            Operation::SetProperty(SetPropertyOp {
+                target_id: clip_id,
+                key: draftlink_media::subtitle::SUBTITLE_OWNER_KEY.to_string(),
+                value: serde_json::json!(owner),
+            }),
+        );
+        ops.push(op.clone());
+        let _ = store.apply(&op);
+    }
+    for position in [0_usize, 4] {
+        let cue = document.cues.get(position).expect("句子");
+        lamport = lamport.saturating_add(1);
+        let op = envelope(
+            draftlink_model::OpId::new(LogicalClock::new(lamport, "小王", lamport)),
+            SKELETON_ROOM,
+            "0.1.0",
+            Operation::SetProperty(SetPropertyOp {
+                target_id: cue_clip_id("proj-subtitle", cue),
+                key: draftlink_media::subtitle::SUBTITLE_TEXT_KEY.to_string(),
+                value: serde_json::json!(format!("校订后的第 {} 句", position + 1)),
+            }),
+        );
+        ops.push(op.clone());
+        let _ = store.apply(&op);
+    }
+    let _ = store.drain_deferred();
+
+    // ③ 导出：校订后的 SRT + 报告。
+    let clips: Vec<&draftlink_model::Clip> = store
+        .timeline
+        .clips
+        .values()
+        .filter(|clip| clip.track_id == "track-subtitle-1")
+        .collect();
+    assert_eq!(clips.len(), 30, "30 句都在时间线上");
+    let exported = draftlink_media::subtitle::export_reviewed_srt(&clips);
+    assert_eq!(exported.len(), 30);
+    let export_path = dir.join("校订后.srt");
+    std::fs::write(&export_path, to_srt(&exported)).expect("写导出件");
+
+    let report = draftlink_media::subtitle::review_report(&document, &clips);
+    assert_eq!(report.cues, 30);
+    assert_eq!(report.changed, vec![1, 5], "改过的是第 1、5 句");
+    assert!(report.unclaimed.is_empty(), "每句都认领了");
+    assert!(report.empty_text.is_empty());
+    assert!(report.removed.is_empty());
+    let report_text = draftlink_media::subtitle::review_report_text(&report);
+    assert!(report_text.contains("已改：2 句"), "{report_text}");
+    // 三个人的句数加起来 = 30（分派确实落到了每个人头上）。
+    let total: usize = report.per_actor.values().sum();
+    assert_eq!(total, 30, "认领总数必须等于句数：{:?}", report.per_actor);
+
+    // ④ 从盘上重读导出件：逐项对得上（这就是"人工回贴"要贴的东西）。
+    let reparsed = parse_srt(&std::fs::read_to_string(&export_path).expect("读导出件"))
+        .expect("导出件必须能被读回来");
+    assert_eq!(reparsed.len(), 30, "导出件一句不少");
+    assert_eq!(
+        reparsed.cues.first().map(|cue| cue.text.clone()),
+        Some("校订后的第 1 句".to_string()),
+        "第 1 句是校订后的文本"
+    );
+    assert_eq!(
+        reparsed.cues.get(4).map(|cue| cue.text.clone()),
+        Some("校订后的第 5 句".to_string())
+    );
+    assert_eq!(
+        reparsed.cues.get(1).map(|cue| cue.text.clone()),
+        document.cues.get(1).map(|cue| cue.text.clone()),
+        "没改过的句子保持原文"
+    );
+    // 时间轴也保真（导出件的时间来自**当前**的片段，而不是原文件）。
+    for (before, after) in document.cues.iter().zip(&reparsed.cues) {
+        assert_eq!(before.start, after.start, "起点必须一致");
+        assert_eq!(before.end, after.end, "出点必须一致");
+    }
+    draftlink_media::subtitle::round_trip_is_lossless(&exported).expect("导出件往返零丢失");
+    assert!(!ops.is_empty(), "夹具确实走了真 op");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 片段工厂的判据：确定性的 id、时间型位置、以及"字幕暂时不能投影"这条边界的**原因**。
 #[test]
 fn a_cue_becomes_a_deterministic_timed_clip_with_its_identity_in_properties() {
