@@ -8,8 +8,6 @@
 //!
 //! 测试函数名用 ASCII 而非中文：CI 以 `-D warnings` 跑 clippy，
 //! 而非 ASCII 标识符会触发 `uncommon_codepoints` 一类 lint，让"门禁噪音"淹没真问题。
-//!
-//! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
 
 use draftlink_model::{
     apply_with_history, envelope, repair_overlaps, resolve_track_anchors, skeleton_timeline,

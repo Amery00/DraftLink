@@ -118,7 +118,8 @@ powershell -ExecutionPolicy Bypass -File scripts/run-soak.ps1 -Seconds 60
 | VS-06 | 会话取证包的操作流部分：事件日志可直接进取证包 |
 | WS2-02 | 真传输（Push/Pull/重连/去重）在 B1 落地，本工具是它的第一个消费者 |
 
-## 未编译验证
+## 编译与验证状态
 
-本机（阶段 0 交付环境）**没有 Rust 工具链**，`cargo build/test/clippy` 未执行。
-见 `docs/process/known-gaps.md` 与根 `Cargo.toml` 的同名说明。
+**已编译并纳入门禁**（阶段 0 的"本机无 Rust 工具链"早已不成立）：`cargo test -p draftlink-simclient`
+在四道门禁里跑，且它的网络模式（`--connect`）真的连过真实服务端（首次运行时判出了 B-51）。
+缺口登记见 `docs/process/known-gaps.md`。

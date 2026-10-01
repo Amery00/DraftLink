@@ -32,7 +32,6 @@ rust-version = "1.83"
 license = "LicenseRef-DraftLink-Proprietary"
 authors = ["DraftLink Team"]
 repository = "internal://draftlink/draftlink"
-# 未编译验证：本机无 Rust 工具链（见 docs/process/known-gaps.md）
 
 [workspace.dependencies]
 # 内部 crate：统一在此声明，禁止各包写死路径版本

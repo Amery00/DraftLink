@@ -188,6 +188,7 @@ graph TB
 | `crates/model/src/timeline.rs` | `Timeline` / `TimelineStore`（`apply` / `seen` / `deferred` / `repairs`）、派生引擎、锚点解析、**状态指纹** |
 | `crates/model/src/operations.rs` | op 载荷与 `envelope` / `bootstrap_op` |
 | `crates/model/src/apply.rs` | 七种 op 的应用、约束修复、撤销、`pack_all_timed`、`repair_overlaps` |
+| `crates/model/src/playback.rs` | **播放计划**：某一时刻的层集合与源时间（位置只读派生结果）、预取、每帧工作量计数（WS3-03 的**计划**半边；解码与上屏不在内核里） |
 
 ---
 
@@ -452,9 +453,9 @@ G-44c 残留（已保存 op 的溯源）· G-66（L4/L5/L6 拆分到独立 workf
 
 | 工作流 | 触碰 | 交付 |
 |---|---|---|
-| WS1 时间线内核 | `crates/model` | 数据模型、派生引擎、锚点保持、重叠推后（含 B-52 的意图/派生分离）、撤销栈 |
+| WS1 时间线内核 | `crates/model` | 数据模型、派生引擎、锚点保持、重叠推后（含 B-52 的意图/派生分离）、撤销栈、**播放计划**（层集合与源时间，WS3-03 的计划半边） |
 | WS2 协同运行时 | `crates/sync`、`crates/server` | 逻辑时钟全序、幂等去重、真实 TCP、持久化与回收、presence |
-| WS3 媒体管线 | `crates/media` | 内容哈希、ffprobe 探测、代理计划 + **代理转码执行器 / 内容寻址缓存 / 重链索引**、**音频波形**（流式定点聚合）、**缩略图**（有理数取帧 + PNG 结构与尺寸校验）—— IT8 已落地；播放器（WS3-03）与远端按需渲染（WS3-04/05）见 G-74 |
+| WS3 媒体管线 | `crates/media`、`crates/model/src/playback.rs` | 内容哈希、ffprobe 探测、代理计划 + **代理转码执行器 / 内容寻址缓存 / 重链索引**、**音频波形**（流式定点聚合）、**缩略图**（有理数取帧 + PNG 结构与尺寸校验）—— IT8 已落地；**播放计划**（WS3-03 的计划半边）已在 `crates/model/src/playback.rs` 落地；**解码/合成/上屏与远端按需渲染**（WS3-04/05）见 G-74 与 G-76 |
 | WS4 剪映投影 | `crates/jianying` | 版本探测、草稿 Schema 子集、确定性投影器 |
 | WS5 客户端外壳 | `packages/ui`、`apps/desktop` | 时间线渲染、幽灵态意图、修复提示、光标层、工程文件与取证包 |
 | VS 验证与质量 | `tests/timeline-scenarios`、`tools/simclient`、`scripts` | 24 组时序用例、可回放日志、L1–L6 与四道门禁 |

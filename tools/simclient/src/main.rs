@@ -1,4 +1,3 @@
-// 未编译验证：本机无 Rust 工具链（阶段 0 记录，见 docs/process/known-gaps.md）
 //! DraftLink SimClient：无头测试机器人（手册 §1.1 `tools/simclient`；判据 VS-02 / VS-03）。
 //!
 //! # 它存在的理由

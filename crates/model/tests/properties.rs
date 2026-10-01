@@ -13,13 +13,15 @@
 //! - P8 工程级属性写入恒为**终局拒绝**，且不进暂缓队列（G-56）
 //! - P9 被更新的写入取代的编辑**永远**留下可见记录（G-55 / B-50）
 //! - P11 同一条修复项**只记一次**（对端裁决与本地重放两条路径说同一件事，G-68）
-//!
-//! **未编译验证**：本机无 Rust 工具链（见 `docs/process/known-gaps.md`）。
+//! - P12 播放计划 == **独立的暴力扫描口径**（任意时间线 × 任意时刻，含重叠）
+//! - P13 逐帧扫过整条时间线：**会计等式**成立（层在哪几帧可见，逐帧数出来必须对上）
+//! - P14 预取**不漏**：视野内将要开始的层一个都不能少（漏了就会卡一下）
+//! - P15 两个副本（不同到达顺序）在同一时刻的播放计划**逐字段相同**（渲染侧没有第二种真相）
 
 use draftlink_model::{
     envelope, skeleton_timeline, Anchor, Clip, DeleteClipOp, DeletePolicy, InsertClipOp,
-    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, Rational, SetPropertyOp,
-    TimelineStore, TrimClipOp, SKELETON_ROOM,
+    LogicalClock, MoveClipOp, Op, OpId, OpStatus, Operation, PlaybackIndex, Rational,
+    SetPropertyOp, Timeline, TimelineStore, TrimClipOp, SKELETON_ROOM,
 };
 use proptest::prelude::*;
 
@@ -759,6 +761,378 @@ proptest! {
             );
         }
     }
+
+    /// P12：播放计划 == **独立的暴力扫描口径**。
+    ///
+    /// # 这条性质的"独立"在哪
+    ///
+    /// 被测的是**索引**（按 `start` 排序 + 二分 + 前缀最大结束点 + 回走剪枝）：
+    /// 它一旦把"什么时候可以停"算错，就会**静默漏层**。因此夹具另写一份
+    /// **线性扫描**（按轨道、按 `sequences` 顺序累计/按 `start` 直接取，逐条判断半开区间），
+    /// 并逐字段比较 `(轨道, 片段, 素材内时间)` —— 索引是"快"的那一份，扫描是"笨"的那一份，
+    /// 两者必须说同一件事。
+    #[test]
+    fn p12_playback_plan_matches_a_brute_force_scan(
+        steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
+        raw in prop::collection::vec((0u8..8, 0u8..6, 1u8..4), 0..8),
+        probe in 0u16..40,
+    ) {
+        let ops = timed_ops(&steps);
+        prop_assume!(!ops.is_empty());
+        let n = ops.len();
+        let store = apply_in_order(&ops, &(0..n).collect::<Vec<usize>>());
+        let index = PlaybackIndex::build(&store.timeline);
+
+        // ① 脚本探针（250ms 的整数倍：落在脚本自己的边界档位上）。
+        let at = us(i64::from(probe).saturating_mul(250_000));
+        check_plan_agrees(&store.timeline, &index, at);
+        // ② **主动喂边界**：把每个跨度自己的起点与终点也当探针。
+        //
+        // 这一步是证伪实验逼出来的（B-61）：在半开区间上把 `at < end` 写成 `at <= end`，
+        // 原来的判据在门禁的 64 个用例下**全绿** —— 因为"某个跨度恰好结束在探针上、
+        // 而更早的跨度还在继续"这个形状要等随机数碰上。判据不该靠运气：
+        // **边界必须由判据自己喂进去**。
+        for boundary in boundary_probes(&store.timeline) {
+            check_plan_agrees(&store.timeline, &index, boundary);
+        }
+
+        // ③ **第二条输入路径：直接构造的重叠时间线**。
+        //
+        // 走 op 的路径产生不出重叠（`apply` 的重叠推后会把它们排开），因此上面那一段
+        // 从未考过索引的"往回走剪枝"。而索引**不许**假设轨道内不重叠 —— 一旦有人
+        // 直接构造（快照、导入、别的工具写出来的工程），静默漏层就是"播放少了一层"。
+        let overlapped = overlapping_timeline(&raw);
+        let index = PlaybackIndex::build(&overlapped);
+        check_plan_agrees(&overlapped, &index, at);
+        for boundary in boundary_probes(&overlapped) {
+            check_plan_agrees(&overlapped, &index, boundary);
+        }
+    }
+
+    /// P13：逐帧扫过整条时间线，**会计等式**必须成立。
+    ///
+    /// 等式两边独立算出来：左边是"每一帧有几个层"逐帧累加（走索引），
+    /// 右边是"每个跨度在自己的区间内覆盖了几帧"逐跨度累加（直接由区间长度推）。
+    /// 两边不相等就是**边界写错**（多一帧/少一帧），而那正是"播放看起来闪一下"的成因。
+    #[test]
+    fn p13_every_frame_of_a_sweep_is_accounted_for(
+        steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
+    ) {
+        let ops = timed_ops(&steps);
+        prop_assume!(!ops.is_empty());
+        let n = ops.len();
+        let store = apply_in_order(&ops, &(0..n).collect::<Vec<usize>>());
+        let index = PlaybackIndex::build(&store.timeline);
+
+        let rate = Rational::frames_per_second(30_000, 1001).unwrap_or(Rational::micros(33_367));
+        let frame_duration = Rational::frame_duration(rate).unwrap_or(Rational::micros(1));
+        let frames: i64 = 600; // 约 20 秒 @29.97fps，覆盖脚本能产生的范围
+        let mut by_frames = 0usize;
+        let mut previous: Option<draftlink_model::FramePlan> = None;
+        let mut changed = 0usize;
+        for frame in 0..frames {
+            let at = frame_duration
+                .checked_mul(Rational::micros(frame))
+                .unwrap_or(Rational::ZERO);
+            let plan = index.plan(at);
+            prop_assert_eq!(&plan.layers, &index.plan(at).layers, "同一时刻必须同一计划");
+            by_frames = by_frames.saturating_add(plan.len());
+            if let Some(before) = previous.as_ref() {
+                if !plan.delta_from(before).layer_set_unchanged {
+                    changed = changed.saturating_add(1);
+                }
+            }
+            previous = Some(plan);
+        }
+
+        // 右边：逐跨度数"它的半开区间覆盖了哪几帧"（完全由区间与帧长推出）。
+        let mut by_spans = 0usize;
+        for (_, clip_id, span_start, span_duration) in brute_force_spans(&store.timeline) {
+            let Some(end) = span_start.checked_add(span_duration) else {
+                continue;
+            };
+            for frame in 0..frames {
+                let at = frame_duration
+                    .checked_mul(Rational::micros(frame))
+                    .unwrap_or(Rational::ZERO);
+                if at >= span_start && at < end {
+                    by_spans = by_spans.saturating_add(1);
+                }
+            }
+            let _ = clip_id;
+        }
+        prop_assert_eq!(
+            by_frames, by_spans,
+            "逐帧累加与逐跨度累加必须相等（不等就是半开区间的边界算错）"
+        );
+        // 帧序列里"层集合变化"的次数不该超过"边界数"（起点 + 终点各算一次，按帧对齐放宽到 2×）。
+        let boundary_upper = brute_force_spans(&store.timeline).len().saturating_mul(2);
+        prop_assert!(
+            changed <= boundary_upper,
+            "层集合变化的帧数（{changed}）超过边界数的上界（{boundary_upper}）⇒ 出现了无谓的重画"
+        );
+    }
+
+    /// P14：预取**不漏**（视野内将要开始的层一个都不能少）。
+    ///
+    /// "漏一个"的后果不是错误，而是**卡一下**：解码没有提前完成，那一帧来不及。
+    /// 这类缺陷在短片段上永远看不出来，因此必须用属性把"任意视野"钉住。
+    #[test]
+    fn p14_prefetch_never_misses_a_layer_that_starts_within_the_horizon(
+        steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
+        probe in 0u16..40,
+        horizon_units in 0u8..12,
+    ) {
+        let ops = timed_ops(&steps);
+        prop_assume!(!ops.is_empty());
+        let n = ops.len();
+        let store = apply_in_order(&ops, &(0..n).collect::<Vec<usize>>());
+        let index = PlaybackIndex::build(&store.timeline);
+
+        let at = us(i64::from(probe).saturating_mul(250_000));
+        let horizon = us(i64::from(horizon_units).saturating_mul(250_000));
+        let until = at.checked_add(horizon);
+        let plan = index.prefetch(at, horizon);
+
+        // 期望值：把所有跨度扫一遍，取 `start ∈ (at, at + horizon]`。
+        let mut expected: Vec<(String, String, Rational)> = Vec::new();
+        for (track_id, clip_id, span_start, _duration) in brute_force_spans(&store.timeline) {
+            if span_start > at {
+                let within = match until {
+                    Some(limit) => span_start <= limit,
+                    None => true,
+                };
+                if within {
+                    expected.push((track_id, clip_id, span_start));
+                }
+            }
+        }
+        expected.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.cmp(b)));
+        let actual: Vec<(String, String, Rational)> = plan
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.id.track_id.clone(),
+                    item.id.clip_id.clone(),
+                    item.start,
+                )
+            })
+            .collect();
+        prop_assert_eq!(
+            &actual,
+            &expected,
+            "at={} horizon={} 的预取清单与暴力扫描不一致",
+            at.to_micros_floor(),
+            horizon.to_micros_floor()
+        );
+        for item in &plan.items {
+            prop_assert!(item.lead > Rational::ZERO, "预取项必须是**将来**才开始的层");
+        }
+    }
+
+    /// P15：两个副本（不同到达顺序）在同一时刻的播放计划**逐字段相同**。
+    ///
+    /// 这条把"渲染"接回了收敛纪律：状态指纹相同还不够 —— 如果播放计划不同，
+    /// 两个人看到的就是**不同的画面**（而这正是 B-52 那一类缺陷的用户可见形态）。
+    #[test]
+    fn p15_playback_plans_agree_across_arrival_orders(
+        steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
+        probe in 0u16..40,
+    ) {
+        let ops = timed_ops(&steps);
+        prop_assume!(!ops.is_empty());
+        let n = ops.len();
+        let forward: Vec<usize> = (0..n).collect();
+        let mut backward = forward.clone();
+        backward.reverse();
+
+        let a = PlaybackIndex::build(&apply_in_order(&ops, &forward).timeline);
+        let b = PlaybackIndex::build(&apply_in_order(&ops, &backward).timeline);
+        prop_assert_eq!(a.segment_count(), b.segment_count());
+        prop_assert_eq!(a.end(), b.end(), "两端对『内容到哪结束』必须有同一答案");
+
+        for step in 0..20i64 {
+            let at = us(step.saturating_mul(i64::from(probe).saturating_add(1)).saturating_mul(200_000));
+            let plan_a = a.plan(at);
+            let plan_b = b.plan(at);
+            prop_assert_eq!(
+                &plan_a,
+                &plan_b,
+                "t={} 处两端计划不同 ⇒ 用户看到的画面不同",
+                at.to_micros_floor()
+            );
+        }
+    }
+}
+
+/// 直接构造一条**允许重叠**的时间型轨道（`(序号, 起点档, 时长档)`，档 = 250ms）。
+///
+/// 绕开 op 路径是刻意的：`apply` 的重叠推后不会让同一轨道上的片段重叠，因此
+/// "重叠"这种输入只能从别处进来（快照 / 导入 / 别的工具写出来的工程）——
+/// 而索引**不许**假设它不会发生。
+fn overlapping_timeline(specs: &[(u8, u8, u8)]) -> Timeline {
+    use draftlink_model::{Project, Track, TrackKind};
+    let mut timeline = Timeline::empty(Project::empty("p-raw", "raw"));
+    timeline.tracks.insert(
+        0,
+        Track {
+            track_id: "t-raw".to_string(),
+            kind: TrackKind::Timed,
+            index: 0,
+            locked: false,
+            owner_hint: None,
+        },
+    );
+    for (index, (_, start_units, duration_units)) in specs.iter().enumerate() {
+        let clip_id = format!("r{index}");
+        let start = us(i64::from(*start_units).saturating_mul(250_000));
+        // 时长**恰好**是 250ms 的整数倍（不加零头）：这样跨度的**结束点会落在探针上**
+        // （探针也是 250ms 的整数倍）——"恰好结束在探针那一刻"正是半开区间最容易写错、
+        // 也最容易漏测的地方（B-61 就是被这条漏出来的）。
+        let duration = us(i64::from(*duration_units).saturating_mul(250_000));
+        let mut clip = clip(&clip_id, "t-raw", 0, 1_000_000, Anchor::tail());
+        clip.source_in = us(100_000);
+        clip.source_out = clip
+            .source_in
+            .checked_add(duration)
+            .unwrap_or(clip.source_in);
+        clip.start = start;
+        timeline.clips.insert(clip_id, clip);
+    }
+    timeline
+}
+
+/// 暴力扫描口径（P12/P13/P14 的**独立**期望值来源）。
+///
+/// 刻意**不调用**被测的索引：位置按"时间型取 `clip.start`、序列型按 `sequences` 顺序累计"
+/// 现算一遍（这正是 `derive_track` 的规则，但它在这里是**另一份**实现 —— 判据与实现不能共用
+/// 同一个函数，否则就是拿实现证明实现）。
+fn brute_force_spans(timeline: &Timeline) -> Vec<(String, String, Rational, Rational)> {
+    let mut out: Vec<(String, String, Rational, Rational)> = Vec::new();
+    for track in timeline.tracks.values() {
+        let ordered: Vec<&Clip> = match track.kind {
+            draftlink_model::TrackKind::Sequence => timeline
+                .sequences
+                .get(&track.track_id)
+                .map(|ids| ids.iter().filter_map(|id| timeline.clips.get(id)).collect())
+                .unwrap_or_default(),
+            draftlink_model::TrackKind::Timed => {
+                let mut clips: Vec<&Clip> = timeline
+                    .clips
+                    .values()
+                    .filter(|clip| clip.track_id == track.track_id)
+                    .collect();
+                clips.sort_by(|a, b| {
+                    a.start
+                        .cmp(&b.start)
+                        .then_with(|| a.clip_id.cmp(&b.clip_id))
+                });
+                clips
+            }
+        };
+        let mut cursor = Rational::ZERO;
+        for clip in ordered {
+            if clip.is_deleted() {
+                continue;
+            }
+            let duration = clip.duration().unwrap_or(Rational::ZERO);
+            if duration.is_non_positive() {
+                continue;
+            }
+            let start = match track.kind {
+                draftlink_model::TrackKind::Sequence => cursor,
+                draftlink_model::TrackKind::Timed => clip.start,
+            };
+            out.push((
+                track.track_id.clone(),
+                clip.clip_id.clone(),
+                start,
+                duration,
+            ));
+            let next = start.checked_add(duration).unwrap_or(cursor);
+            cursor = match track.kind {
+                draftlink_model::TrackKind::Sequence => next,
+                draftlink_model::TrackKind::Timed => cursor.max(next),
+            };
+        }
+    }
+    out
+}
+
+/// 逐字段比较"索引算出来的计划"与"暴力扫描算出来的期望值"。
+///
+/// 抽成一个函数是为了让**同一份比较**能跑在多种探针上：脚本探针、主动喂进去的边界探针。
+fn check_plan_agrees(timeline: &Timeline, index: &PlaybackIndex, at: Rational) {
+    let actual: Vec<(String, String, Rational)> = index
+        .plan(at)
+        .layers
+        .iter()
+        .map(|layer| {
+            (
+                layer.id.track_id.clone(),
+                layer.id.clip_id.clone(),
+                layer.source_time,
+            )
+        })
+        .collect();
+    let expected = brute_force_layers(timeline, at);
+    assert_eq!(
+        actual,
+        expected,
+        "t={} 处索引与暴力扫描不一致（回走剪枝的停止条件、或半开区间的边界写错了？）",
+        at.to_micros_floor()
+    );
+}
+
+/// **边界探针**：把每个跨度自己的起点与终点都当探针。
+///
+/// 半开区间 `[start, end)` 的两种错法（把 `end` 算进去、或把 `start` 排出去）都只在
+/// **恰好落在端点**时才显形。靠随机探针碰上它，等于让判据的强度取决于运气（B-61）。
+fn boundary_probes(timeline: &Timeline) -> Vec<Rational> {
+    let mut out: Vec<Rational> = Vec::new();
+    for (_, _, start, duration) in brute_force_spans(timeline) {
+        out.push(start);
+        if let Some(end) = start.checked_add(duration) {
+            out.push(end);
+        }
+        // 端点两侧各一微秒：既查"端点本身"，也查"紧邻端点"。
+        if let Some(before) = start.checked_sub(Rational::micros(1)) {
+            out.push(before);
+        }
+        if let Some(end) = start.checked_add(duration) {
+            if let Some(after) = end.checked_add(Rational::micros(1)) {
+                out.push(after);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 某一时刻的层清单（暴力口径）：`(轨道, 片段, 素材内时间)`，顺序与层序一致。
+fn brute_force_layers(timeline: &Timeline, at: Rational) -> Vec<(String, String, Rational)> {
+    let mut out = Vec::new();
+    for (track_id, clip_id, start, duration) in brute_force_spans(timeline) {
+        let Some(end) = start.checked_add(duration) else {
+            continue;
+        };
+        if at < start || at >= end {
+            continue;
+        }
+        let source_in = timeline
+            .clips
+            .get(&clip_id)
+            .map(|clip| clip.source_in)
+            .unwrap_or(Rational::ZERO);
+        let source_time = at
+            .checked_sub(start)
+            .and_then(|offset| source_in.checked_add(offset))
+            .unwrap_or(source_in);
+        out.push((track_id, clip_id, source_time));
+    }
+    out
 }
 
 /// 诊断用：精确复刻 proptest 报出的 P1 最小反例，逐步骤对照两种到达顺序。

@@ -8,21 +8,23 @@
 //! - 数据模型与 op 协议的内核侧表示 —— 见 [`operations`]
 //! - 时间线状态、派生引擎、约束修复、`apply` 唯一入口 —— 见 [`timeline`]
 //! - 具体 op 的应用规则、锚点保持、重叠推后、撤销栈 —— 见 [`apply`]
+//! - 播放计划（某一时刻渲染哪些层、每层对应素材哪一刻）—— 见 [`playback`]
 //!
 //! ## 本 crate 不负责什么
 //! - 网络收发、去重、重连（那是 `draftlink-sync`）
 //! - 投影到剪映草稿（那是 `draftlink-jianying`）
+//! - **解码 / 代理选择 / 上屏**（那是 `crates/media` 与客户端外壳）：[`playback`] 只算
+//!   "某素材的某一刻"，它不认识文件、缓存或 ffmpeg
 //! - 任何 UI 呈现
 //!
 //! ## 三条硬性质（违反其一，协同结论全部失效）
 //! 1. `apply` 幂等：同一 opId 重复投递只生效一次。
 //! 2. 收敛与到达顺序无关：同一 op 集合，任意顺序 → 相同状态指纹。
 //! 3. 修复必须可见：夹取/推后/回退都产出 [`RepairNotice`]，绝不静默。
-//!
-//! **未编译验证**：本机无 Rust 工具链（阶段 0 记录，见 `docs/process/known-gaps.md`）。
 
 pub mod apply;
 pub mod operations;
+pub mod playback;
 pub mod time;
 pub mod timeline;
 pub mod types;
@@ -35,6 +37,10 @@ pub use apply::{
 pub use operations::{
     add_time, clock_of, envelope, is_from, DeleteClipOp, InsertClipOp, Intent, IntentState,
     MoveClipOp, Op, Operation, SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
+};
+pub use playback::{
+    frame_duration, frame_time, FrameDelta, FrameLayer, FramePlan, LayerId, PlaybackIndex,
+    PrefetchItem, PrefetchPlan, SkipReason, SkippedSpan,
 };
 pub use time::{LogicalClock, OpId, OpKey, Rational};
 pub use timeline::{
