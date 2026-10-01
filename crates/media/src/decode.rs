@@ -53,6 +53,9 @@ pub enum ResolveVia {
     Proxy,
     /// 原始素材（没有代理时的退路）。
     Original,
+    /// **远端素材的本地缓存文件**（WS3-04：按范围取回、攒在本地稀疏文件里，
+    /// 解码器读的仍然是文件 —— 见 [`crate::remote`]）。
+    Remote,
 }
 
 /// 解析结果。

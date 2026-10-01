@@ -188,6 +188,46 @@ pub enum MediaError {
         detail: String,
     },
 
+    /// 远端取不到数据（连接失败、超时、读中断）。
+    ///
+    /// 与"素材损坏"必须分开：前者可以重试、可以换源，后者只能换素材。
+    #[error("远端素材取用失败：{detail}")]
+    RemoteUnavailable {
+        /// 中文可读说明（含地址与原因）。
+        detail: String,
+    },
+
+    /// 服务端**不支持**按范围取用（例如对 `Range` 请求回了 200 整段）。
+    ///
+    /// 单独一条的理由：如果把它当成"取到了"，调用方会以为自己在按需取用，
+    /// 实际每一步都在下载整段 —— 表现是"远端首帧永远 < 2s 不了"，而没有任何错误。
+    #[error(
+        "服务端不支持按范围取用：{detail}。**不**把它当成成功 —— 否则每一步都在下载整段，\
+         而调用方以为自己在按需取用（WS3-04）。"
+    )]
+    RangeNotSupported {
+        /// 中文可读说明（含状态行/头）。
+        detail: String,
+    },
+
+    /// HTTP 响应无法解析（状态行、`Content-Range`、长度对不上）。
+    #[error("远端响应无法解析：{detail}")]
+    HttpResponseMalformed {
+        /// 中文可读说明。
+        detail: String,
+    },
+
+    /// 请求的字节范围超出对象长度。
+    #[error("字节范围越界：请求 {start}..{end}，对象总长 {total_len}")]
+    RangeOutOfBounds {
+        /// 起始偏移。
+        start: u64,
+        /// 结束偏移（含）。
+        end: u64,
+        /// 对象总长。
+        total_len: u64,
+    },
+
     /// ffmpeg 报告成功，但输出不是一个可用的 PNG。
     ///
     /// 与 [`Self::ProxyOutputMissing`] 同一个理由：坏产物一旦进缓存，之后每一次命中都会

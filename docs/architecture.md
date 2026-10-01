@@ -455,7 +455,7 @@ G-44c 残留（已保存 op 的溯源）· G-66（L4/L5/L6 拆分到独立 workf
 |---|---|---|
 | WS1 时间线内核 | `crates/model` | 数据模型、派生引擎、锚点保持、重叠推后（含 B-52 的意图/派生分离）、撤销栈、**播放计划**（层集合与源时间，WS3-03 的计划半边） |
 | WS2 协同运行时 | `crates/sync`、`crates/server` | 逻辑时钟全序、幂等去重、真实 TCP、持久化与回收、presence |
-| WS3 媒体管线 | `crates/media`、`crates/model/src/playback.rs` | 内容哈希、ffprobe 探测、代理计划 + **代理转码执行器 / 内容寻址缓存 / 重链索引**、**音频波形**（流式定点聚合）、**缩略图**（有理数取帧 + PNG 结构与尺寸校验）—— IT8 已落地；**播放计划**（WS3-03 的计划半边）在 `crates/model/src/playback.rs`、**按计划驱动解码**（本地优先解析 + 有界帧缓存 + 解码提前量）在 `crates/media/src/decode.rs`；**合成/上屏/常驻解码器与远端按需渲染**（WS3-04/05）见 G-74 与 G-76 |
+| WS3 媒体管线 | `crates/media`、`crates/model/src/playback.rs` | 内容哈希、ffprobe 探测、代理计划 + **代理转码执行器 / 内容寻址缓存 / 重链索引**、**音频波形**（流式定点聚合）、**缩略图**（有理数取帧 + PNG 结构与尺寸校验）—— IT8 已落地；**播放计划**（WS3-03 的计划半边）在 `crates/model/src/playback.rs`、**按计划驱动解码**（本地优先解析 + 有界帧缓存 + 解码提前量）在 `crates/media/src/decode.rs`、**远端素材按需取用**（HTTP `Range` + 本地稀疏缓存 + 首帧前缀预算）在 `crates/media/src/remote.rs`；**服务端按需渲染 / 合成 / 上屏 / 共享播放**见 G-74 ③ 与 G-76 |
 | WS4 剪映投影 | `crates/jianying` | 版本探测、草稿 Schema 子集、确定性投影器 |
 | WS5 客户端外壳 | `packages/ui`、`apps/desktop` | 时间线渲染、幽灵态意图、修复提示、光标层、工程文件与取证包 |
 | VS 验证与质量 | `tests/timeline-scenarios`、`tools/simclient`、`scripts` | 24 组时序用例、可回放日志、L1–L6 与四道门禁 |
