@@ -20,7 +20,7 @@
 | `src/operations.rs` | op 协议的内核侧表示（与 `proto/draftlink/op.proto` 一一对应） | WS1-06 |
 | `src/timeline.rs` | `Timeline`（状态）、`derive_*`（派生引擎）、`TimelineStore`（唯一 `apply` 入口） | WS1-01 |
 | `src/apply.rs` | 每条 op 的应用规则、锚点保持、重叠推后、撤销栈、`History` | WS1-02/03/04/05 |
-| `src/playback.rs` | **播放计划**（某一时刻渲染哪些层、每层对应素材哪一刻）+ 预取 + 每帧工作量计数 | WS3-03（**计划**层） |
+| `src/playback.rs` | **播放计划**（某一时刻渲染哪些层、每层对应素材哪一刻）+ 预取 + 每帧工作量计数 + **共享播放的跟随策略**（`SharedPlayhead`：±2 帧容差 / 在途模糊带不纠正 / 超界立刻跳 / 拒绝迟到观测） | WS3-03、WS3-05 |
 
 ## 三条硬性质（违反其一，协同结论全部失效）
 
@@ -52,6 +52,7 @@
 | 按人独立撤销 | **仅 `InsertClip` 可逆**（逆 = 进回收区删除）。移动/裁剪/删除/属性的逆需要 op 载荷带 before 值 —— 那是契约变更，要走变更单 | B1 |
 | `TimelineStore` 序列化 | 已实现（`history` 字段 `#[serde(skip)]`） | — |
 | **播放计划**（层集合 / 源时间 / 预取 / 每帧工作量；1000 片段下每帧检查 ~12 个候选跨度） | 已实现 + L1/L2/时序判据（见 `src/playback.rs`、`tests/playback_over_an_op_stream.rs`、`tests/playback_budget_1000_clips.rs`） | — |
+| **共享播放的跟随策略**（±2 帧容差 / 在途模糊带故意不纠正 / 超界立刻跳 / 按逻辑时钟拒绝迟到观测 / 信号陈旧时停止纠正） | 已实现 + L1/L2/时序/真 socket 判据（见 `src/playback.rs`、`tests/shared_playback_over_a_session.rs`） | — |
 | **真实解码 / 合成 / 上屏** | **不做**（那是 `crates/media` 与客户端外壳；本 crate 只算"某素材的某一刻"，不认识文件与 ffmpeg）。**仍未做**的部分登记为 G-76 | B2 |
 | proto 生成物对接 | 已对接：`crates/sync/src/wire` 是**唯一**适配层（G-51 已关闭，跨端形状由 `crates/proto/gen` 的生成物承担） | — |
 | 本 crate 的编译验证 | **已验证**：四道门禁跑在 `rust-toolchain.toml` 的 pin 上（G-01 / G-32 已关闭），CI 五次真实运行 | — |

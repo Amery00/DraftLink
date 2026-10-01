@@ -39,8 +39,9 @@ pub use operations::{
     MoveClipOp, Op, Operation, SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
 };
 pub use playback::{
-    frame_duration, frame_time, FrameDelta, FrameLayer, FramePlan, LayerId, PlaybackIndex,
-    PrefetchItem, PrefetchPlan, SkipReason, SkippedSpan,
+    frame_duration, frame_time, FollowStats, FrameDelta, FrameLayer, FramePlan, LayerId,
+    ObserveOutcome, PlaybackIndex, PlayheadAction, PlayheadObservation, PrefetchItem, PrefetchPlan,
+    SeekReason, SharedPlayhead, SkipReason, SkippedSpan,
 };
 pub use time::{LogicalClock, OpId, OpKey, Rational};
 pub use timeline::{

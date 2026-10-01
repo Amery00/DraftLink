@@ -36,7 +36,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::time::Rational;
+use crate::time::{LogicalClock, Rational};
 use crate::timeline::Timeline;
 use crate::types::DerivedSpan;
 
@@ -49,7 +49,6 @@ pub struct LayerId {
     /// 片段 id。
     pub clip_id: String,
 }
-
 /// 某一帧的一个渲染层。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameLayer {
@@ -273,6 +272,306 @@ impl SpanEntry {
             clip_id: self.clip_id.clone(),
         }
     }
+}
+
+/// 一条"别人的播放头"观测（WS3-05：共享播放）。
+///
+/// `at` 是**逻辑时钟**，用来拒绝迟到的旧观测：presence 是**搭车送达**的
+///（`CHG-2026-002`：收方的下一次请求才带回别人的位置），因此到达顺序**不等于**产生顺序。
+/// 没有这条，一次乱序到达就能让跟随者**往后跳**。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayheadObservation {
+    /// 谁的位置。
+    pub actor: String,
+    /// 时间线播放头（微秒，有理数）。
+    pub playhead: Rational,
+    /// 产生这条位置的逻辑时钟（越大越新）。
+    pub at: LogicalClock,
+}
+
+/// 采纳一条观测的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObserveOutcome {
+    /// 采纳（它比已有的观测更新）。
+    Accepted,
+    /// **拒绝：迟到的旧观测**（到达顺序 ≠ 产生顺序）。
+    RejectedStale,
+    /// 不是当前跟随对象发的（别人的位置与我无关）。
+    NotFollowing,
+}
+
+/// 跟随统计（判据与界面都读它）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowStats {
+    /// 采纳的观测数。
+    pub accepted: u64,
+    /// 拒绝的迟到观测数。
+    pub rejected_stale: u64,
+    /// 决定"不纠正"的次数（下面三个子计数之和）。
+    pub holds: u64,
+    /// 其中：漂移在**理想带**（±容差）内。
+    pub holds_in_tolerance: u64,
+    /// 其中：漂移落在**在途模糊带**（容差..纠正阈值）——**故意不纠正**，
+    /// 界面可以据此显示"略慢于对方"，而不是去抖一下。
+    pub holds_ambiguous_band: u64,
+    /// 其中：**信号陈旧**（太久没收到新观测 ⇒ 对方可能暂停/掉线，此刻纠正只会乱跳）。
+    pub holds_stale_signal: u64,
+    /// 决定"跳"的次数。
+    pub seeks: u64,
+}
+
+/// 跟随策略给出的动作。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayheadAction {
+    /// **不纠正**：没有跟随对象、漂移在容差内、落在在途模糊带、或信号已陈旧。
+    /// 具体是哪种看 [`FollowStats`]（四个计数分别是四档）。
+    Hold {
+        /// 有符号漂移（`目标的播放头 - 我的播放头`）。
+        drift: Rational,
+    },
+    /// 跳到目标位置（漂移超出"在途延迟能解释"的上界）。
+    Seek {
+        /// 目标播放头。
+        to: Rational,
+        /// 有符号漂移。
+        drift: Rational,
+        /// 触发它的原因（取证与判据都要看得见）。
+        reason: SeekReason,
+    },
+}
+
+/// 为什么要跳。
+///
+/// 目前只有一种：漂移大到**在途延迟解释不了**（见 [`SharedPlayhead`] 的三档说明）。
+/// 将来若加"调速追赶"（rate adaptation），它会成为第二种动作而不是第二种原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeekReason {
+    /// 漂移超过纠正阈值（远大于任何合理的在途延迟）。
+    Jump,
+}
+
+/// **共享播放的跟随策略**（WS3-05：播放头广播、**±2 帧容差**）。
+///
+/// # 为什么"漂了就跳"是错的（这一条是判据逼出来的，见 B-65）
+///
+/// presence 是 20fps 的**搭车**通道（`CHG-2026-002`）⇒ 我拿到的位置是对方**最多 50 ms 之前**
+/// 的位置；而 ±2 帧的容差在 60fps 下只有 **33 ms**。也就是说**在途延迟本身就落在容差量级上**，
+/// 于是：
+///
+/// - **"一超容差就跳"**：跳完我落在对方的**旧位置**上，下一个观测又显示我落后 ≈ 在途延迟
+///   ⇒ 再跳 ⇒ **永久抖动**（用户看到"共享看片一直在顿"）；
+/// - **"连续两次超容差才跳"**（第一版实现）：每来一条新观测就把计数清零，而在途延迟**不收缩**
+///   ⇒ 在途带里的漂移**永远等不到确认** ⇒ 反向的毛病：**永远不纠正**。
+///
+/// 根因是**同一条观测里分不出"在途延迟"与"真漂移"** —— 两者都不收缩。因此策略改成
+/// **只纠正"在途延迟解释不了"的那一档**：
+///
+/// | 漂移量级 | 处置 | 理由 |
+/// |---|---|---|
+/// | ≤ `tolerance_frames`（2 帧 = 33 ms） | [`PlayheadAction::Hold`]（理想带） | 容差内的差异**故意不纠正**，纠正只会更抖 |
+/// | ≤ `jump_frames`（12 帧 = 200 ms） | [`PlayheadAction::Hold`]（在途模糊带） | 与在途延迟不可区分；**宁可稍慢，也不要永久抖动** |
+/// | > `jump_frames` | [`PlayheadAction::Seek`]（[`SeekReason::Jump`]） | 这个量级只可能是对方暂停/跳转/我刚加入 |
+///
+/// 代价必须写明：**恒定且小于 200 ms 的真实落后不会被纠正**（两个观者相差不到 0.2 秒）。
+/// 要把它压到 ±2 帧以内，需要**调速追赶**（播放速率微调）——那没做（登记 G-74 ③）。
+///
+/// # 信号陈旧
+///
+/// 若连续 `stale_after_decisions` 次决策都没有收到**新**观测，就不再纠正：
+/// 对方可能暂停或掉线，此时"追一个不动的位置"只会让画面乱跳。这一档如实计入
+/// [`FollowStats::holds_stale_signal`]。
+///
+/// # 时钟纪律
+///
+/// 本类型**不读墙钟**：判断只依赖传入的播放头、逻辑时钟与帧率 ⇒ 同一串观测必然得到同一串决策
+///（判据可以精确断言次数，而不是"大概不抖"）。
+#[derive(Clone, Debug)]
+pub struct SharedPlayhead {
+    leader: Option<String>,
+    tolerance_frames: i64,
+    jump_frames: i64,
+    stale_after_decisions: u32,
+    latest: Option<PlayheadObservation>,
+    decisions_since_observation: u32,
+    stats: FollowStats,
+}
+
+impl SharedPlayhead {
+    /// 默认容差：**±2 帧**（WS3-05 的验收口径）。
+    pub const DEFAULT_TOLERANCE_FRAMES: i64 = 2;
+
+    /// 默认"纠正阈值"：12 帧（60fps 下 200 ms，**远大于** any 合理的在途延迟）。
+    pub const DEFAULT_JUMP_FRAMES: i64 = 12;
+
+    /// 默认"信号陈旧"判定：60 次决策没收到新观测（60fps 下约 1 秒 = 20 个 presence 周期）。
+    pub const DEFAULT_STALE_AFTER_DECISIONS: u32 = 60;
+
+    /// 用默认参数建策略（±2 帧容差 / 12 帧纠正阈值）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_bands(
+            Self::DEFAULT_TOLERANCE_FRAMES,
+            Self::DEFAULT_JUMP_FRAMES,
+            Self::DEFAULT_STALE_AFTER_DECISIONS,
+        )
+    }
+
+    /// 自定义参数（判据用它把三档边界钉死）。
+    ///
+    /// `tolerance_frames` 夹到 `>= 0`；`jump_frames` 至少是容差（否则中间那一档为空）。
+    #[must_use]
+    pub fn with_bands(tolerance_frames: i64, jump_frames: i64, stale_after_decisions: u32) -> Self {
+        let tolerance = tolerance_frames.max(0);
+        Self {
+            leader: None,
+            tolerance_frames: tolerance,
+            jump_frames: jump_frames.max(tolerance),
+            stale_after_decisions: stale_after_decisions.max(1),
+            latest: None,
+            decisions_since_observation: 0,
+            stats: FollowStats::default(),
+        }
+    }
+
+    /// 跟随谁。**换人时清掉旧观测**（否则会拿着上一个人的位置去纠正自己）。
+    ///
+    /// 返回是否真的换了人（同一个人的重复调用返回 `false`，且**不清观测**）。
+    pub fn follow(&mut self, actor: impl Into<String>) -> bool {
+        let actor = actor.into();
+        if self.leader.as_deref() == Some(actor.as_str()) {
+            return false;
+        }
+        self.leader = Some(actor);
+        self.latest = None;
+        self.decisions_since_observation = 0;
+        true
+    }
+
+    /// 不再跟随任何人。
+    pub fn unfollow(&mut self) {
+        self.leader = None;
+        self.latest = None;
+        self.decisions_since_observation = 0;
+    }
+
+    /// 当前跟随对象。
+    #[must_use]
+    pub fn leader(&self) -> Option<&str> {
+        self.leader.as_deref()
+    }
+
+    /// 最新的那条观测。
+    #[must_use]
+    pub fn latest(&self) -> Option<&PlayheadObservation> {
+        self.latest.as_ref()
+    }
+
+    /// 统计快照。
+    #[must_use]
+    pub fn stats(&self) -> FollowStats {
+        self.stats
+    }
+
+    /// 容差（帧）。
+    #[must_use]
+    pub fn tolerance_frames(&self) -> i64 {
+        self.tolerance_frames
+    }
+
+    /// 纠正阈值（帧）。
+    #[must_use]
+    pub fn jump_frames(&self) -> i64 {
+        self.jump_frames
+    }
+
+    /// 收下一条观测：**只采纳跟随对象的、且比已有观测更新的那条**。
+    pub fn observe(&mut self, observation: PlayheadObservation) -> ObserveOutcome {
+        match self.leader.as_deref() {
+            Some(leader) if leader == observation.actor => {}
+            _ => return ObserveOutcome::NotFollowing,
+        }
+        if let Some(current) = self.latest.as_ref() {
+            if observation.at <= current.at {
+                self.stats.rejected_stale = self.stats.rejected_stale.saturating_add(1);
+                return ObserveOutcome::RejectedStale;
+            }
+        }
+        self.latest = Some(observation);
+        self.decisions_since_observation = 0;
+        self.stats.accepted = self.stats.accepted.saturating_add(1);
+        ObserveOutcome::Accepted
+    }
+
+    /// 决定这一刻该不该纠正。调用方每一帧调一次（或每次观测到达后调一次）。
+    #[must_use]
+    pub fn decide(&mut self, local: Rational, rate: Rational) -> PlayheadAction {
+        let Some(latest) = self.latest.as_ref() else {
+            self.stats.holds = self.stats.holds.saturating_add(1);
+            self.stats.holds_in_tolerance = self.stats.holds_in_tolerance.saturating_add(1);
+            return PlayheadAction::Hold {
+                drift: Rational::ZERO,
+            };
+        };
+        let drift = latest.playhead.checked_sub(local).unwrap_or(Rational::ZERO);
+        let target = latest.playhead;
+        self.decisions_since_observation = self.decisions_since_observation.saturating_add(1);
+        // ① 信号陈旧：对方可能暂停/掉线 —— 追一个不动的位置只会乱跳。
+        if self.decisions_since_observation > self.stale_after_decisions {
+            self.stats.holds = self.stats.holds.saturating_add(1);
+            self.stats.holds_stale_signal = self.stats.holds_stale_signal.saturating_add(1);
+            return PlayheadAction::Hold { drift };
+        }
+        let Some(frame) = frame_duration(rate) else {
+            // 帧率非法就没法把漂移换算成帧 —— 保守处置：不纠正（另有专门判据）。
+            self.stats.holds = self.stats.holds.saturating_add(1);
+            self.stats.holds_stale_signal = self.stats.holds_stale_signal.saturating_add(1);
+            return PlayheadAction::Hold { drift };
+        };
+        let magnitude = if drift < Rational::ZERO {
+            Rational::ZERO.checked_sub(drift).unwrap_or(Rational::ZERO)
+        } else {
+            drift
+        };
+        // 完全用有理数比较，**不做除法**：`|drift| <= 容差帧数 × 一帧时长` 就是精确的边界判据，
+        // 整除/取整会在这里引入一个"边界少一微秒"的静默错误。
+        if let Some(tolerance) = scaled(frame, self.tolerance_frames) {
+            if magnitude <= tolerance {
+                self.stats.holds = self.stats.holds.saturating_add(1);
+                self.stats.holds_in_tolerance = self.stats.holds_in_tolerance.saturating_add(1);
+                return PlayheadAction::Hold { drift };
+            }
+        }
+        match scaled(frame, self.jump_frames) {
+            Some(jump) if magnitude > jump => {
+                self.stats.seeks = self.stats.seeks.saturating_add(1);
+                PlayheadAction::Seek {
+                    to: target,
+                    drift,
+                    reason: SeekReason::Jump,
+                }
+            }
+            _ => {
+                // 在途模糊带：**故意不纠正**（跳了就会永久抖动）。
+                self.stats.holds = self.stats.holds.saturating_add(1);
+                self.stats.holds_ambiguous_band = self.stats.holds_ambiguous_band.saturating_add(1);
+                PlayheadAction::Hold { drift }
+            }
+        }
+    }
+}
+
+impl Default for SharedPlayhead {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `frame * count`（`count <= 0` 时为零；溢出返回 `None`）。
+fn scaled(frame: Rational, count: i64) -> Option<Rational> {
+    if count <= 0 {
+        return Some(Rational::ZERO);
+    }
+    frame.checked_mul(Rational::micros(count))
 }
 
 /// 一帧的时长：`1e6 / rate`（`rate` 是**帧/秒**）。零漂移的起点。
@@ -1049,5 +1348,322 @@ mod tests {
         );
         // 时间线之外（起点之前）也不该扫全表。
         assert!(index.plan(us(-1)).examined <= 64);
+    }
+
+    // ---------- 共享播放的跟随策略（WS3-05） ----------
+
+    fn clock(lamport: u64) -> LogicalClock {
+        LogicalClock::new(lamport, "alice", lamport)
+    }
+
+    fn observation(actor: &str, playhead: Rational, lamport: u64) -> PlayheadObservation {
+        PlayheadObservation {
+            actor: actor.to_string(),
+            playhead,
+            at: clock(lamport),
+        }
+    }
+
+    fn rate_60() -> Rational {
+        Rational::frames_per_second(60, 1).unwrap_or(Rational::ZERO)
+    }
+
+    /// 60fps 下 `n` 帧的时长（**精确有理数**：一帧是 1e6/60 微秒，不是整数）。
+    fn frames(n: i64) -> Rational {
+        frame_duration(rate_60())
+            .and_then(|frame| frame.checked_mul(Rational::micros(n)))
+            .unwrap_or(Rational::ZERO)
+    }
+
+    /// 加若干微秒（边界判据要"恰好 +1 微秒"）。
+    fn plus_us(value: Rational, delta: i64) -> Rational {
+        value.checked_add(us(delta)).unwrap_or(value)
+    }
+
+    /// **三档是精确的**：容差内不纠正；在途模糊带**故意不纠正**；超出上界立刻跳。
+    ///
+    /// 这条判据的每一半都对应一个真实的失效形态（见 [`SharedPlayhead`] 的说明与 B-65）：
+    /// 容差内纠正 ⇒ 抖；模糊带里纠正 ⇒ **永久**抖；上界外不纠正 ⇒ 两人越看越远。
+    #[test]
+    fn the_three_bands_are_exact_and_the_ambiguous_band_never_seeks() {
+        let mut follow = SharedPlayhead::new();
+        assert!(follow.follow("bob"));
+        assert_eq!(follow.tolerance_frames(), 2);
+        assert_eq!(follow.jump_frames(), 12);
+
+        // 没有观测 ⇒ 不纠正（不是错误）。
+        assert!(matches!(
+            follow.decide(us(0), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+
+        // ① 恰好 2 帧：**在容差内**（闭区间），不纠正。
+        assert_eq!(
+            follow.observe(observation("bob", frames(2), 1)),
+            ObserveOutcome::Accepted
+        );
+        assert!(matches!(
+            follow.decide(us(0), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        assert_eq!(follow.stats().holds_in_tolerance, 2);
+
+        // ② 2 帧 + 1 微秒 ⇒ 落入在途模糊带：**仍然不纠正**，而且要能被看出来。
+        let ambiguous = plus_us(frames(2), 1);
+        assert_eq!(
+            follow.observe(observation("bob", ambiguous, 2)),
+            ObserveOutcome::Accepted
+        );
+        assert!(
+            matches!(follow.decide(us(0), rate_60()), PlayheadAction::Hold { .. }),
+            "在途模糊带绝不跳：那里分不出『在途延迟』与『真漂移』，跳了就会永久抖"
+        );
+        assert_eq!(follow.stats().holds_ambiguous_band, 1);
+        assert_eq!(follow.stats().seeks, 0);
+
+        // ③ 恰好 12 帧：仍是模糊带（闭区间上界）。
+        assert_eq!(
+            follow.observe(observation("bob", frames(12), 3)),
+            ObserveOutcome::Accepted
+        );
+        assert!(matches!(
+            follow.decide(us(0), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        assert_eq!(follow.stats().holds_ambiguous_band, 2);
+
+        // ④ 12 帧 + 1 微秒：超出上界 ⇒ **立刻跳**。
+        let beyond = plus_us(frames(12), 1);
+        assert_eq!(
+            follow.observe(observation("bob", beyond, 4)),
+            ObserveOutcome::Accepted
+        );
+        let action = follow.decide(us(0), rate_60());
+        let PlayheadAction::Seek { to, reason, drift } = action else {
+            unreachable!("超出上界必须立刻跳：{action:?}")
+        };
+        assert_eq!(to, beyond);
+        assert_eq!(reason, SeekReason::Jump);
+        assert_eq!(drift, beyond);
+        assert_eq!(follow.stats().seeks, 1);
+
+        // ⑤ 跳完之后（调用方把播放头挪到目标）⇒ 立刻回到"不纠正"。
+        assert!(matches!(
+            follow.decide(beyond, rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        // 计数是**会计等式**：holds = 三档之和。
+        let stats = follow.stats();
+        assert_eq!(
+            stats.holds,
+            stats.holds_in_tolerance + stats.holds_ambiguous_band + stats.holds_stale_signal,
+            "holds 必须等于四档之和：{stats:?}"
+        );
+    }
+
+    /// **信号陈旧**：太久没收到新观测就不再纠正（对方可能暂停/掉线）。
+    ///
+    /// 没有这一档，"对方暂停"会变成"我每隔一秒往前跳一次"（追一个不动的位置）——
+    /// 那正是共享看片里最刺眼的一种抖动。
+    #[test]
+    fn a_stale_signal_stops_correcting_so_a_paused_leader_does_not_cause_repeated_seeks() {
+        // 陈旧判定设为 3 次决策（判据要快）。
+        let mut follow = SharedPlayhead::with_bands(2, 12, 3);
+        assert!(follow.follow("bob"));
+        // 对方的位置离我很远（比如他暂停在 30 秒处，我在 5 秒处）。
+        assert_eq!(
+            follow.observe(observation("bob", us(30_000_000), 1)),
+            ObserveOutcome::Accepted
+        );
+        // 第 1..3 次决策：信号还不算陈旧（阈值 3）⇒ 仍会纠正。
+        // 现实中第一次跳就位之后就没漂移了；这里刻意**假设跳不动**（解码没跟上），
+        // 那正是这一档要防的场景。
+        for round in 1..=3 {
+            assert!(
+                matches!(
+                    follow.decide(us(5_000_000), rate_60()),
+                    PlayheadAction::Seek { .. }
+                ),
+                "第 {round} 次决策：信号还不陈旧 ⇒ 仍然纠正"
+            );
+        }
+        assert!(
+            matches!(
+                follow.decide(us(5_000_000), rate_60()),
+                PlayheadAction::Hold { .. }
+            ),
+            "第 4 次决策：信号已陈旧 ⇒ 不再追（对方可能只是暂停了）"
+        );
+        assert!(matches!(
+            follow.decide(us(5_000_000), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        let stats = follow.stats();
+        assert_eq!(stats.seeks, 3, "只在前三次（信号还算新鲜时）纠正");
+        assert!(stats.holds_stale_signal >= 2, "{stats:?}");
+        // 来了一条**新**观测 ⇒ 立刻恢复纠正能力。
+        assert_eq!(
+            follow.observe(observation("bob", us(31_000_000), 2)),
+            ObserveOutcome::Accepted
+        );
+        assert!(matches!(
+            follow.decide(us(5_000_000), rate_60()),
+            PlayheadAction::Seek { .. }
+        ));
+    }
+
+    /// **大幅漂移立刻跳**（对方暂停/跳转/我刚加入）—— 那是"在途延迟"解释不了的量级。
+    #[test]
+    fn a_large_jump_seeks_immediately() {
+        let mut follow = SharedPlayhead::new();
+        assert!(follow.follow("bob"));
+        // 12 帧是"立刻跳"的阈值：正好 12 帧仍在在途带，12 帧 + 1 微秒立刻跳。
+        let twelve = frames(12);
+        assert_eq!(
+            follow.observe(observation("bob", twelve, 1)),
+            ObserveOutcome::Accepted
+        );
+        assert!(
+            matches!(follow.decide(us(0), rate_60()), PlayheadAction::Hold { .. }),
+            "12 帧仍在在途带（要确认）"
+        );
+        assert_eq!(
+            follow.observe(observation("bob", plus_us(twelve, 1), 2)),
+            ObserveOutcome::Accepted
+        );
+        let action = follow.decide(us(0), rate_60());
+        let PlayheadAction::Seek { reason, .. } = action else {
+            unreachable!("超阈值必须立刻跳：{action:?}")
+        };
+        assert_eq!(reason, SeekReason::Jump);
+        // 负方向同理（对方往回跳）：符号不影响量级判断。
+        let back = Rational::ZERO
+            .checked_sub(plus_us(twelve, 1))
+            .unwrap_or(Rational::ZERO);
+        assert_eq!(
+            follow.observe(observation("bob", back, 3)),
+            ObserveOutcome::Accepted
+        );
+        let action = follow.decide(us(0), rate_60());
+        let PlayheadAction::Seek { reason, drift, .. } = action else {
+            unreachable!("往回跳也必须立刻跳：{action:?}")
+        };
+        assert_eq!(reason, SeekReason::Jump);
+        assert!(drift < Rational::ZERO, "往回跳的漂移是负的：{drift:?}");
+    }
+
+    /// **迟到的旧观测必须被拒绝**：presence 是搭车送达的，到达顺序 ≠ 产生顺序。
+    ///
+    /// 没有这条，一次乱序到达就能让跟随者**往后跳**（用户看到"看片突然倒回去"）。
+    #[test]
+    fn a_stale_observation_is_rejected_and_never_moves_the_follower_backwards() {
+        let mut follow = SharedPlayhead::new();
+        assert!(follow.follow("bob"));
+        assert_eq!(
+            follow.observe(observation("bob", us(5_000_000), 7)),
+            ObserveOutcome::Accepted
+        );
+        // 一条更旧（逻辑时钟更小）的观测：必须被拒。
+        assert_eq!(
+            follow.observe(observation("bob", us(1_000_000), 3)),
+            ObserveOutcome::RejectedStale
+        );
+        assert_eq!(follow.latest().map(|o| o.playhead), Some(us(5_000_000)));
+        // 同一个时钟重投：也算旧（`<=`），不许改变状态。
+        assert_eq!(
+            follow.observe(observation("bob", us(5_000_000), 7)),
+            ObserveOutcome::RejectedStale
+        );
+        // 别人发的位置：与我无关（既不是接受也不是"旧"）。
+        assert_eq!(
+            follow.observe(observation("carol", us(9_000_000), 9)),
+            ObserveOutcome::NotFollowing
+        );
+        assert_eq!(follow.stats().rejected_stale, 2);
+        assert_eq!(follow.stats().accepted, 1);
+        // 我落后 5 秒 ⇒ 大幅跳，且目标是**新的**那条，不是迟到的那条。
+        let action = follow.decide(us(0), rate_60());
+        let PlayheadAction::Seek { to, .. } = action else {
+            unreachable!("落后 5 秒必须立刻跟：{action:?}")
+        };
+        assert_eq!(to, us(5_000_000));
+    }
+
+    /// 换跟随对象**清掉旧观测**（否则会拿上一个人的位置纠正自己）。
+    #[test]
+    fn switching_the_followed_actor_clears_the_previous_observation() {
+        let mut follow = SharedPlayhead::new();
+        assert!(follow.follow("bob"));
+        assert_eq!(
+            follow.observe(observation("bob", us(3_000_000), 4)),
+            ObserveOutcome::Accepted
+        );
+        // 同一个人的重复调用：不算换人、也不清观测。
+        assert!(!follow.follow("bob"));
+        assert_eq!(follow.latest().map(|o| o.playhead), Some(us(3_000_000)));
+        // 换人：观测清空 ⇒ 这一刻无从纠正。
+        assert!(follow.follow("carol"));
+        assert!(follow.latest().is_none());
+        assert!(matches!(
+            follow.decide(us(0), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        // 取消跟随同样清空。
+        assert_eq!(
+            follow.observe(observation("carol", us(8_000_000), 5)),
+            ObserveOutcome::Accepted
+        );
+        follow.unfollow();
+        assert!(follow.leader().is_none());
+        assert!(follow.latest().is_none());
+        assert_eq!(
+            follow.observe(observation("carol", us(9_000_000), 6)),
+            ObserveOutcome::NotFollowing
+        );
+    }
+
+    /// 确认/复位的旧判据已被三档语义取代 —— 这里只保留"回到容差内会清零一切"的口径。
+    #[test]
+    fn returning_inside_tolerance_clears_everything() {
+        let mut follow = SharedPlayhead::with_bands(2, 12, 60);
+        assert!(follow.follow("bob"));
+        let over = plus_us(frames(2), 1);
+        assert_eq!(
+            follow.observe(observation("bob", over, 1)),
+            ObserveOutcome::Accepted
+        );
+        assert!(matches!(
+            follow.decide(us(0), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        assert_eq!(follow.stats().holds_ambiguous_band, 1);
+        // 回到容差内 ⇒ 计入理想带。
+        assert_eq!(
+            follow.observe(observation("bob", frames(1), 2)),
+            ObserveOutcome::Accepted
+        );
+        assert!(matches!(
+            follow.decide(us(0), rate_60()),
+            PlayheadAction::Hold { .. }
+        ));
+        assert_eq!(follow.stats().holds_in_tolerance, 1);
+        assert_eq!(follow.stats().seeks, 0);
+        assert_eq!(follow.stats().rejected_stale, 0);
+    }
+
+    /// 帧率非法时**保守不纠正**（不 panic、不猜一个帧率）。
+    #[test]
+    fn an_invalid_frame_rate_never_causes_a_seek() {
+        let mut follow = SharedPlayhead::new();
+        assert!(follow.follow("bob"));
+        assert_eq!(
+            follow.observe(observation("bob", us(9_000_000), 1)),
+            ObserveOutcome::Accepted
+        );
+        assert!(matches!(
+            follow.decide(us(0), Rational::ZERO),
+            PlayheadAction::Hold { .. }
+        ));
+        assert_eq!(follow.stats().seeks, 0);
     }
 }

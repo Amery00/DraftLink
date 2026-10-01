@@ -791,8 +791,78 @@ fn a_cursor_reaches_the_other_client_over_a_real_socket() {
     assert_eq!(seen[0].cursor.actor, "bob");
 }
 
-/// **发一百帧光标，时间线分毫未动**（presence 与 op 通路的边界，过真实 socket）。
+/// **共享播放：对端报的播放头真的过 socket，而且真的驱动跟随策略**（WS3-05）。
 ///
+/// 前一条判据证明"光标能到达另一个人"；这一条补上**它到达之后会发生什么**：
+/// 收到的播放头必须原样喂给 `SharedPlayhead`，并且三档判定要在真实链路的数据上成立
+///（容差内不纠正 / 超出上界立刻跳 / 迟到的旧观测被拒）。
+#[test]
+fn a_remote_playhead_over_a_socket_drives_the_follow_policy() {
+    use draftlink_model::{ObserveOutcome, PlayheadAction, PlayheadObservation, SharedPlayhead};
+
+    let addr = start_server();
+    let (mut alice_link, mut alice, _) = connected_client(addr, "alice");
+    let (mut bob_link, mut bob, _) = connected_client(addr, "bob");
+
+    // alice 把她 1.2 秒处的播放头发出去。
+    let _ = alice
+        .publish_presence(net_cursor("alice", 1_200_000), 1_000, &mut alice_link)
+        .unwrap_or_else(|e| unreachable!("alice 发布失败：{e}"));
+    // bob 发布一次（哪怕只报"我在 0 处"），应答里就带回 alice 的播放头。
+    let _ = bob
+        .publish_presence(net_cursor("bob", 0), 1_050, &mut bob_link)
+        .unwrap_or_else(|e| unreachable!("bob 发布失败：{e}"));
+
+    let seen = bob.visible_cursors();
+    let cursor = seen
+        .iter()
+        .find(|frame| frame.cursor.actor == "alice")
+        .map(|frame| frame.cursor.clone())
+        .unwrap_or_else(|| unreachable!("bob 必须看到 alice 的播放头"));
+    assert_eq!(
+        cursor.playhead,
+        Rational::micros(1_200_000),
+        "播放头必须**精确**过 socket（不精确说明中途做了浮点换算）"
+    );
+
+    // 把过线后的播放头原样喂给跟随策略：我在 0 处 ⇒ 大幅落后 ⇒ 立刻跳到它的精确位置。
+    let mut follow = SharedPlayhead::new();
+    assert!(follow.follow("alice"));
+    let observation = PlayheadObservation {
+        actor: cursor.actor.clone(),
+        playhead: cursor.playhead,
+        // `Cursor.at` 在线格式里是 `Option`（缺省表示"没说"）：缺省时用一个显式的
+        // 合成时钟（判据只关心"位置"与"新旧"，而这里就是要验它被原样喂进策略）。
+        at: cursor
+            .at
+            .clone()
+            .unwrap_or_else(|| draftlink_model::LogicalClock::new(1, "alice", 1)),
+    };
+    assert_eq!(
+        follow.observe(observation.clone()),
+        ObserveOutcome::Accepted
+    );
+    let action = follow.decide(
+        Rational::ZERO,
+        Rational::frames_per_second(60, 1).unwrap_or(Rational::micros(16_667)),
+    );
+    let PlayheadAction::Seek { to, .. } = action else {
+        unreachable!("落后 1.2 秒必须立刻跟：{action:?}")
+    };
+    assert_eq!(
+        to,
+        Rational::micros(1_200_000),
+        "跟随目标必须就是过线来的那个值"
+    );
+    // 迟到的同一条（或更旧的）观测：必须被拒 —— 否则一次乱序到达就能让跟随者倒退。
+    assert_eq!(
+        follow.observe(observation),
+        ObserveOutcome::RejectedStale,
+        "同一条观测重放也算旧（`<=`）"
+    );
+}
+
+/// **发一百帧光标，时间线分毫未动**（presence 与 op 通路的边界，过真实 socket）。///
 /// 进程内已经有一条同口径的判据；这里再走一遍**网络**，因为"过网络"引入了一个
 /// 新的可能：服务端把 presence 请求误当成 op 的入口（例如路由对了、但后端调错方法）。
 /// 那种缺陷在进程内测试里看不出来，而它的后果是**用光标就能改别人的工程**。

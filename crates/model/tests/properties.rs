@@ -1003,8 +1003,181 @@ fn overlapping_timeline(specs: &[(u8, u8, u8)]) -> Timeline {
     timeline
 }
 
-/// 暴力扫描口径（P12/P13/P14 的**独立**期望值来源）。
-///
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        max_shrink_iters: 2000,
+        ..ProptestConfig::default()
+    })]
+
+    /// P16：跟随策略**在容差内绝不纠正**，且**绝不信任迟到的旧观测**。
+    ///
+    /// 这两条是"共享看片不抖"的全部依据：
+    /// ① 容差内的差异**故意不纠正**（纠正反而更抖）；
+    /// ② presence 是搭车送达的 ⇒ 到达顺序 ≠ 产生顺序，一次乱序到达就能让跟随者往后跳。
+    #[test]
+    fn p16_follow_never_corrects_inside_tolerance_and_never_trusts_stale_frames(
+        observations in prop::collection::vec((0u8..3, 0u64..4_000_000u64, 0u64..20u64), 1..30),
+    ) {
+        use draftlink_model::{
+            ObserveOutcome, PlayheadAction, PlayheadObservation, SharedPlayhead,
+        };
+        let rate = Rational::frames_per_second(60, 1).unwrap_or(Rational::micros(16_667));
+        let frame = draftlink_model::frame_duration(rate).unwrap_or(Rational::micros(1));
+        let tolerance = frame
+            .checked_mul(Rational::micros(SharedPlayhead::DEFAULT_TOLERANCE_FRAMES))
+            .unwrap_or(Rational::ZERO);
+
+        let mut follow = SharedPlayhead::new();
+        follow.follow("bob");
+        // 期望值**独立算一遍**：只有 bob 的、且逻辑时钟**严格递增**的那些观测才会被采纳。
+        let mut expected_accepted = 0u64;
+        let mut expected_stale = 0u64;
+        let mut expected_foreign = 0u64;
+        let mut running_lamport: Option<u64> = None;
+        let mut latest_playhead = Rational::ZERO;
+        for (actor_index, playhead, lamport) in &observations {
+            let actor = match actor_index % 3 {
+                0 => "bob",
+                1 => "carol",
+                _ => "alice",
+            };
+            let observation = PlayheadObservation {
+                actor: actor.to_string(),
+                playhead: us(i64::try_from(*playhead).unwrap_or(0)),
+                at: LogicalClock::new(*lamport, "x", *lamport),
+            };
+            if actor != "bob" {
+                expected_foreign += 1;
+                prop_assert_eq!(follow.observe(observation), ObserveOutcome::NotFollowing);
+                continue;
+            }
+            let accepted = running_lamport.is_none_or(|current| *lamport > current);
+            let outcome = follow.observe(observation);
+            if accepted {
+                expected_accepted += 1;
+                running_lamport = Some(*lamport);
+                latest_playhead = us(i64::try_from(*playhead).unwrap_or(0));
+                prop_assert_eq!(outcome, ObserveOutcome::Accepted);
+            } else {
+                expected_stale += 1;
+                prop_assert_eq!(outcome, ObserveOutcome::RejectedStale, "迟到的旧观测必须被拒");
+            }
+        }
+        let stats = follow.stats();
+        prop_assert_eq!(stats.accepted, expected_accepted);
+        prop_assert_eq!(stats.rejected_stale, expected_stale);
+        prop_assert_eq!(
+            stats.accepted + stats.rejected_stale + expected_foreign,
+            observations.len() as u64,
+            "每条观测都必须被归入三档之一"
+        );
+        // 最新位置必须就是"最后一条被采纳的观测"（一条都没采纳时没有最新位置）。
+        if expected_accepted > 0 {
+            prop_assert_eq!(follow.latest().map(|o| o.playhead), Some(latest_playhead));
+        } else {
+            prop_assert!(follow.latest().is_none(), "没有采纳过任何观测就不该有最新位置");
+        }
+
+        // 容差内（含边界）⇒ 一律 Hold，无论 local 落在哪一侧。
+        if expected_accepted > 0 {
+            for local in [
+                latest_playhead.checked_sub(tolerance),
+                Some(latest_playhead),
+                latest_playhead.checked_add(tolerance),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let action = follow.decide(local, rate);
+                prop_assert!(
+                    matches!(action, PlayheadAction::Hold { .. }),
+                    "容差内绝不纠正：local={:?} action={action:?}",
+                    local
+                );
+            }
+        }
+    }
+
+    /// P17：**在途模糊带绝不纠正；超出上界最多纠正一次**（"共享看片不会一直跳"）。
+    ///
+    /// 这条判据的两种失败形态都是真的（见 B-65）：
+    /// - "一超容差就跳" ⇒ 在 20fps 搭车通道下（在途 0~50 ms vs 容差 33 ms）**永久抖动**；
+    /// - "先确认再跳" ⇒ 每来一条新观测就把确认清零 ⇒ **永远不纠正**（两人越看越远）。
+    /// 正确口径：容差..200 ms 之间**故意不跳**（分不出在途与真漂移），超过 200 ms 立刻跳一次。
+    #[test]
+    fn p17_the_ambiguous_band_never_seeks_and_beyond_it_seeks_at_most_once(
+        offset_frames in 0u32..40,
+    ) {
+        use draftlink_model::{PlayheadAction, PlayheadObservation, SharedPlayhead};
+        let rate = Rational::frames_per_second(60, 1).unwrap_or(Rational::micros(16_667));
+        let frame = draftlink_model::frame_duration(rate).unwrap_or(Rational::micros(1));
+        let steps = 40i64;
+
+        let mut follow = SharedPlayhead::new();
+        follow.follow("bob");
+        let offset = frame
+            .checked_mul(Rational::micros(i64::from(offset_frames)))
+            .unwrap_or(Rational::ZERO);
+        let mut local = Rational::ZERO;
+        let mut leader = offset;
+        let mut seeks = 0u64;
+        for step in 0..steps {
+            // 两人都以 1 帧/步前进（谁也没暂停）。
+            local = local.checked_add(frame).unwrap_or(local);
+            leader = leader.checked_add(frame).unwrap_or(leader);
+            let _ = follow.observe(PlayheadObservation {
+                actor: "bob".to_string(),
+                playhead: leader,
+                at: LogicalClock::new(u64::try_from(step + 1).unwrap_or(1), "bob", 1),
+            });
+            if let PlayheadAction::Seek { to, .. } = follow.decide(local, rate) {
+                seeks += 1;
+                // 调用方执行跳转（跳到目标之后就与对方同步前进了）。
+                local = to;
+            }
+        }
+        let jump = frame
+            .checked_mul(Rational::micros(SharedPlayhead::DEFAULT_JUMP_FRAMES))
+            .unwrap_or(Rational::ZERO);
+        if offset <= jump {
+            prop_assert_eq!(
+                seeks, 0,
+                "在途模糊带 / 容差内**绝不纠正**（初始落后 {} 帧）",
+                offset_frames
+            );
+        } else {
+            prop_assert_eq!(
+                seeks, 1,
+                "超出上界只在第一次纠正一次（初始落后 {} 帧）",
+                offset_frames
+            );
+        }
+        // 纠正过之后必须在容差内；没纠正过的（模糊带）则保持原样（**故意不追**）。
+        let latest = follow.latest().map(|o| o.playhead).unwrap_or(Rational::ZERO);
+        let drift = latest.checked_sub(local).unwrap_or(Rational::ZERO);
+        let magnitude = if drift < Rational::ZERO {
+            Rational::ZERO.checked_sub(drift).unwrap_or(Rational::ZERO)
+        } else {
+            drift
+        };
+        let expected_max = if offset <= jump {
+            offset
+        } else {
+            frame
+                .checked_mul(Rational::micros(SharedPlayhead::DEFAULT_TOLERANCE_FRAMES))
+                .unwrap_or(Rational::ZERO)
+        };
+        prop_assert!(
+            magnitude <= expected_max,
+            "跟完之后漂移 {:?} 必须 ≤ {:?}",
+            magnitude,
+            expected_max
+        );
+    }
+}
+
+/// 暴力扫描口径（P12/P13/P14 的**独立**期望值来源）。///
 /// 刻意**不调用**被测的索引：位置按"时间型取 `clip.start`、序列型按 `sequences` 顺序累计"
 /// 现算一遍（这正是 `derive_track` 的规则，但它在这里是**另一份**实现 —— 判据与实现不能共用
 /// 同一个函数，否则就是拿实现证明实现）。
