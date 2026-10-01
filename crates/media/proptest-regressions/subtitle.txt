@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eb2468f66d1f084c888da9af5e0fdb6b574b25f7f127fe34b785084876e140ec # shrinks to document = SrtDocument { cues: [SrtCue { index: 1, start: 0/1, end: 1000/1, text: "\u{e}" }, SrtCue { index: 2, start: 1000/1, end: 2000/1, text: "a" }], notes: [] }
+cc b8bd663ccf26d56ce39f75d7355e3054da1c8e405cc6504d04397d150bff8055 # shrinks to document = SrtDocument { cues: [SrtCue { index: 1, start: 0/1, end: 1000/1, text: "\u{b}" }], notes: [] }

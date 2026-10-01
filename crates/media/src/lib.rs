@@ -45,6 +45,7 @@
     )
 )]
 
+//! | **SRT 字幕：解析 / 序列化 / 分派**（往返保真 + 三人轮转分派，B3/IT13） | **真实实现**（宽容解析 BOM/CRLF/点号/缺序号/空文本块并**逐条可见**；结构性垃圾**显式报错**；210 句真文件往返零丢句；认领走模型现成的 LWW 属性通道 ⇒ **不需要新契约**） | WS4-06 |
 pub mod compose;
 pub mod content_hash;
 pub mod decode;
@@ -55,6 +56,7 @@ pub mod proxy_plan;
 pub mod proxy_run;
 pub mod remote;
 pub mod resident;
+pub mod subtitle;
 pub mod thumbnail;
 pub mod waveform;
 
