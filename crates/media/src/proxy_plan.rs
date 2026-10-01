@@ -439,15 +439,33 @@ pub fn plan_proxy(
 /// 把 `asset_id` 转成安全的文件名片段（Windows 不允许文件名里有 `:`）。
 ///
 /// 只做字符替换，不做哈希截断：可读性对现场排查很重要（VS-06）。
+///
+/// **两处 Windows/路径语义的坑必须在这里收口**（B-55，由波形的缓存路径判据判出）：
+/// 1. `.` 与 `..` 是**路径语义**而不是名字 —— 若替换后整段只剩点，它就会指向当前目录/父目录，
+///    产物会落到别处（`waveform/../x.json`）。因此全点（含空串）一律映射为 `_`；
+/// 2. Windows 会**静默吃掉结尾的点**（`abc.` 与 `abc` 是同一个目录）⇒ 两个不同的素材会撞进
+///    同一个缓存目录。因此结尾的点替换为 `_`（`abc.` → `abc_`）。
+///
+/// 这两条都不是"理论风险"：`plan_proxy` 只校验 `asset_id` 非空，不校验形状，
+/// 因此工程文件里的一个 `".."` 就能走到这里。
 #[must_use]
 pub fn asset_id_to_path_component(asset_id: &str) -> String {
-    asset_id
+    let mapped: String = asset_id
         .chars()
         .map(|ch| match ch {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => ch,
             _ => '_',
         })
-        .collect()
+        .collect();
+    let stem = mapped.trim_end_matches('.');
+    if stem.is_empty() {
+        // 空串、`.`、`..`、`...` 全部落在这一支。
+        return "_".to_string();
+    }
+    if stem.len() == mapped.len() {
+        return mapped;
+    }
+    format!("{stem}_")
 }
 
 /// 色彩空间标签规范化：`"bt2020nc"` / `"BT2020"` → `"bt2020"`，`"bt709"` → `"bt709"`。
@@ -871,6 +889,41 @@ mod tests {
         let component = asset_id_to_path_component("draftlink-asset-v1:sha256:deadbeef:12");
         assert!(!component.contains(':'), "{component}");
         assert_eq!(component, "draftlink-asset-v1_sha256_deadbeef_12");
+    }
+
+    /// **路径语义必须在这里收口**（B-55）：`.`/`..` 不是名字而是目录，Windows 还会吃掉结尾的点。
+    ///
+    /// 这条判据是"对抗性输入"型：它喂的都是**真实可能出现**的 `asset_id`
+    /// （工程文件与线格式都是字符串，`plan_proxy` 只校验非空）。
+    #[test]
+    fn path_components_are_never_directory_references() {
+        for hostile in ["", ".", "..", "...", ":", "/", "\\", "a/../..", "..\\.."] {
+            let component = asset_id_to_path_component(hostile);
+            assert!(!component.is_empty(), "{hostile:?} 不能映射成空文件名");
+            assert_ne!(component, ".", "{hostile:?} 会指向当前目录");
+            assert_ne!(component, "..", "{hostile:?} 会指向父目录");
+            assert!(
+                !component.contains('/') && !component.contains('\\'),
+                "{hostile:?} 不能带路径分隔符：{component}"
+            );
+            assert!(
+                !component.ends_with('.'),
+                "{hostile:?} 结尾的点会被 Windows 静默吃掉：{component}"
+            );
+        }
+        assert_eq!(asset_id_to_path_component(".."), "_");
+        assert_eq!(asset_id_to_path_component("."), "_");
+        assert_eq!(asset_id_to_path_component("abc."), "abc_");
+        // 结尾有点与没有点是**两个不同的目录**（否则两个素材会撞进同一个缓存目录）。
+        assert_ne!(
+            asset_id_to_path_component("abc."),
+            asset_id_to_path_component("abc")
+        );
+        // 真实形状不受影响（这条修法不许改变正常路径的产物名）。
+        assert_eq!(
+            asset_id_to_path_component("draftlink-asset-v1:sha256:deadbeef:12"),
+            "draftlink-asset-v1_sha256_deadbeef_12"
+        );
     }
 
     #[test]

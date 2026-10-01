@@ -143,13 +143,17 @@ node scripts/check-version-adr.mjs                            # 改工具链真�
 阶段 0 的目标是**把管道全部打通并纳入 CI**，而不是堆功能。已落地的是流程资产与门禁定义；
 **大量东西尚未验证**，这一点必须说清楚：
 
+> **读法**：下表是**阶段 0 当时**的快照（它记的是"那时哪些没验过"）。
+> 缺口是否仍然成立**以 [`known-gaps.md`](docs/process/known-gaps.md) 的行内状态为准** ——
+> 其中 G-01～G-05、G-08、G-24 等已关闭；`crates/media` 的代理/波形/缩略图也已在 B2/IT8 落地（G-06 已关闭）。
+
 | 已就绪 | 尚未验证 / 未实现（见 [`known-gaps.md`](docs/process/known-gaps.md)） |
 |---|---|
 | 工具链版本真相源与固定脚本 | 本机无 Rust / protoc / FFmpeg，`crates/*`、`tools/simclient` **未编译验证**（G-01/G-02/G-03） |
 | 契约定义 v0（`proto/`，含 VERSION 0.1.0） | `proto/gen` 生成物**尚未生成**，故"proto ↔ 生成代码"一致性当前无法校验（G-05） |
 | 仓库治理（CODEOWNERS / PR / issue / ADR / 契约变更单模板） | `packages/ui` 未跑 typecheck/test（无依赖无网络）（G-04） |
 | CI/CD 四条流水线定义 | 流水线**未在真实 GitHub 环境运行过**（G-10）；自托管 GPU Runner 不存在（G-11） |
-| 一致性校验脚本（真实可跑，退出码 0/1/2 已验证） | `crates/media` 代理/波形/缩略图未实现（G-06）；`crates/server` 仅内存实现（G-07） |
+| 一致性校验脚本（真实可跑，退出码 0/1/2 已验证） | ~~`crates/media` 代理/波形/缩略图未实现（G-06）~~ → **已关闭（B2/IT8）**：代理转码执行器、内容寻址缓存、重链索引、音频波形、缩略图都是真实实现（真调 ffmpeg，缺工具时显式失败）；**仍未做**的是播放器与远端按需渲染（G-74）。`crates/server` 仅内存实现（G-07） |
 | 流程文档（日常循环 / 分级 / 取证 / 发布 / 缺口） | `Cargo.toml` 声明的 `crates/proto`（空目录、无 manifest）与 `apps/desktop/src-tauri` 尚不存在 → `cargo` 无法运行（G-08）；`pnpm-workspace.yaml` 引用的前端目录不存在（`apps/desktop/` 下并无 `web/`）（G-24） |
 
 **判据口径**：阶段 0 的完成标志不是"文档写完"，而是**纵切骨架跑通并被 CI 覆盖**

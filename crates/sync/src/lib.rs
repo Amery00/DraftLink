@@ -1,4 +1,3 @@
-// 未编译验证：本机无 Rust 工具链（见 docs/process/known-gaps.md）
 //! DraftLink 协同传输层（`draftlink-sync`）。
 //!
 //! ## 职责边界（重要）

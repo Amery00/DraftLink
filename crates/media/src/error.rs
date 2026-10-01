@@ -159,6 +159,63 @@ pub enum MediaError {
         asset_id: String,
     },
 
+    /// 素材里没有音频流：波形**必须显式失败**，绝不返回一条平直的零波形。
+    ///
+    /// 单独一条的理由：零波形"看起来"就是"这段没有声音"，用户会据此判断素材有问题。
+    /// 而"没有音频流"与"有音频流但全程静音"是两件完全不同的事（WS3-02 / §1.2）。
+    #[error(
+        "素材没有音频流：{path}。波形不会返回一条平直的零线 —— 那看起来像「这段没声音」，\
+         会把「素材本身没有音轨」误报成内容问题（WS3-02）。"
+    )]
+    NoAudioStream {
+        /// 素材路径。
+        path: PathBuf,
+    },
+
+    /// 解码出的 PCM 形状不合法（字节数为奇数、或一个采样都没有）。
+    ///
+    /// 静默丢掉尾部那半个采样是"看起来在工作"的典型形态：波形会短一丁点、没有任何提示。
+    #[error("解码出的 PCM 不合法：{detail}")]
+    MalformedPcm {
+        /// 中文可读的原因（含实际字节数）。
+        detail: String,
+    },
+
+    /// 请求参数本身非法（桶数为 0、位置非正、尺寸为 0）—— **不猜默认值**。
+    #[error("媒体请求参数非法：{detail}")]
+    InvalidMediaRequest {
+        /// 中文可读说明。
+        detail: String,
+    },
+
+    /// ffmpeg 报告成功，但输出不是一个可用的 PNG。
+    ///
+    /// 与 [`Self::ProxyOutputMissing`] 同一个理由：坏产物一旦进缓存，之后每一次命中都会
+    /// 无声地把坏数据交给界面（WS3-02）。
+    #[error("缩略图输出不是合法的 PNG：{detail}")]
+    ThumbnailMalformed {
+        /// 细节（含路径或失败原因）。
+        detail: String,
+    },
+
+    /// 缩略图的实际尺寸与请求不符。
+    ///
+    /// 尺寸不符不是"差不多能用"：时间线上的缩略图按请求尺寸排版，尺寸变了画面就会错位，
+    /// 而这是**可以**被判定的事实，因此必须响亮失败。
+    #[error(
+        "缩略图尺寸与请求不符：请求 {requested_width}×{requested_height}，实际 {actual_width}×{actual_height}（WS3-02）"
+    )]
+    ThumbnailSizeMismatch {
+        /// 请求宽。
+        requested_width: u32,
+        /// 请求高。
+        requested_height: u32,
+        /// 实际宽。
+        actual_width: u32,
+        /// 实际高。
+        actual_height: u32,
+    },
+
     /// 明确标注的未实现功能。
     ///
     /// 阶段 0 **不允许**假装实现（手册 §1.2：修复/降级必须可见）。调用方必须显式处理本错误，
@@ -189,6 +246,12 @@ impl MediaError {
     #[must_use]
     pub fn is_not_implemented(&self) -> bool {
         matches!(self, Self::NotImplemented { .. })
+    }
+
+    /// 是否属于「素材没有音频流」（波形不可用，但**不是**"这段没声音"）。
+    #[must_use]
+    pub fn is_no_audio_stream(&self) -> bool {
+        matches!(self, Self::NoAudioStream { .. })
     }
 
     /// 是否属于「素材内容不可信」——不允许登记 asset_id 的情形（WS3-01）。

@@ -1,4 +1,3 @@
-// 未编译验证：本机无 Rust 工具链（见 docs/process/known-gaps.md）
 //! DraftLink 协同支撑层（`draftlink-crdt`）。
 //!
 //! # 类型归属（手册 §1.1：任何一端需要"再写一遍工程模型"的设计，一律否决）

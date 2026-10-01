@@ -1,4 +1,3 @@
-// 未编译验证：本机无 Rust 工具链（阶段 0 记录，见 docs/process/known-gaps.md）
 //! DraftLink 剪映适配层（手册 §1.1：`crates/jianying` = 草稿 Schema 适配层 + 投影器 + 版本探测）。
 //!
 //! # 阶段 0（B0）的实际范围
