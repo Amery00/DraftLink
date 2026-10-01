@@ -15,6 +15,7 @@
 //! | **常驻解码器**（一个素材一个长驻进程 + 环形缓冲回看 + 超环才重启，B2/IT11） | **真实实现**（实测 0.97 ms/帧 vs 每帧起进程 88.66 ms；预算 16.6 ms/帧） | WS3-03 |
 //! | **多轨合成**（画序 + 整数盒式缩放 + 整数不透明度混合 + 会计，B2/IT11） | **真实实现**（纯函数，不依赖 ffmpeg ⇒ 判据在 CI 上照样跑；**上屏**未做） | WS3-03 |
 //! | **远端素材按需取用**（HTTP `Range` + 本地稀疏缓存 + 首帧前缀预算，B2/IT10） | **真实实现**（`std::net` 写的 HTTP/1.1，不引新依赖；服务端不支持 `Range` ⇒ 显式失败） | WS3-04 |
+//! | **随机跳取**（读 `moov` 的样本表把"某一时刻"算成**字节窗口**，B2/IT12） | **真实实现**（900/900 样本与 ffprobe 包表逐条一致；窗口取回 12‰~24‰，解出的是同一帧） | WS3-04 |
 //! | **服务端按需渲染 / GPU 上屏 / 属性→变换的映射**（60fps 与"首帧"的另外半边） | **未做**，登记在 `docs/process/known-gaps.md` 的 G-74 ③ 与 G-76 ②⑤（映射另立 G-77） | WS3-03/04 |
 //!
 //! # 三条纪律
@@ -48,6 +49,7 @@ pub mod compose;
 pub mod content_hash;
 pub mod decode;
 pub mod error;
+pub mod mp4;
 pub mod probe;
 pub mod proxy_plan;
 pub mod proxy_run;
@@ -70,6 +72,12 @@ pub use decode::{
     LayerDecoder, ResolveVia, ResolvedAsset, SourceRates,
 };
 pub use error::MediaError;
+pub use mp4::{
+    descend, fetch_window_for_time, find_box, parse_co64, parse_ctts, parse_hdlr_kind,
+    parse_mdhd_timescale, parse_stco, parse_stsc, parse_stss, parse_stsz, parse_stts, walk_boxes,
+    BoxHeader, CttsRun, FetchedWindow, Mp4Index, SampleRef, SampleWindow, StscRun, SttsRun,
+    MAX_SAMPLES,
+};
 pub use probe::{
     ffprobe_binary, parse_decimal_rational, parse_probe_json, parse_rational, probe,
     probe_or_degrade, probe_with, AudioStreamInfo, MediaProbe, VideoStreamInfo, FFPROBE_ENV,
