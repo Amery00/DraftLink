@@ -8,6 +8,7 @@
 //! | 支持矩阵（白名单制 + 降级判定） | **真实实现**（矩阵本身是阶段 0 占位，须由 VS-05 校正） | WS4-07 / VS-05 |
 //! | 草稿 Schema 类型（最小子集） | **真实定义**（只写我们确实会写的字段，不写假字段） | WS4-02 |
 //! | 模型 → 明文草稿投影器 | **真实实现**（字节级确定性；未覆盖输入返回 `Unsupported`） | WS4-02 / WS4-01 |
+//! | **冻结点与结构版本记录**（只追加 + 链校验 + 字节级复现核对，B3/IT11） | **真实实现**（改一个字段/删一条/换序/跳号/中间坏行都**必须失败**；末尾半截尾巴可见且会被下一次追加截掉） | WS4-01 |
 //!
 //! # 三条纪律
 //! 1. **不重写工程模型**：投影位置一律取自 `draftlink-model` 的派生引擎
@@ -30,10 +31,16 @@
     )
 )]
 
+pub mod freeze;
 pub mod projector;
 pub mod schema;
 pub mod version;
 pub mod versions;
+
+pub use freeze::{
+    freeze, freeze_inputs, sha256_hex, verify_reproduction, FreezeError, FreezeLog, FreezeMismatch,
+    FreezeRecord, FREEZE_FORMAT_VERSION, FREEZE_LOG_SUFFIX,
+};
 
 pub use projector::{
     deterministic_uuid, project, rational_decimal_string, rational_to_micros, AssetMaterialInfo,

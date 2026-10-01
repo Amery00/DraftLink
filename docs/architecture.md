@@ -79,7 +79,7 @@ graph BT
   MODEL["<b>draftlink-model</b><br/>（叶子：不依赖本项目任何 crate）"]
   CRDT["draftlink-crdt<br/>VersionVector + 时钟纯函数 + 诊断"]
   MEDIA["draftlink-media<br/>哈希 / ffprobe / 代理计划 / 波形 / 缩略图 / 解码 / 常驻解码 / 远端取用"]
-  JY["draftlink-jianying<br/>版本探测 + 草稿 Schema + 投影器"]
+  JY["draftlink-jianying<br/>版本探测 + 草稿 Schema + 投影器 + 冻结点"]
   SYNC["draftlink-sync<br/>Transport / 房间 / 会话 / 去重 / presence / 线格式"]
   SERVER["draftlink-server<br/>房间目录 / 持久化 / 真实进程"]
   DESK["draftlink-desktop<br/>Tauri 外壳 + IPC"]
@@ -437,7 +437,7 @@ G-44c 残留（已保存 op 的溯源）· G-66（L4/L5/L6 拆分到独立 workf
 | `crates/model/README.md` | 唯一一份工程模型 + 派生 + 约束修复 + 撤销 | `crates/model/tests/convergence.rs`、`crates/model/tests/properties.rs`、`crates/model/tests/reorder_stress.rs` |
 | `crates/sync/src/lib.rs` | 传输抽象、房间/会话、幂等去重、presence、线格式 | `crates/sync/src/tests.rs`、`crates/sync/src/net/tests.rs`、`crates/sync/src/wire/tests.rs`、`crates/sync/src/soak.rs` |
 | `crates/server/README.md` | 服务端进程、房间目录、审计流与持久化 | `crates/server/tests/server_process.rs`、`crates/server/tests/net_persistence.rs`、`crates/server/tests/timeline_scenarios.rs` |
-| `crates/jianying/src/lib.rs` | 剪映草稿投影（版本探测 + Schema + 确定性投影） | `crates/jianying/src/projector.rs` 内判据 + `scripts/verify-provenance.mjs` |
+| `crates/jianying/src/lib.rs` | 剪映草稿投影（版本探测 + Schema + 确定性投影 + **冻结点**） | `crates/jianying/src/{projector,freeze}.rs` 内判据 + `crates/jianying/tests/freeze_log_over_a_real_file.rs` + `scripts/verify-provenance.mjs` |
 | `crates/media/src/lib.rs` | 媒体管线（哈希/探测/代理计划/波形/缩略图） | 各模块单测 |
 | `crates/crdt/src/lib.rs` | 只留时钟工具与诊断（裁决：语义归 model） | `crates/crdt/src/clock.rs` 单测 |
 | `crates/proto/README.md` | 生成物 + 契约版本常量 | codegen 检查项 [1]/[2]/[3] |
@@ -456,6 +456,6 @@ G-44c 残留（已保存 op 的溯源）· G-66（L4/L5/L6 拆分到独立 workf
 | WS1 时间线内核 | `crates/model` | 数据模型、派生引擎、锚点保持、重叠推后（含 B-52 的意图/派生分离）、撤销栈、**播放计划**（层集合与源时间）与**共享播放的跟随策略**（WS3-03/WS3-05 的计划半边） |
 | WS2 协同运行时 | `crates/sync`、`crates/server` | 逻辑时钟全序、幂等去重、真实 TCP、持久化与回收、presence |
 | WS3 媒体管线 | `crates/media`、`crates/model/src/playback.rs` | 内容哈希、ffprobe 探测、代理计划 + **代理转码执行器 / 内容寻址缓存 / 重链索引**、**音频波形**（流式定点聚合）、**缩略图**（有理数取帧 + PNG 结构与尺寸校验）—— IT8 已落地；**播放计划**（WS3-03 计划半边）与**共享播放跟随策略**（WS3-05：`SharedPlayhead`，presence 搭车通道上已有的 `Cursor.playhead`）在 `crates/model/src/playback.rs`、**按计划驱动解码**（本地优先解析 + 有界帧缓存 + 解码提前量 + **取帧语义**：`floor(时刻 × 帧率 ÷ 1e6)`，与模型同一条式子）在 `crates/media/src/decode.rs`、**常驻解码器**（一素材一长驻进程 + 顺序游标 + 环形缓冲回看，实测 1.18 ms/帧，预算 16.6 ms）在 `crates/media/src/resident.rs`、**多轨合成**（画序 + 整数盒式缩放 + 整数不透明度混合 + 会计；端到端 2.17 ms/帧）在 `crates/media/src/compose.rs`、**远端素材按需取用**（HTTP `Range` + 本地稀疏缓存 + 首帧前缀预算）在 `crates/media/src/remote.rs`、**随机跳取**（解析 `moov` 的样本表：时刻 → 字节窗口；900/900 与 ffprobe 包表逐条一致）在 `crates/media/src/mp4.rs`；**服务端按需渲染 / GPU 上屏 / 属性→变换的映射 / 多段并发取用 / 解码线程与缓冲的解耦 / 调速追赶**见 G-74 ③、G-76 与 G-77 |
-| WS4 剪映投影 | `crates/jianying` | 版本探测、草稿 Schema 子集、确定性投影器 |
+| WS4 剪映投影 | `crates/jianying` | 版本探测、草稿 Schema 子集、确定性投影器、**冻结点与结构版本记录**（WS4-01：只追加 + 链校验 + 字节级复现核对；接入导出流程见 G-78，防篡改见 G-79） |
 | WS5 客户端外壳 | `packages/ui`、`apps/desktop` | 时间线渲染、幽灵态意图、修复提示、光标层、工程文件与取证包 |
 | VS 验证与质量 | `tests/timeline-scenarios`、`tools/simclient`、`scripts` | 24 组时序用例、可回放日志、L1–L6 与四道门禁 |
