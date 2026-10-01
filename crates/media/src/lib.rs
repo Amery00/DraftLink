@@ -10,6 +10,8 @@
 //! | **代理生成执行器 + 内容寻址缓存 + 重链索引**（B2/IT8） | **真实实现**（真调 ffmpeg；缺工具时**显式失败**，不留空位） | WS3-02 / WS3-06 |
 //! | **音频波形峰值**（定点聚合 + 内容寻址缓存，B2/IT8） | **真实实现**（真调 ffmpeg 解码；无音轨 ⇒ 显式 `NoAudioStream`，**不画零线**） | WS3-02 |
 //! | **缩略图**（有理数取帧 + PNG 结构/尺寸校验 + 内容寻址缓存，B2/IT8） | **真实实现**（真调 ffmpeg 抽帧；尺寸不符 ⇒ 显式失败） | WS3-02 |
+//! | **按播放计划驱动解码**（本地优先解析 + 有界帧缓存 + 解码提前量，B2/IT9） | **真实实现**（真调 ffmpeg 解出 `RGB24`；命中不碰素材） | WS3-03 |
+//! | **合成 / 上屏 / 常驻解码器**（60fps 的另外半边） | **未做**，登记在 `docs/process/known-gaps.md` 的 G-76 | WS3-03 |
 //!
 //! # 三条纪律
 //! 1. **时间量禁止浮点**：ffprobe 的 `"12.345000"` 解析成精确有理数，帧率 `30000/1001` 原样保留。
@@ -23,7 +25,9 @@
 //!
 //! # 依赖说明
 //! 只依赖 `draftlink-model` 的 `Rational` 值类型（契约要求「有理数微秒」，不允许再写一份），
-//! 不依赖 `draftlink-proto`（阶段 0 生成物尚未落地）、不依赖 sync/server。
+//! 外加**播放描述**类型（`FramePlan`/`FrameLayer`：解码器要知道"这一层是哪份素材的哪一刻"）。
+//! 它**不**依赖 `Project`/`Timeline`/op/CRDT 任何结构 —— 媒体层不该跟着模型版本漂移，
+//! 也不该知道时间线是怎么被编辑出来的。
 
 // 测试代码允许 unwrap/expect/panic —— 生产代码路径由 workspace lint 禁止。
 #![cfg_attr(
@@ -37,6 +41,7 @@
 )]
 
 pub mod content_hash;
+pub mod decode;
 pub mod error;
 pub mod probe;
 pub mod proxy_plan;
@@ -47,6 +52,10 @@ pub mod waveform;
 pub use content_hash::{
     content_hash_bytes, content_hash_file, content_hash_reader, parse_asset_id, sha256_hex,
     ContentHash, ASSET_ID_SCHEME, HASH_ALGORITHM, HASH_CHUNK_BYTES,
+};
+pub use decode::{
+    frame_argv, AssetResolver, CacheFirstResolver, DecodeStats, DecodedFrame, FfmpegFrameSource,
+    FrameCache, FrameKey, FrameSource, LayerDecoder, ResolveVia, ResolvedAsset,
 };
 pub use error::MediaError;
 pub use probe::{

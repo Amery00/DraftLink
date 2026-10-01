@@ -216,6 +216,37 @@ pub enum MediaError {
         actual_height: u32,
     },
 
+    /// 素材解析不出本地文件：既没有代理、也没有原始路径。
+    ///
+    /// **不许**静默跳过一个层 —— 用户会看到"这一层没了"，而没有任何解释（§1.2）。
+    #[error(
+        "解析不出素材的本地文件：{asset_id}。代理缓存里没有它，也没有登记原始路径 —— \
+         播放会**显式失败**而不是少画一层（WS3-03）。"
+    )]
+    AssetUnresolved {
+        /// 素材 id。
+        asset_id: String,
+    },
+
+    /// 解出来的帧不是"宽 × 高 × 3 字节"的 RGB24。
+    ///
+    /// 这类错误以前表现为"画面花了/被拉伸"，很难归因；现在它是一条**可判定**的事实。
+    #[error(
+        "解码出的帧尺寸不对：素材 {asset_id} 期望 {expected_width}×{expected_height}×3（RGB24）共 {expected_bytes} 字节，实际 {actual_bytes} 字节"
+    )]
+    FrameSizeMismatch {
+        /// 素材 id。
+        asset_id: String,
+        /// 期望宽。
+        expected_width: u32,
+        /// 期望高。
+        expected_height: u32,
+        /// 期望字节数。
+        expected_bytes: usize,
+        /// 实际字节数。
+        actual_bytes: usize,
+    },
+
     /// 明确标注的未实现功能。
     ///
     /// 阶段 0 **不允许**假装实现（手册 §1.2：修复/降级必须可见）。调用方必须显式处理本错误，

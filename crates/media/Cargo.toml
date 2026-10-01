@@ -9,7 +9,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-# 只借用 model 的时间值类型（Rational），不依赖 Project 结构：媒体层不该跟着模型版本漂移。
+# 只借用 model 的时间值类型（Rational）与**播放描述**类型（FramePlan/FrameLayer）：
+# 不依赖 Project/Timeline/op —— 媒体层不该跟着模型版本漂移，也不该知道时间线怎么被编辑出来。
 draftlink-model = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
