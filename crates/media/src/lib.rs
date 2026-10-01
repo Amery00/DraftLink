@@ -13,8 +13,9 @@
 //! | **按播放计划驱动解码**（本地优先解析 + 有界帧缓存 + 解码提前量，B2/IT9） | **真实实现**（真调 ffmpeg 解出 `RGB24`；命中不碰素材） | WS3-03 |
 //! | **取帧语义**（某一时刻属于哪一帧 = `floor(时刻 × 帧率 ÷ 1e6)`，与模型同一条式子；B2/IT11） | **真实实现**（B-66 修复：`-ss` 打到**帧起点**，不再取到下一帧；没登记源帧率 ⇒ 显式失败） | WS3-03 |
 //! | **常驻解码器**（一个素材一个长驻进程 + 环形缓冲回看 + 超环才重启，B2/IT11） | **真实实现**（实测 0.97 ms/帧 vs 每帧起进程 88.66 ms；预算 16.6 ms/帧） | WS3-03 |
+//! | **多轨合成**（画序 + 整数盒式缩放 + 整数不透明度混合 + 会计，B2/IT11） | **真实实现**（纯函数，不依赖 ffmpeg ⇒ 判据在 CI 上照样跑；**上屏**未做） | WS3-03 |
 //! | **远端素材按需取用**（HTTP `Range` + 本地稀疏缓存 + 首帧前缀预算，B2/IT10） | **真实实现**（`std::net` 写的 HTTP/1.1，不引新依赖；服务端不支持 `Range` ⇒ 显式失败） | WS3-04 |
-//! | **服务端按需渲染 / 合成 / 上屏**（60fps 与"首帧"的另外半边） | **未做**，登记在 `docs/process/known-gaps.md` 的 G-74 ③ 与 G-76 ②⑤ | WS3-03/04 |
+//! | **服务端按需渲染 / GPU 上屏 / 属性→变换的映射**（60fps 与"首帧"的另外半边） | **未做**，登记在 `docs/process/known-gaps.md` 的 G-74 ③ 与 G-76 ②⑤（映射另立 G-77） | WS3-03/04 |
 //!
 //! # 三条纪律
 //! 1. **时间量禁止浮点**：ffprobe 的 `"12.345000"` 解析成精确有理数，帧率 `30000/1001` 原样保留。
@@ -43,6 +44,7 @@
     )
 )]
 
+pub mod compose;
 pub mod content_hash;
 pub mod decode;
 pub mod error;
@@ -54,6 +56,10 @@ pub mod resident;
 pub mod thumbnail;
 pub mod waveform;
 
+pub use compose::{
+    compose, compose_into, frame_bytes, Canvas, ComposeLayer, ComposeStats, FrameComposer,
+    FramesByLayer, PixelRect, Rect, OPAQUE_PERMILLE,
+};
 pub use content_hash::{
     content_hash_bytes, content_hash_file, content_hash_reader, parse_asset_id, sha256_hex,
     ContentHash, ASSET_ID_SCHEME, HASH_ALGORITHM, HASH_CHUNK_BYTES,
