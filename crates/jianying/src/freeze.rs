@@ -54,14 +54,13 @@
 //! - **链校验不做防篡改证明**：sha256 链能发现"改过"，但挡不住"整条链重写"。
 //!   真正的防篡改要么有外部锚（发布记录、签名），要么有第二份副本 —— 登记在 **G-79**。
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use draftlink_model::{LogicalClock, Timeline};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::chain::{ChainedLog, ChainedRecord, LogError};
 use crate::projector::{Projection, ProjectionStamp};
 
 /// 冻结日志的文件后缀（与 `.dlproj` 同目录并列，便于一起备份/交付）。
@@ -155,6 +154,44 @@ pub enum FreezeError {
         /// 细节。
         detail: String,
     },
+}
+
+/// 把共用链机制的错翻译成冻结点的错（**信息一字不减**：链类错误里的编号就是 `freeze_id`）。
+impl From<LogError> for FreezeError {
+    fn from(err: LogError) -> Self {
+        match err {
+            LogError::RecordHashMismatch { index, record_id } => Self::RecordHashMismatch {
+                index,
+                freeze_id: record_id,
+            },
+            LogError::BrokenChain {
+                index,
+                record_id,
+                expected,
+                found,
+            } => Self::BrokenChain {
+                index,
+                freeze_id: record_id,
+                expected,
+                found,
+            },
+            LogError::BadSequence {
+                index,
+                expected,
+                found,
+            } => Self::BadSequence {
+                index,
+                expected,
+                found,
+            },
+            LogError::MalformedRecord { index, detail } => Self::MalformedRecord { index, detail },
+            LogError::UnsupportedFormat { found, supported } => {
+                Self::UnsupportedFormat { found, supported }
+            }
+            LogError::Io { path, source } => Self::Io { path, source },
+            LogError::Serialize { detail } => Self::Serialize { detail },
+        }
+    }
 }
 
 /// 复现核对失败的原因（**逐项报**，而不是一句"对不上"）。
@@ -252,12 +289,7 @@ impl FreezeRecord {
     /// # Errors
     /// [`FreezeError::Serialize`]。
     pub fn compute_hash(&self) -> Result<String, FreezeError> {
-        let mut bare = self.clone();
-        bare.record_hash = String::new();
-        let bytes = serde_json::to_vec(&bare).map_err(|err| FreezeError::Serialize {
-            detail: err.to_string(),
-        })?;
-        Ok(sha256_hex(&bytes))
+        ChainedRecord::compute_hash(self).map_err(FreezeError::from)
     }
 
     /// 指纹对不对。
@@ -273,71 +305,61 @@ impl FreezeRecord {
     /// # Errors
     /// 见 [`FreezeError`]。
     pub fn validate(&self, index: usize) -> Result<(), FreezeError> {
-        if self.format_version != FREEZE_FORMAT_VERSION {
-            return Err(FreezeError::UnsupportedFormat {
-                found: self.format_version,
-                supported: FREEZE_FORMAT_VERSION,
-            });
-        }
-        if !self.hash_is_valid() {
-            return Err(FreezeError::RecordHashMismatch {
-                index,
-                freeze_id: self.freeze_id,
-            });
-        }
-        Ok(())
+        ChainedRecord::validate(self, index).map_err(FreezeError::from)
     }
 }
 
-/// **只追加**的冻结日志（内存态 + 可选落盘）。
-pub struct FreezeLog {
-    records: Vec<FreezeRecord>,
-    path: Option<PathBuf>,
-    torn_tail_bytes: u64,
-}
+/// 冻结点记录进"只追加链式日志"要回答的四件事（机制在 [`crate::chain`]，**只有一份实现**）。
+impl ChainedRecord for FreezeRecord {
+    const SUPPORTED_FORMAT_VERSION: u32 = FREEZE_FORMAT_VERSION;
 
-impl std::fmt::Debug for FreezeLog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FreezeLog")
-            .field("records", &self.records.len())
-            .field("path", &self.path)
-            .field("torn_tail_bytes", &self.torn_tail_bytes)
-            .finish()
+    fn format_version(&self) -> u32 {
+        self.format_version
+    }
+
+    fn record_id(&self) -> u64 {
+        self.freeze_id
+    }
+
+    fn previous_hash(&self) -> Option<&str> {
+        self.previous_hash.as_deref()
+    }
+
+    fn stored_hash(&self) -> &str {
+        &self.record_hash
+    }
+
+    fn with_hash_cleared(&self) -> Self {
+        let mut bare = self.clone();
+        bare.record_hash = String::new();
+        bare
+    }
+
+    fn set_hash(&mut self, hash: String) {
+        self.record_hash = hash;
     }
 }
+
+/// **只追加**的冻结日志（[`ChainedLog`] 的冻结点特化：方法名与错误类型保持不变）。
+///
+/// 机制本身（指纹 / 链 / 半截尾巴 / 中间坏行）在 [`crate::chain`]；
+/// 这里只做两件事：**转发**，以及提供"冻结点专属"的 [`Self::append`] 签名。
+#[derive(Debug)]
+pub struct FreezeLog(ChainedLog<FreezeRecord>);
 
 impl FreezeLog {
     /// 一份不落盘的日志（判据与小工具用；真正交付时用 [`Self::open`]）。
     #[must_use]
     pub fn in_memory() -> Self {
-        Self {
-            records: Vec::new(),
-            path: None,
-            torn_tail_bytes: 0,
-        }
+        Self(ChainedLog::in_memory())
     }
 
     /// 打开（或新建）一份日志：**读入并校验**，绝不改写已有内容。
     ///
     /// # Errors
-    /// - [`FreezeError::Io`]：读不了（权限/目录不存在）；
-    /// - [`FreezeError::RecordHashMismatch`] / [`FreezeError::BrokenChain`] /
-    ///   [`FreezeError::BadSequence`] / [`FreezeError::MalformedRecord`] / [`FreezeError::UnsupportedFormat`]：
-    ///   日志不可信（**必须失败**，不许"尽力读一部分"）。
+    /// 见 [`FreezeError`]（读不了 / 不可信）。
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, FreezeError> {
-        let path = path.into();
-        let mut log = Self {
-            records: Vec::new(),
-            path: Some(path.clone()),
-            torn_tail_bytes: 0,
-        };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(log),
-            Err(source) => return Err(FreezeError::Io { path, source }),
-        };
-        log.load(&bytes)?;
-        Ok(log)
+        ChainedLog::open(path).map(Self).map_err(FreezeError::from)
     }
 
     /// 从字节里装载并校验（判据直接喂字节，不碰盘）。
@@ -345,68 +367,18 @@ impl FreezeLog {
     /// # Errors
     /// 同 [`Self::open`] 的解析类错误。
     pub fn load(&mut self, bytes: &[u8]) -> Result<(), FreezeError> {
-        self.records.clear();
-        self.torn_tail_bytes = 0;
-        let text = String::from_utf8_lossy(bytes);
-        let ends_with_newline = text.ends_with('\n');
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        // `split` 在末尾一定会多出一个空片段（文件以换行结尾时）⇒ 去掉它。
-        let tail = lines.pop().unwrap_or("");
-        if !ends_with_newline && !tail.is_empty() {
-            // 末尾半截：记下来（**可见**），但不当成历史。
-            self.torn_tail_bytes = u64::try_from(tail.len()).unwrap_or(0);
-        }
-        for (position, line) in lines.iter().enumerate() {
-            let trimmed = line.trim_end_matches('\r');
-            if trimmed.trim().is_empty() {
-                continue;
-            }
-            let index = position.saturating_add(1);
-            let record: FreezeRecord =
-                serde_json::from_str(trimmed).map_err(|err| FreezeError::MalformedRecord {
-                    index,
-                    detail: err.to_string(),
-                })?;
-            record.validate(index)?;
-            self.push_checked(record, index)?;
-        }
-        Ok(())
+        self.0.load(bytes).map_err(FreezeError::from)
     }
 
-    /// 校验链（已装载的记录）。判据与外壳在读完之后都可以再调一次。
+    /// 校验链（已装载的记录）。
     ///
     /// # Errors
     /// 见 [`FreezeError`] 的链类变体。
     pub fn verify(&self) -> Result<(), FreezeError> {
-        let mut expected_previous: Option<String> = None;
-        for (position, record) in self.records.iter().enumerate() {
-            let index = position.saturating_add(1);
-            record.validate(index)?;
-            let expected_id = u64::try_from(index).unwrap_or(0);
-            if record.freeze_id != expected_id {
-                return Err(FreezeError::BadSequence {
-                    index,
-                    expected: expected_id,
-                    found: record.freeze_id,
-                });
-            }
-            if record.previous_hash != expected_previous {
-                return Err(FreezeError::BrokenChain {
-                    index,
-                    freeze_id: record.freeze_id,
-                    expected: expected_previous.unwrap_or_default(),
-                    found: record.previous_hash.clone(),
-                });
-            }
-            expected_previous = Some(record.record_hash.clone());
-        }
-        Ok(())
+        self.0.verify().map_err(FreezeError::from)
     }
 
     /// 追加一条（**只增**）：先落盘、再进内存；落盘失败时内存也不变。
-    ///
-    /// `state_fingerprint` 与 `stamp`/`draft_bytes` 由调用方从"冻结那一刻的结构与投影"取得
-    /// （用 [`freeze`] 一次算好更省事）。
     ///
     /// # Errors
     /// - [`FreezeError::Io`]：写盘失败；
@@ -419,81 +391,76 @@ impl FreezeLog {
         draft_bytes: u64,
         clock: LogicalClock,
     ) -> Result<FreezeRecord, FreezeError> {
-        let next_id = u64::try_from(self.records.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let previous_hash = self.records.last().map(|record| record.record_hash.clone());
-        let record = FreezeRecord::seal(
-            next_id,
-            ops_included,
-            state_fingerprint,
-            stamp,
-            draft_bytes,
-            clock,
-            previous_hash,
-        )?;
-        if let Some(path) = self.path.clone() {
-            self.write_record(&path, &record)?;
-        }
-        self.records.push(record.clone());
-        Ok(record)
+        let state_fingerprint = state_fingerprint.into();
+        self.0
+            .append(|next_id, previous_hash| {
+                let mut record = FreezeRecord {
+                    format_version: FREEZE_FORMAT_VERSION,
+                    freeze_id: next_id,
+                    ops_included,
+                    state_fingerprint: state_fingerprint.clone(),
+                    stamp: stamp.clone(),
+                    draft_bytes,
+                    clock: clock.clone(),
+                    previous_hash,
+                    record_hash: String::new(),
+                };
+                // **写盘之前**把指纹封好：盘上的每一行都必须是"能自证"的。
+                let hash = ChainedRecord::compute_hash(&record)?;
+                ChainedRecord::set_hash(&mut record, hash);
+                Ok(record)
+            })
+            .map_err(FreezeError::from)
     }
 
     /// 记录（只读）。
     #[must_use]
     pub fn records(&self) -> &[FreezeRecord] {
-        &self.records
+        self.0.records()
     }
 
     /// 条数。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.0.len()
     }
 
     /// 是否空。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.0.is_empty()
     }
 
     /// 最新一条。
     #[must_use]
     pub fn latest(&self) -> Option<&FreezeRecord> {
-        self.records.last()
+        self.0.latest()
     }
 
     /// 按编号取一条。
     #[must_use]
     pub fn get(&self, freeze_id: u64) -> Option<&FreezeRecord> {
-        let position = usize::try_from(freeze_id).ok()?.checked_sub(1)?;
-        self.records.get(position)
+        self.0.get(freeze_id)
     }
 
     /// 打开时发现的**末尾半截行**的字节数（0 = 没有）。
-    ///
-    /// 它是"上次写到一半崩了"的证据：**可见**，但不算历史。
     #[must_use]
     pub fn torn_tail_bytes(&self) -> u64 {
-        self.torn_tail_bytes
+        self.0.torn_tail_bytes()
     }
 
     /// 日志路径（内存日志为 `None`）。
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.0.path()
     }
 
-    /// 把一条记录写成一行（**含换行**，且保证行内不含换行）。
+    /// 把一条记录写成一行（**含换行**）。
     ///
     /// # Errors
     /// [`FreezeError::Serialize`]。
     pub fn encode_record(record: &FreezeRecord) -> Result<Vec<u8>, FreezeError> {
-        let mut bytes = serde_json::to_vec(record).map_err(|err| FreezeError::Serialize {
-            detail: err.to_string(),
-        })?;
-        bytes.push(b'\n');
-        Ok(bytes)
+        ChainedLog::<FreezeRecord>::encode_record(record).map_err(FreezeError::from)
     }
 
     /// 从一行解析（末端的 `\r`/`\n` 会被去掉）。
@@ -501,84 +468,7 @@ impl FreezeLog {
     /// # Errors
     /// [`FreezeError::MalformedRecord`]。
     pub fn parse_line(line: &str, index: usize) -> Result<FreezeRecord, FreezeError> {
-        serde_json::from_str(line.trim_end_matches(['\r', '\n'])).map_err(|err| {
-            FreezeError::MalformedRecord {
-                index,
-                detail: err.to_string(),
-            }
-        })
-    }
-
-    /// 落盘一行：先（必要时）截掉半截尾巴，再 `write_all` + `sync_data`。
-    ///
-    /// `sync_data` 是刻意的：冻结点是**交付凭证**，如果它随着一次崩溃消失，
-    /// 而草稿已经交出去了，那"这份草稿出自哪个结构版本"就永远答不上来了。
-    fn write_record(&mut self, path: &Path, record: &FreezeRecord) -> Result<(), FreezeError> {
-        if self.torn_tail_bytes > 0 {
-            let valid_prefix = std::fs::metadata(path)
-                .map(|meta| meta.len())
-                .map_err(|source| FreezeError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-                .saturating_sub(self.torn_tail_bytes);
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|source| FreezeError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            file.set_len(valid_prefix)
-                .map_err(|source| FreezeError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            self.torn_tail_bytes = 0;
-        }
-        let line = Self::encode_record(record)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|source| FreezeError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        file.write_all(&line).map_err(|source| FreezeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        file.sync_data().map_err(|source| FreezeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    }
-
-    /// 把一条校验过的记录接进来（编号与链必须对得上）。
-    fn push_checked(&mut self, record: FreezeRecord, index: usize) -> Result<(), FreezeError> {
-        let expected_id = u64::try_from(self.records.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        if record.freeze_id != expected_id {
-            return Err(FreezeError::BadSequence {
-                index,
-                expected: expected_id,
-                found: record.freeze_id,
-            });
-        }
-        let expected_previous = self.records.last().map(|last| last.record_hash.clone());
-        if record.previous_hash != expected_previous {
-            return Err(FreezeError::BrokenChain {
-                index,
-                freeze_id: record.freeze_id,
-                expected: expected_previous.unwrap_or_default(),
-                found: record.previous_hash.clone(),
-            });
-        }
-        self.records.push(record);
-        Ok(())
+        ChainedLog::<FreezeRecord>::parse_line(line, index).map_err(FreezeError::from)
     }
 }
 
@@ -696,10 +586,10 @@ fn describe_stamp(stamp: &ProjectionStamp) -> String {
     )
 }
 
-/// sha256 十六进制。
+/// sha256 十六进制（转发共用实现 [`crate::chain::sha256_hex`]）。
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::chain::sha256_hex(bytes)
 }
 
 #[cfg(test)]

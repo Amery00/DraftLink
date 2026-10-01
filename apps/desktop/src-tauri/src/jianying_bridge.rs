@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use draftlink_jianying::PairingTrace;
 use draftlink_model::Timeline;
 
 use crate::json::Json;
@@ -155,6 +156,9 @@ pub const DRAFT_CONTENT_FILE: &str = "draft_content.json";
 /// 冻结点是**我们的**交付凭证，因此跟工程文件走（有判据钉住这条布局纪律）。
 pub const FREEZE_LOG_SUFFIX: &str = ".freeze.ndjson";
 
+/// 配对表日志的文件名后缀（同样放在工程旁边；由 [`crate::jianying_bridge`] 的记账写入）。
+pub const PAIRING_LOG_SUFFIX: &str = ".pairing.ndjson";
+
 /// 给工程文件路径推出冻结点日志路径（`film.dlproj` → `film.dlproj.freeze.ndjson`）。
 #[must_use]
 pub fn freeze_log_path_for(project_path: &Path) -> PathBuf {
@@ -201,13 +205,26 @@ pub struct FreezeRequest {
     pub clock: draftlink_model::LogicalClock,
 }
 
-/// 一次导出的冻结点记账结果。
+/// 一次导出的**记账**结果（冻结点 + 配对表各一条）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportFreeze {
     /// 日志路径。
     pub log_path: PathBuf,
     /// 这次是第几条（从 1 开始）。
     pub freeze_id: u64,
+    /// 这条记录的指纹。
+    pub record_hash: String,
+    /// **配对表**里的那一条（结构 → 这份草稿；成片那一列等用户交付后再补）。
+    pub pairing: Option<ExportPairing>,
+}
+
+/// 配对表里的一条（[`ExportFreeze`] 的一部分）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportPairing {
+    /// 配对表路径。
+    pub log_path: PathBuf,
+    /// 第几条。
+    pub pairing_id: u64,
     /// 这条记录的指纹。
     pub record_hash: String,
 }
@@ -365,11 +382,60 @@ fn append_freeze(
             request.clock.clone(),
         )
         .map_err(|e| e.to_string())?;
+    // 冻结点那一条**已经落盘了**；配对表那一条失败时不让整次记账失败（如实报告"少了一半"）。
+    let pairing =
+        append_pairing_link(projection, timeline, request, record.freeze_id, draft_bytes).ok();
     Ok(ExportFreeze {
         log_path: request.log_path.clone(),
         freeze_id: record.freeze_id,
         record_hash: record.record_hash,
+        pairing,
     })
+}
+
+/// 在配对表里留一条"结构 → 这份草稿"的链接（成片那一列等用户交付后再补）。
+///
+/// 冻结点日志与配对表回答**不同的问题**：前者是"这个结构版本是什么、能不能复现"，
+/// 后者是"这份草稿（以及将来的成片）出自哪个冻结点、哪份结构"。
+fn append_pairing_link(
+    projection: &draftlink_jianying::Projection,
+    timeline: &Timeline,
+    request: &FreezeRequest,
+    freeze_id: u64,
+    draft_bytes: u64,
+) -> Result<ExportPairing, String> {
+    let log_path = pairing_log_path_for(&request.log_path);
+    let mut log = draftlink_jianying::PairingLog::open(&log_path).map_err(|e| e.to_string())?;
+    let record = log
+        .append_pairing(draftlink_jianying::PairingInput {
+            state_fingerprint: timeline.state_fingerprint(),
+            freeze_id: Some(freeze_id),
+            model_version: timeline.project.model_version.clone(),
+            draft_hash: projection.stamp.content_hash.clone(),
+            draft_bytes,
+            jianying_version: projection.stamp.jianying_version.clone(),
+            schema_version: projection.stamp.schema_version.clone(),
+            delivered: None,
+            note: format!("导出记账：切点 {} 条 op", request.ops_included),
+            clock: request.clock.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(ExportPairing {
+        log_path,
+        pairing_id: record.pairing_id,
+        record_hash: record.record_hash,
+    })
+}
+
+/// 冻结点日志路径 → 配对表路径（同目录、同命名，只换后缀）。
+#[must_use]
+pub fn pairing_log_path_for(freeze_log_path: &Path) -> PathBuf {
+    let text = freeze_log_path.to_string_lossy().to_string();
+    let replaced = text
+        .strip_suffix(FREEZE_LOG_SUFFIX)
+        .map(|prefix| format!("{prefix}{PAIRING_LOG_SUFFIX}"))
+        .unwrap_or_else(|| format!("{text}{PAIRING_LOG_SUFFIX}"));
+    PathBuf::from(replaced)
 }
 
 /// 原子写：临时文件 → `sync_all` → `rename`。
@@ -1141,6 +1207,88 @@ mod tests {
         assert!(outcome.freeze.is_none());
         assert!(outcome.freeze_error.is_none(), "没要求记账就不该报记账错误");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **配对表与冻结点日志同步增长**（每次导出各一条，且配对里指着这次的冻结点）。
+    #[test]
+    fn every_export_also_links_the_pairing_table_to_its_freeze_record() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-pairing");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let log_path = freeze_log_path_for(&dir.join("film.dlproj"));
+        let request = request_for(&store.timeline);
+        let freeze = FreezeRequest {
+            log_path: log_path.clone(),
+            ops_included: 3,
+            clock: store.clock(),
+        };
+        for expected_id in 1..=2u64 {
+            let outcome =
+                export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+                    .unwrap_or_else(|e| unreachable!("导出：{e}"));
+            let recorded = outcome
+                .freeze
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("必须记账"));
+            assert_eq!(recorded.freeze_id, expected_id);
+            let pairing = recorded
+                .pairing
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("必须留下配对链接"));
+            assert_eq!(pairing.pairing_id, expected_id, "两条日志同步增长");
+            assert_eq!(
+                pairing.log_path,
+                pairing_log_path_for(&log_path),
+                "配对表与冻结点日志同目录、同命名（只换后缀）"
+            );
+        }
+        // 配对表里那两条：结构指纹一致、草稿哈希一致、都指着冻结点 1/2。
+        let pairing_log = draftlink_jianying::PairingLog::open(pairing_log_path_for(&log_path))
+            .unwrap_or_else(|e| unreachable!("重开配对表：{e}"));
+        assert_eq!(pairing_log.len(), 2);
+        pairing_log
+            .verify()
+            .unwrap_or_else(|e| unreachable!("链：{e}"));
+        for (position, record) in pairing_log.records().iter().enumerate() {
+            assert_eq!(
+                record.freeze_id,
+                Some(u64::try_from(position + 1).unwrap_or(0))
+            );
+            assert_eq!(record.state_fingerprint, store.timeline.state_fingerprint());
+            assert_eq!(
+                record.draft_hash,
+                outcome_hash(&store.timeline, &request),
+                "配对里的草稿哈希必须等于这次投影的内容哈希"
+            );
+            assert!(record.delivered.is_none(), "成片那一列要等交付后再补");
+        }
+        // 成片补记之后能一键溯源（同一份成片哈希）。
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 判据用的辅助：同一份时间线 + 请求投影出来的内容哈希。
+    fn outcome_hash(timeline: &Timeline, request: &ProjectionRequest) -> String {
+        let mut options = draftlink_jianying::ProjectionOptions::new(request.draft_name.clone());
+        options.jianying_version = request.jianying_version.clone();
+        options.force_unsupported_version = request.force_unsupported_version;
+        for clip in timeline.clips.values() {
+            if let Some(path) = request.asset_paths.get(&clip.asset_id) {
+                options.asset_materials.insert(
+                    clip.asset_id.clone(),
+                    draftlink_jianying::AssetMaterialInfo {
+                        path: path.clone(),
+                        width: None,
+                        height: None,
+                        has_audio: true,
+                    },
+                );
+            }
+        }
+        draftlink_jianying::project(timeline, &options)
+            .unwrap_or_else(|e| unreachable!("投影：{e}"))
+            .stamp
+            .content_hash
     }
 
     /// **记账失败不让导出失败**：草稿已经写出去了，如实报告"凭证没记上"。
