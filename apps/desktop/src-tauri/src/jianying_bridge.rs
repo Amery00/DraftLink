@@ -115,6 +115,13 @@ pub struct ExportOutcome {
     pub stamp: ExportStamp,
     /// 投影进草稿的片段数（"有没有少内容"的直接判据）。
     pub segment_count: usize,
+    /// 本次导出的冻结点记账（`None` = 没要求记账）。
+    pub freeze: Option<ExportFreeze>,
+    /// 记账失败的原因（**草稿已经写出去了**，所以这不是导出失败）。
+    ///
+    /// 单独一个字段而不是塞进 `notices`：提示是"投影过程中的降级"，
+    /// 而这是"交付已发生、凭证没记上"—— 处置方式不同（前者看看就行，后者要换路径重试）。
+    pub freeze_error: Option<String>,
 }
 
 /// 投影版本戳的**扁平副本**。
@@ -141,7 +148,96 @@ pub struct ExportStamp {
 /// 剪映草稿文件名（`docs/process/evidence-pack.md` 与投影器共用同一个约定）。
 pub const DRAFT_CONTENT_FILE: &str = "draft_content.json";
 
+/// 冻结点日志的文件名后缀（与 `.dlproj.journal` 并列，**放在工程旁边**）。
+///
+/// 为什么**不**放进剪映草稿目录：那个目录是剪映自己的地盘（它会扫描/管理里面的草稿），
+/// 往里塞我们自己的记账文件可能被它当成草稿的一部分，甚至被它清理掉。
+/// 冻结点是**我们的**交付凭证，因此跟工程文件走（有判据钉住这条布局纪律）。
+pub const FREEZE_LOG_SUFFIX: &str = ".freeze.ndjson";
+
+/// 给工程文件路径推出冻结点日志路径（`film.dlproj` → `film.dlproj.freeze.ndjson`）。
+#[must_use]
+pub fn freeze_log_path_for(project_path: &Path) -> PathBuf {
+    let mut name = project_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "film.dlproj".to_string());
+    name.push_str(FREEZE_LOG_SUFFIX);
+    project_path.with_file_name(name)
+}
+
+/// 从"工程是否已落盘 + 内核侧的切点与时钟"推出记账输入（**只有这一处推导**）。
+///
+/// **工程没落盘 ⇒ `None`**：冻结点日志跟工程文件走，没有工程文件就没有可记的位置 ——
+/// 这时候**不猜**一个路径（猜出来的位置既不会被备份，也不会被用户找到）。
+/// 导出本身照常成功，只是没有凭证；调用方从 [`ExportOutcome::freeze`] 为 `None` 看得出来。
+#[must_use]
+pub fn freeze_request_for(
+    project_path: Option<&Path>,
+    ops_included: u64,
+    clock: draftlink_model::LogicalClock,
+) -> Option<FreezeRequest> {
+    let project_path = project_path?;
+    Some(FreezeRequest {
+        log_path: freeze_log_path_for(project_path),
+        ops_included,
+        clock,
+    })
+}
+
+/// "导出之后记一笔冻结点"所需的输入（WS4-01）。
+///
+/// **切点与时钟都由内核侧给出**：`ops_included` 是合成视图的 op 条数
+/// （`ClientSession::composed_op_count`），`clock` 是会话当前的逻辑时钟
+/// （`ClientSession::clock`）。外壳不许自己拼一个 —— 拼出来的时钟会让
+/// "这份草稿出自哪个逻辑时刻"变成一句猜测。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreezeRequest {
+    /// 冻结点日志路径（工程旁边）。
+    pub log_path: PathBuf,
+    /// 切点：纳入的 op 条数。
+    pub ops_included: u64,
+    /// 逻辑时钟（只读自内核）。
+    pub clock: draftlink_model::LogicalClock,
+}
+
+/// 一次导出的冻结点记账结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportFreeze {
+    /// 日志路径。
+    pub log_path: PathBuf,
+    /// 这次是第几条（从 1 开始）。
+    pub freeze_id: u64,
+    /// 这条记录的指纹。
+    pub record_hash: String,
+}
+
 /// 把时间线投影成剪映草稿并**原子写入** `draft_dir/draft_content.json`。
+///
+/// 这是 [`export_draft_and_freeze`] 的"不记账"入口（既有调用方与判据保持不变）。
+///
+/// # Errors
+/// 同 [`export_draft_and_freeze`]。
+pub fn export_draft(
+    timeline: &Timeline,
+    draft_dir: &Path,
+    request: &ProjectionRequest,
+) -> Result<ExportOutcome, ExportError> {
+    export_draft_and_freeze(timeline, draft_dir, request, None)
+}
+
+/// 投影 + 原子写 + **（可选）记一笔冻结点**（WS4-01）。
+///
+/// # 记账的两个纪律
+///
+/// 1. **只在草稿真的落盘之后记**：投影失败、目录不可用、原子写失败 ⇒ **一条记录都不写**
+///    （给一次没有发生的交付记账，比不记账更糟 —— 它会伪造一份"可溯源"的历史）；
+/// 2. **记账失败不让导出失败**：草稿已经在盘上了，此时回报"导出失败"会误导用户
+///    （他重试一次就多写一遍草稿）。因此记账失败**如实报告**在
+///    [`ExportOutcome::freeze_error`] 里，由调用方提示"草稿写出去了，但没记上冻结点"。
+///
+/// # Errors
+/// 见 [`ExportError`]（投影被拒 / 目录不可用 / 写盘失败）。**记账失败不在这里报**。
 ///
 /// # 为什么投影的是"合成视图"而不是"已确认状态"
 ///
@@ -152,10 +248,11 @@ pub const DRAFT_CONTENT_FILE: &str = "draft_content.json";
 /// ⚠️ 但未确认意图是"世界还没认可"的编辑。外壳应当在导出前用
 /// `sync_status().pending` 提醒用户（"还有 N 条改动未确认，导出的是你当前看到的版本"）。
 /// 这个提醒放在 UI 侧，因为它是**交互决策**，不是数据决策。
-pub fn export_draft(
+pub fn export_draft_and_freeze(
     timeline: &Timeline,
     draft_dir: &Path,
     request: &ProjectionRequest,
+    freeze: Option<&FreezeRequest>,
 ) -> Result<ExportOutcome, ExportError> {
     if !draft_dir.is_dir() {
         return Err(ExportError::DraftDir {
@@ -222,6 +319,15 @@ pub fn export_draft(
         content_hash: projection.stamp.content_hash.clone(),
     };
 
+    // **草稿已经真的落盘了**，从这一刻起才允许记冻结点（见函数文档的两条纪律）。
+    let (freeze_outcome, freeze_error) = match freeze {
+        Some(request) => match append_freeze(&projection, timeline, request) {
+            Ok(recorded) => (Some(recorded), None),
+            Err(message) => (None, Some(message)),
+        },
+        None => (None, None),
+    };
+
     Ok(ExportOutcome {
         path,
         bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -233,6 +339,36 @@ pub fn export_draft(
             .iter()
             .map(|t| t.segments.len())
             .sum(),
+        freeze: freeze_outcome,
+        freeze_error,
+    })
+}
+
+/// 记一笔冻结点（只追加）。返回可读的记账结果。
+///
+/// **切点与时钟由调用方给**（内核侧只读取得），这里只负责"打开日志 → 追加 → 回报"。
+fn append_freeze(
+    projection: &draftlink_jianying::Projection,
+    timeline: &Timeline,
+    request: &FreezeRequest,
+) -> Result<ExportFreeze, String> {
+    let mut log =
+        draftlink_jianying::FreezeLog::open(&request.log_path).map_err(|e| e.to_string())?;
+    let draft_bytes =
+        u64::try_from(projection.to_bytes().map_err(|e| e.to_string())?.len()).unwrap_or(u64::MAX);
+    let record = log
+        .append(
+            request.ops_included,
+            timeline.state_fingerprint(),
+            projection.stamp.clone(),
+            draft_bytes,
+            request.clock.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(ExportFreeze {
+        log_path: request.log_path.clone(),
+        freeze_id: record.freeze_id,
+        record_hash: record.record_hash,
     })
 }
 
@@ -348,6 +484,27 @@ pub fn outcome_to_json(outcome: &ExportOutcome) -> Json {
                     })
                     .collect(),
             ),
+        ),
+        (
+            "freeze",
+            match &outcome.freeze {
+                Some(freeze) => Json::object(vec![
+                    ("log_path", Json::str(freeze.log_path.display().to_string())),
+                    (
+                        "freeze_id",
+                        Json::Int(i64::try_from(freeze.freeze_id).unwrap_or(i64::MAX)),
+                    ),
+                    ("record_hash", Json::str(freeze.record_hash.clone())),
+                ]),
+                None => Json::Null,
+            },
+        ),
+        (
+            "freeze_error",
+            match &outcome.freeze_error {
+                Some(message) => Json::str(message.clone()),
+                None => Json::Null,
+            },
         ),
     ])
 }
@@ -629,6 +786,240 @@ mod tests {
         assert!(!hash.is_empty(), "前端必须能拿到内容哈希");
         let summary = summarize(&outcome);
         assert!(summary.contains("2 个片段"), "摘要要含片段数：{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 冻结点接线（G-78）--------------------------------------------------
+
+    /// 一次带记账的导出：草稿落盘 + **工程旁边**多一条冻结点记录。
+    ///
+    /// 判的是四件事：① 记录真的写出来了，而且在**工程旁边**（不在剪映草稿目录里）；
+    /// ② 记录里的内容哈希 == 盘上那份草稿的哈希（**记录能证明交付的是哪一份字节**）；
+    /// ③ 切点与时钟原样来自调用方；④ 草稿目录里**没有**多出我们自己的文件。
+    #[test]
+    fn an_export_records_a_freeze_point_next_to_the_project_file() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-basic");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let project_path = dir.join("film.dlproj");
+        let log_path = freeze_log_path_for(&project_path);
+        let request = request_for(&store.timeline);
+        let clock = store.clock();
+        let freeze = FreezeRequest {
+            log_path: log_path.clone(),
+            ops_included: 7,
+            clock: clock.clone(),
+        };
+
+        let outcome = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+            .unwrap_or_else(|e| unreachable!("导出必须成功：{e}"));
+        let recorded = outcome
+            .freeze
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("必须记上冻结点"));
+        assert_eq!(outcome.freeze_error, None);
+        assert_eq!(recorded.freeze_id, 1, "第一次导出是第 1 条");
+        assert_eq!(
+            recorded.log_path, log_path,
+            "日志路径必须是调用方给的那一个"
+        );
+
+        // ② 记录里的哈希 == 盘上那份草稿的哈希（独立算一遍，不信记录自报）。
+        let draft_bytes =
+            std::fs::read(&outcome.path).unwrap_or_else(|e| unreachable!("读草稿：{e}"));
+        let draft_hash = draftlink_jianying::sha256_hex(&draft_bytes);
+        assert_eq!(
+            draft_hash, outcome.stamp.content_hash,
+            "盘上草稿的哈希必须等于结果里的内容哈希"
+        );
+
+        // ③ 切点与时钟原样落进记录。
+        let log = draftlink_jianying::FreezeLog::open(&log_path)
+            .unwrap_or_else(|e| unreachable!("重开日志：{e}"));
+        assert_eq!(log.len(), 1);
+        let record = log.latest().unwrap_or_else(|| unreachable!("一条记录"));
+        assert_eq!(record.ops_included, 7, "切点必须原样来自调用方");
+        assert_eq!(record.clock, clock, "时钟必须原样来自内核（外壳不自己拼）");
+        assert_eq!(
+            record.draft_bytes,
+            u64::try_from(draft_bytes.len()).unwrap_or(u64::MAX)
+        );
+        assert_eq!(record.stamp.content_hash, draft_hash);
+        assert_eq!(
+            record.state_fingerprint,
+            store.timeline.state_fingerprint(),
+            "结构指纹必须取自被投影的那份时间线"
+        );
+        log.verify()
+            .unwrap_or_else(|e| unreachable!("链必须自洽：{e}"));
+
+        // ④ 布局纪律：草稿目录里只有剪映认的那一个文件。
+        let entries: Vec<String> = std::fs::read_dir(&draft_dir)
+            .unwrap_or_else(|e| unreachable!("读草稿目录：{e}"))
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![DRAFT_CONTENT_FILE.to_string()],
+            "冻结点日志**不许**放进剪映草稿目录（那是剪映自己的地盘）"
+        );
+        assert!(
+            log_path.exists(),
+            "日志必须落在工程旁边：{}",
+            log_path.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 导两次 ⇒ 两条记录，而且**旧字节是新文件的前缀**（append-only 是字节级的事实）。
+    #[test]
+    fn two_exports_append_two_records_without_touching_the_earlier_bytes() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-twice");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let log_path = freeze_log_path_for(&dir.join("film.dlproj"));
+        let request = request_for(&store.timeline);
+        let freeze = FreezeRequest {
+            log_path: log_path.clone(),
+            ops_included: 2,
+            clock: store.clock(),
+        };
+        let first = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+            .unwrap_or_else(|e| unreachable!("第一次：{e}"));
+        let before = std::fs::read(&log_path).unwrap_or_else(|e| unreachable!("读日志：{e}"));
+        let second = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+            .unwrap_or_else(|e| unreachable!("第二次：{e}"));
+        let after = std::fs::read(&log_path).unwrap_or_else(|e| unreachable!("读日志：{e}"));
+
+        assert_eq!(
+            first.freeze.as_ref().map(|f| f.freeze_id),
+            Some(1),
+            "第一次是第 1 条"
+        );
+        assert_eq!(
+            second.freeze.as_ref().map(|f| f.freeze_id),
+            Some(2),
+            "第二次是第 2 条"
+        );
+        assert!(
+            after.starts_with(&before),
+            "追加只能往后写：旧字节必须是前缀"
+        );
+        assert!(after.len() > before.len());
+        let log = draftlink_jianying::FreezeLog::open(&log_path)
+            .unwrap_or_else(|e| unreachable!("重开：{e}"));
+        assert_eq!(log.len(), 2);
+        log.verify()
+            .unwrap_or_else(|e| unreachable!("两条记录的链必须自洽：{e}"));
+        // 两次导出的内容哈希相同（同一份结构）⇒ 记录里的哈希也相同，但记录指纹不同。
+        assert_eq!(
+            log.records().first().map(|r| r.stamp.content_hash.clone()),
+            log.records().get(1).map(|r| r.stamp.content_hash.clone()),
+            "同一份结构两次导出的草稿哈希必须相同"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **导出失败 ⇒ 一条记录都不许写**（给没发生的交付记账 = 伪造历史）。
+    #[test]
+    fn a_failed_export_records_nothing() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-failed");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let log_path = freeze_log_path_for(&dir.join("film.dlproj"));
+        // 缺一个素材路径 ⇒ 投影被拒（导出必然失败）。
+        let mut request = ProjectionRequest::new("缺素材").force();
+        let first_asset = store
+            .timeline
+            .clips
+            .values()
+            .map(|c| c.asset_id.clone())
+            .next()
+            .unwrap_or_default();
+        request = request.with_asset(first_asset, "C:/media/only-first.mp4");
+        let freeze = FreezeRequest {
+            log_path: log_path.clone(),
+            ops_included: 2,
+            clock: store.clock(),
+        };
+        let err = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze));
+        assert!(err.is_err(), "缺素材必须让导出失败");
+        assert!(
+            !log_path.exists(),
+            "导出失败时**一条冻结点都不许写**（哪怕文件不存在也不许创建它）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **工程没落盘 ⇒ 不记账，也不猜路径**（IPC 与实际调用共用的那一处推导）。
+    #[test]
+    fn an_unsaved_project_has_nowhere_to_record_a_freeze_point() {
+        let clock = draftlink_model::LogicalClock::new(3, "alice", 3);
+        assert!(
+            freeze_request_for(None, 5, clock.clone()).is_none(),
+            "没有工程文件就没有可记的位置 —— 不许猜一个路径"
+        );
+        let project = PathBuf::from("D:/work/film.dlproj");
+        let request = freeze_request_for(Some(&project), 5, clock.clone())
+            .unwrap_or_else(|| unreachable!("有工程文件就必须给得出记账输入"));
+        assert_eq!(
+            request.log_path,
+            PathBuf::from("D:/work/film.dlproj.freeze.ndjson"),
+            "日志跟工程文件走（同一个目录、工程名 + 后缀）"
+        );
+        assert_eq!(request.ops_included, 5);
+        assert_eq!(request.clock, clock);
+
+        // 没有工程文件时导出照常成功，只是没有凭证（`freeze` 为 `None`）。
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-unsaved");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let outcome = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request_for(&store.timeline),
+            None,
+        )
+        .unwrap_or_else(|e| unreachable!("没有冻结点不影响导出：{e}"));
+        assert!(outcome.path.exists());
+        assert!(outcome.freeze.is_none());
+        assert!(outcome.freeze_error.is_none(), "没要求记账就不该报记账错误");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **记账失败不让导出失败**：草稿已经写出去了，如实报告"凭证没记上"。
+    #[test]
+    fn an_unusable_freeze_log_is_reported_without_failing_the_export() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-unusable");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        // 日志路径的父目录**不存在** ⇒ 记账必然失败。
+        let log_path = dir.join("no-such-dir").join("film.dlproj.freeze.ndjson");
+        let request = request_for(&store.timeline);
+        let freeze = FreezeRequest {
+            log_path,
+            ops_included: 2,
+            clock: store.clock(),
+        };
+        let outcome = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+            .unwrap_or_else(|e| unreachable!("记账失败不该让导出失败：{e}"));
+        assert!(outcome.path.exists(), "草稿必须已经落盘");
+        assert!(outcome.freeze.is_none(), "没记上就不许说记上了");
+        let message = outcome
+            .freeze_error
+            .clone()
+            .unwrap_or_else(|| unreachable!("必须如实报告记账失败"));
+        assert!(!message.is_empty());
+        // 前端也要看得到这两件事（草稿路径 + 记账失败）。
+        let value = outcome_to_json(&outcome);
+        assert!(value.get("freeze").is_some());
+        assert!(value.get("freeze_error").and_then(Json::as_str).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

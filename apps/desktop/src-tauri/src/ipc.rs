@@ -408,10 +408,18 @@ pub fn export_draft(
     // 投影的是**合成视图**（用户看到的那条片子），不是已确认状态 ——
     // 用后者会让刚做的编辑凭空消失在成片里。
     let store = shell.store();
-    let outcome = jianying_bridge::export_draft(
+    // 冻结点（WS4-01）：**只有工程已落盘时才有地方记**（日志跟工程文件走）。
+    // 切点与时钟都从内核侧只读取得 —— 外壳不自己拼时钟（手册 §3 的纪律）。
+    let freeze = jianying_bridge::freeze_request_for(
+        shell.project_file(),
+        shell.session().composed_op_count(),
+        shell.session().clock(),
+    );
+    let outcome = jianying_bridge::export_draft_and_freeze(
         &store.timeline,
         std::path::Path::new(&draft_dir),
         &projection,
+        freeze.as_ref(),
     )
     .map_err(|e| e.to_string())?;
     Ok(render(&jianying_bridge::outcome_to_json(&outcome)))

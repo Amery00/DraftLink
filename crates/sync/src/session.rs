@@ -1024,4 +1024,22 @@ impl ClientSession {
     pub fn composed_fingerprint(&self) -> String {
         self.compose().state_fingerprint()
     }
+
+    /// **当前逻辑时钟**（只读，不推进）—— 转发 [`draftlink_model::TimelineStore::clock`]。
+    ///
+    /// 冻结点（WS4-01）与取证需要"记一笔当时的状态"，而时钟是**被记下来的事实**之一。
+    /// 外壳不许自己拼一个时钟：时钟由内核持有，其余各方只该读它。
+    #[must_use]
+    pub fn clock(&self) -> draftlink_model::LogicalClock {
+        self.confirmed.clock()
+    }
+
+    /// 合成视图下的 op 流长度（= 交付切点：重放这么多条 op 就能得到这份结构）。
+    ///
+    /// 冻结点用它当 `ops_included`。**数的是合成视图**（已确认 + 未确认意图），
+    /// 因为导出交给用户看的正是合成视图 —— 数错了，溯源就对不上。
+    #[must_use]
+    pub fn composed_op_count(&self) -> u64 {
+        u64::try_from(self.composed_ops(&self.room_id).len()).unwrap_or(u64::MAX)
+    }
 }

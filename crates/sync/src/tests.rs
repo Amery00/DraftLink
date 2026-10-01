@@ -96,6 +96,39 @@ fn join(actor: &str) -> JoinRoomRequest {
 // 传输层：故障注入本身要可靠（不然它守不住任何东西）
 // ---------------------------------------------------------------------------
 
+/// **时钟是只读的，而且切点数得对**（冻结点 WS4-01 依赖这两件事）。
+///
+/// 冻结点要把"这份交付发生在哪个逻辑时刻、切了多少条 op"写进记录：
+/// ① `clock()` 只读 —— 连读两次必须相同，且它**不推进**任何计数器（否则"记一笔"
+/// 本身就会改变世界，可复现性立刻不成立）；② `composed_op_count()` 数的是**合成视图**，
+/// 因为导出交给用户看的正是"已确认 + 未确认意图"。
+#[test]
+fn the_logical_clock_is_read_only_and_the_delivery_cut_counts_the_composed_stream() {
+    let (mut session, _room) = session_and_room("alice");
+    let before = session.clock();
+    assert_eq!(session.clock(), before, "读时钟不许改时钟");
+    assert_eq!(session.composed_op_count(), 1, "种子里有一条建轨 op");
+
+    // 本地编辑：立刻进合成视图（切点 +1），而**已确认**状态没变。
+    let _ = ok(session.insert_clip(
+        clip("c-local", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    assert_eq!(
+        session.composed_op_count(),
+        2,
+        "合成视图 = 已确认 + 未确认意图 ⇒ 切点必须把未确认的那条也算上"
+    );
+    let after = session.clock();
+    assert!(
+        after.lamport > before.lamport,
+        "写过一条 op 之后时钟必须前进（{before:?} → {after:?}）"
+    );
+    assert_eq!(after.actor, before.actor, "时钟的 actor 是本端");
+    assert_eq!(session.clock(), after, "读两次也不许推进");
+}
+
 #[test]
 fn local_edit_never_collides_with_an_already_confirmed_op() {
     // 这条守的是一个**真实缺陷**（B0 抓到的 B-21）：
