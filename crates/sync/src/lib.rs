@@ -26,6 +26,16 @@
 //! 3. **延迟用逻辑步数、不用真实 sleep**：真实等待会让门禁变慢且不确定，
 //!    而我们要验证的语义（到达时机不影响收敛）用逻辑步表达得更精确（WS2-01）。
 //!
+//! ## 权限与治理（WS2-05 / B4-IT14）
+//!
+//! [`governance`] 把设计文档 §7 的**五角色能力矩阵**落成代码，并明确两件事：
+//! 段落所有权是**软约束**（[`governance::ownership_advisories`] **从不**拒绝，
+//! 只提醒 —— "不硬拦，只提醒"是产品主张）；[`governance::Presentation`] 的演示模式
+//! 是**全局只读**且**一键盘退出**。
+//! **它与 [`room::Role`] 的关系是明确映射**（产品角色 → 成员角色），不立第二份真相。
+//! ⚠️ **裁决今天还没有执行点**：外壳与服务端仍然只做"能不能写"这一层粗门禁，
+//! 因此"观众也能推结构编辑"这件事在**通路**上还成立 —— 登记在 `known-gaps.md` 的 G-86。
+//!
 //! ## 与 `draftlink-crdt` 的关系（裁决 C1 的落地）
 //!
 //! 顺序 CRDT / LWW 写入集 / 回收窗口**归 `draftlink_model`**（它们是模型语义）。
@@ -35,6 +45,7 @@
 
 pub mod dedup;
 pub mod error;
+pub mod governance;
 pub mod json;
 pub mod message;
 pub mod multi_room;
@@ -54,6 +65,10 @@ mod tests;
 
 pub use dedup::DedupSet;
 pub use error::{SyncError, SyncResult};
+pub use governance::{
+    adjudicate, affected_track, ownership_advisories, Capability, EditScope, GovernanceRole,
+    Presentation, Verdict,
+};
 pub use message::{
     Cursor, JoinRoomRequest, JoinRoomResponse, PresenceFrame, PresenceUpdateRequest,
     PresenceUpdateResponse, PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
