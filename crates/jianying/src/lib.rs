@@ -10,6 +10,7 @@
 //! | 模型 → 明文草稿投影器 | **真实实现**（字节级确定性；未覆盖输入返回 `Unsupported`） | WS4-02 / WS4-01 |
 //! | **冻结点与结构版本记录**（只追加 + 链校验 + 字节级复现核对，B3/IT11） | **真实实现**（改一个字段/删一条/换序/跳号/中间坏行都**必须失败**；末尾半截尾巴可见且会被下一次追加截掉） | WS4-01 |
 //! | 冻结点的**消费者** | **已接进外壳的导出流程**（`apps/desktop` 的 `export_draft_and_freeze`：原子写成功之后追加一条记录，日志跟工程文件走） | WS4-01 / WS4-04 |
+//! | **真实剪映环境探测**（草稿目录 / 本机版本 / 既有草稿内容可读性，B3/IT11） | **真实实现**（三处来源按序推导 + 只接受存在的目录 + 版本是配置推断且来源可见；本机实测 9.5.0 的草稿内容是**加密**的 ⇒ 见 G-80） | WS4-07 / G-47 |
 //!
 //! # 三条纪律
 //! 1. **不重写工程模型**：投影位置一律取自 `draftlink-model` 的派生引擎
@@ -32,11 +33,20 @@
     )
 )]
 
+pub mod env;
 pub mod freeze;
 pub mod projector;
 pub mod schema;
 pub mod version;
 pub mod versions;
+
+pub use env::{
+    classify_draft_content, detect_env, detect_env_in, draft_dirs_in, looks_like_version,
+    read_app_version, read_draft_index, read_draft_root, read_ini_value, unescape_ini_path,
+    user_data_under, version_from_key_suffix, DraftContentKind, DraftEntry, DraftRoot,
+    DraftRootSource, JianyingEnv, CONTENT_FILE, DEFAULT_DRAFT_ROOT, DRAFT_INDEX_FILE,
+    GLOBAL_SETTING_FILE, JIANYING_LOCAL_DIR, UPDATE_INFO_FILE, USER_DATA_DIR,
+};
 
 pub use freeze::{
     freeze, freeze_inputs, sha256_hex, verify_reproduction, FreezeError, FreezeLog, FreezeMismatch,

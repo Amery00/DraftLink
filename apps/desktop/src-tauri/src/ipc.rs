@@ -408,6 +408,30 @@ pub fn export_draft(
     // 投影的是**合成视图**（用户看到的那条片子），不是已确认状态 ——
     // 用后者会让刚做的编辑凭空消失在成片里。
     let store = shell.store();
+    // **环境探测的两个用处**（WS4-07 / G-47）：
+    // ① 调用方没给草稿版本时，用本机探测到的版本去判"支不支持"——
+    //    否则会退化成"版本未知"，用户看不出到底卡在哪；
+    // ② 调用方没给草稿目录时，用探测到的草稿根（不猜路径：探不到就还是报错）。
+    let env = jianying_bridge::probe_env();
+    if projection.jianying_version.is_none() {
+        if let Some(env) = &env {
+            projection.jianying_version = env.app_version.clone();
+        }
+    }
+    let draft_dir = if draft_dir.trim().is_empty() {
+        match env
+            .as_ref()
+            .and_then(|env| env.drafts_root.as_ref())
+            .map(|root| root.path.clone())
+        {
+            Some(path) => path,
+            None => {
+                return Err("没有给草稿目录，而本机也探测不到剪映的草稿目录".to_string());
+            }
+        }
+    } else {
+        std::path::PathBuf::from(&draft_dir)
+    };
     // 冻结点（WS4-01）：**只有工程已落盘时才有地方记**（日志跟工程文件走）。
     // 切点与时钟都从内核侧只读取得 —— 外壳不自己拼时钟（手册 §3 的纪律）。
     let freeze = jianying_bridge::freeze_request_for(
@@ -417,12 +441,28 @@ pub fn export_draft(
     );
     let outcome = jianying_bridge::export_draft_and_freeze(
         &store.timeline,
-        std::path::Path::new(&draft_dir),
+        &draft_dir,
         &projection,
         freeze.as_ref(),
     )
     .map_err(|e| e.to_string())?;
     Ok(render(&jianying_bridge::outcome_to_json(&outcome)))
+}
+
+/// `probe_jianying_env`：探测本机剪映环境（WS4-07 / G-47）。
+///
+/// 返回 JSON 文本：`{user_data, app_version, drafts_root{path,source,configured_missing},
+/// draft_count, drafts[], notes[], summary}`；探测不到时返回 `{"found": false}` ——
+/// **不返回一个空壳**，前端据此提示"没有检测到剪映"。
+#[tauri::command]
+pub fn probe_jianying_env() -> IpcResult<String> {
+    match jianying_bridge::probe_env() {
+        Some(env) => Ok(render(&jianying_bridge::env_to_json(&env))),
+        None => Ok(render(&crate::json::Json::object(vec![(
+            "found",
+            crate::json::Json::Bool(false),
+        )]))),
+    }
 }
 
 /// `export_evidence_pack_text`：取证包 JSON 文本（§5.3）。
@@ -562,6 +602,7 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::auto_save_now,
             $crate::ipc::should_auto_save,
             $crate::ipc::export_draft,
+            $crate::ipc::probe_jianying_env,
             $crate::ipc::export_evidence_pack_text,
             $crate::ipc::export_evidence_bundle,
             $crate::ipc::journal_len,

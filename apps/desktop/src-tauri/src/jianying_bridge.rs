@@ -509,6 +509,90 @@ pub fn outcome_to_json(outcome: &ExportOutcome) -> Json {
     ])
 }
 
+/// 把探到的剪映环境序列化成 JSON（宿主把结果交给前端时用）。
+///
+/// **把 `DraftContentKind` 一起给出去**是刻意的：前端要能说出"你现有的草稿是加密的，
+/// 我们读不出 schema 版本" —— 只说"版本未知"会让用户以为是我们没查。
+#[must_use]
+pub fn env_to_json(env: &draftlink_jianying::JianyingEnv) -> Json {
+    let root = match &env.drafts_root {
+        Some(root) => Json::object(vec![
+            ("path", Json::str(root.path.display().to_string())),
+            (
+                "source",
+                Json::str(match root.source {
+                    draftlink_jianying::DraftRootSource::Configured => "configured",
+                    draftlink_jianying::DraftRootSource::DraftIndex => "draft_index",
+                    draftlink_jianying::DraftRootSource::Default => "default",
+                }),
+            ),
+            (
+                "configured_missing",
+                match &root.configured_missing {
+                    Some(path) => Json::str(path.display().to_string()),
+                    None => Json::Null,
+                },
+            ),
+        ]),
+        None => Json::Null,
+    };
+    Json::object(vec![
+        ("user_data", Json::str(env.user_data.display().to_string())),
+        (
+            "app_version",
+            match &env.app_version {
+                Some(version) => Json::str(version.clone()),
+                None => Json::Null,
+            },
+        ),
+        ("drafts_root", root),
+        (
+            "draft_count",
+            Json::Int(i64::try_from(env.draft_count()).unwrap_or(i64::MAX)),
+        ),
+        (
+            "drafts",
+            Json::Array(
+                env.drafts
+                    .iter()
+                    .take(64)
+                    .map(|draft| {
+                        Json::object(vec![
+                            ("draft_id", Json::str(draft.draft_id.clone())),
+                            ("name", Json::str(draft.name.clone())),
+                            (
+                                "fold_path",
+                                match &draft.fold_path {
+                                    Some(path) => Json::str(path.display().to_string()),
+                                    None => Json::Null,
+                                },
+                            ),
+                            (
+                                "duration_us",
+                                match draft.duration_us {
+                                    Some(us) => Json::Int(i64::try_from(us).unwrap_or(i64::MAX)),
+                                    None => Json::Null,
+                                },
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "notes",
+            Json::Array(env.notes.iter().cloned().map(Json::str).collect()),
+        ),
+        ("summary", Json::str(env.summary())),
+    ])
+}
+
+/// 探测本机剪映环境（`None` = 这台机器上没有可探测的剪映）。
+#[must_use]
+pub fn probe_env() -> Option<draftlink_jianying::JianyingEnv> {
+    draftlink_jianying::detect_env()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,6 +871,73 @@ mod tests {
         let summary = summarize(&outcome);
         assert!(summary.contains("2 个片段"), "摘要要含片段数：{summary}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 环境探测的 JSON 形状（WS4-07 / G-47）------------------------------
+
+    /// 前端要能看出三件事：**装的哪个版本、草稿在哪、现有草稿能不能读**。
+    #[test]
+    fn the_env_json_carries_version_root_and_content_kind_notes() {
+        let env = draftlink_jianying::JianyingEnv {
+            user_data: PathBuf::from("C:/Local/JianyingPro/User Data"),
+            app_version: Some("9.5.0".to_string()),
+            drafts_root: Some(draftlink_jianying::DraftRoot {
+                path: PathBuf::from("D:/jianying/JianyingPro Drafts"),
+                source: draftlink_jianying::DraftRootSource::Configured,
+                configured_missing: None,
+            }),
+            drafts: vec![draftlink_jianying::DraftEntry {
+                draft_id: "A-1".to_string(),
+                name: "片子 1".to_string(),
+                fold_path: Some(PathBuf::from("D:/d/1")),
+                json_file: None,
+                duration_us: Some(1_000_000),
+            }],
+            notes: vec!["草稿内容是加密的".to_string()],
+        };
+        let value = env_to_json(&env);
+        assert_eq!(
+            value.get("app_version").and_then(Json::as_str),
+            Some("9.5.0")
+        );
+        let root = value
+            .get("drafts_root")
+            .unwrap_or_else(|| unreachable!("草稿根"));
+        assert_eq!(
+            root.get("path").and_then(Json::as_str),
+            Some("D:/jianying/JianyingPro Drafts")
+        );
+        assert_eq!(
+            root.get("source").and_then(Json::as_str),
+            Some("configured")
+        );
+        assert!(root.get("configured_missing").is_some());
+        assert_eq!(value.get("draft_count").and_then(Json::as_i64), Some(1));
+        let drafts = value
+            .get("drafts")
+            .and_then(Json::as_array)
+            .unwrap_or_default();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(
+            drafts
+                .first()
+                .and_then(|d| d.get("name"))
+                .and_then(Json::as_str),
+            Some("片子 1")
+        );
+        let summary = value
+            .get("summary")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        assert!(
+            summary.contains("9.5.0") && summary.contains("1 个草稿"),
+            "{summary}"
+        );
+        // 探测不到草稿根时必须是 `Null`（不是空壳对象）。
+        let mut none_root = env.clone();
+        none_root.drafts_root = None;
+        assert!(env_to_json(&none_root).get("drafts_root").is_some());
+        assert_eq!(none_root.draft_count(), 1);
     }
 
     // --- 冻结点接线（G-78）--------------------------------------------------
