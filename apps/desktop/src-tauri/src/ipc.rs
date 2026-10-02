@@ -602,8 +602,15 @@ pub fn classify_shell_error(error: &ShellError) -> &'static str {
 
 /// **生成的命令处理器**（供 `tauri::Builder` 使用）。
 ///
-/// 把它做成宏而不是让 `main.rs` 手写 `generate_handler![...]`：
-/// 命令清单只出现一处，而"清单与实现不同步"（少注册一条命令）在编译期就会暴露。
+/// 把它做成宏而不是让 `main.rs` 手写 `generate_handler![...]`：命令清单只出现一处，
+/// 于是"实现一条命令"与"让它可被前端调用"是同一个动作的一部分。
+///
+/// ⚠️ **但它不是编译期保证**（这一句由 **B-75** 纠正）：`#[tauri::command]` 加在
+/// **未注册**的函数上照样编译通过、照样过 clippy —— 下面这份清单是**手写**的第二份。
+/// 一次独立审计当场量出过它的代价：声明 **25** 条、注册 **23** 条，差集恰好是
+/// `build_insert_op` / `build_move_op` ⇒ 前端调用只会得到 "command not found"，
+/// 而那读起来像前端写错了。**因此这份对应关系由判据守**：本文件测试模块里的
+/// `every_tauri_command_is_registered_in_the_handler` 直接读本文件源码、比对两份清单。
 #[macro_export]
 macro_rules! draftlink_ipc_handler {
     () => {
@@ -631,6 +638,10 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::journal_len,
             $crate::ipc::journal_path,
             $crate::ipc::open_journal,
+            // B-75：这两条曾**漏注册**（声明了却没进这份清单）⇒ 前端拿到
+            // "command not found"。补在这里，并让判据守住这份对应关系。
+            $crate::ipc::build_insert_op,
+            $crate::ipc::build_move_op,
         ]
     };
 }
@@ -691,4 +702,113 @@ pub fn build_move_op(
     )
     .map_err(|e| e.to_string())?;
     Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+// ---------------------------------------------------------------------------
+// 判据：**两份命令清单必须一一对应**（B-75）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    // 测试代码允许 unwrap/expect/panic —— 它们失败的方式就是"测试红"。
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    /// 本文件**自己的源码**。
+    ///
+    /// 为什么读源码而不是"导出两份清单再比"：那两份清单就是这里的源码本身 ——
+    /// 一个宏里的手写列表 + 一堆属性标注。要让"它们相等"成为判据，只能读源码。
+    const SOURCE: &str = include_str!("ipc.rs");
+
+    /// 声明了命令属性的函数名（按出现顺序）。
+    fn declared_commands(source: &str) -> Vec<String> {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut found = Vec::new();
+        for (position, line) in lines.iter().enumerate() {
+            if line.trim() != "#[tauri::command]" {
+                continue;
+            }
+            // 属性与 `pub fn` 之间允许有别的属性/注释 ⇒ 往后找有限行数。
+            for candidate in lines.iter().skip(position.saturating_add(1)).take(6) {
+                let trimmed = candidate.trim();
+                if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+                    let name = rest.split(['(', '<', ' ']).next().unwrap_or("").trim();
+                    if !name.is_empty() {
+                        found.push(name.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// 宏里注册的命令名（按出现顺序）。
+    fn registered_commands(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut inside = false;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if !inside {
+                if trimmed.contains("tauri::generate_handler![") {
+                    inside = true;
+                }
+                continue;
+            }
+            if trimmed.starts_with(']') {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("$crate::ipc::") {
+                let name = rest.trim_end_matches(',').trim();
+                if !name.is_empty() {
+                    found.push(name.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// **两条清单必须一一对应**（B-75 的回归判据）。
+    ///
+    /// 它守的是一件**编译期不保证**的事：`#[tauri::command]` 加在未注册的函数上照样编译通过，
+    /// 而前端拿到的是 "command not found"（读起来像前端写错了）。
+    #[test]
+    fn every_tauri_command_is_registered_in_the_handler() {
+        let declared = declared_commands(SOURCE);
+        let registered = registered_commands(SOURCE);
+        // 夹具自检：解析器必须真的读到了东西（否则"相等"毫无意义）。
+        assert!(
+            declared.len() >= 25,
+            "只解析到 {} 条命令声明 —— 解析器可能坏了（B-75 之后应当 ≥ 25）",
+            declared.len()
+        );
+        assert!(!registered.is_empty(), "注册清单一条都没解析到");
+        let missing: Vec<&String> = declared
+            .iter()
+            .filter(|name| !registered.contains(name))
+            .collect();
+        let extra: Vec<&String> = registered
+            .iter()
+            .filter(|name| !declared.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "命令清单与实现必须一一对应：\n声明了但**没注册** = {missing:?}\n注册了但没有实现 = {extra:?}\n\
+             （B-75：这件事没有编译期保证，只能由判据守 —— 见 known-gaps.md）"
+        );
+    }
+
+    /// **判据自检**：从注册清单里删掉一条，上面那条判据必须看得出来。
+    ///
+    /// 一个"永远通过"的检查比没有检查更糟 —— 它会让"清单已经对齐了"变成错觉。
+    #[test]
+    fn the_checker_notices_a_missing_registration() {
+        let mutated = SOURCE.replace("            $crate::ipc::open_journal,\n", "");
+        assert_ne!(mutated, SOURCE, "夹具自检：这一改必须真的改了源码文本");
+        let declared = declared_commands(&mutated);
+        let registered = registered_commands(&mutated);
+        assert!(
+            declared.iter().any(|name| !registered.contains(name)),
+            "少注册一条命令必须被发现（否则那条判据没有牙齿）"
+        );
+    }
 }
