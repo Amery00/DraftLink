@@ -34,6 +34,30 @@ pub enum SyncError {
         /// 传输错误文本。
         message: String,
     },
+    /// **与对端交互超时**：本端在这条连接上设了时限，但对端在时限内没有完成这次交互。
+    ///
+    /// # 为什么不并进 [`Self::Transport`]
+    ///
+    /// "连接坏了"（对端关闭 / 帧不合法 / RST）与"**连接还在、对端就是不说话**"是
+    /// 两种**处置不同**的失败：前者重连即可，后者意味着这个对端很可能已经死了
+    /// （进程没了、线程卡住、或者链路被黑洞）。塞进 `Transport` 会让调用方只能按
+    /// 错误**字符串**去分辨，那正是本仓禁止的静默降级（§1.2）。
+    ///
+    /// # 它绝不表示"空闲连接超时"
+    ///
+    /// 本仓只在"**我方刚发出请求、对端明确欠一个应答**"的那段等待上设时限；
+    /// 服务端等"下一个请求"是**合法空闲**，永远不设读时限。因此收到这个错误
+    /// 意味着"对端失联"，不是"我不该闲着" —— 见 [`crate::net`] 的模块文档。
+    #[error(
+        "与对端交互超时：{what}，时限 {timeout_ms} ms\
+         （对端在时限内没有完成这次交互；这条连接已不可信，必须重连）"
+    )]
+    Timeout {
+        /// 当时在等什么（中文，例如「等待响应帧 JoinRoomResponse」）。
+        what: String,
+        /// 本端在这条连接上设的时限（**整数毫秒** —— 浮点在本仓是 deny 的）。
+        timeout_ms: u64,
+    },
     /// 共享后端正被借用（`RefCell` 冲突），调用方重试即可。
     ///
     /// 用返回值而不是 panic —— 协同内核里 panic 是 D0 风险（§5.2）。
@@ -84,6 +108,26 @@ impl SyncError {
             message: format!("{error:?}"),
         }
     }
+
+    /// 构造「与对端交互超时」（见 [`Self::Timeout`] 的说明）。
+    ///
+    /// 时限一律换成**整数毫秒**再入错误：`Duration` 本身没有 `Display`，
+    /// 而"用浮点秒数"在本仓是 deny 的（`clippy::float_arithmetic`）。
+    #[must_use]
+    pub fn timeout(what: impl Into<String>, timeout: core::time::Duration) -> Self {
+        Self::Timeout {
+            what: what.into(),
+            timeout_ms: millis_of(timeout),
+        }
+    }
+}
+
+/// `Duration` → 毫秒（**整数运算**）。
+///
+/// `as_millis` 返回 `u128`；超过 `u64` 的时限在现实中不可能出现，但也**不能 panic**
+/// （`unwrap`/`expect`/`panic` 都被 workspace lint 拒绝），所以饱和到 `u64::MAX`。
+fn millis_of(timeout: core::time::Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// 同步层结果别名。

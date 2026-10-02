@@ -22,13 +22,18 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use draftlink_model::{Anchor, Clip, DeletePolicy, Project, Rational};
 
+use crate::error::SyncError;
 use crate::message::{Cursor, JoinRoomRequest, PullOpsRequest, PushOpsRequest};
 use crate::net::{
-    read_frame, serve, serve_connection, write_frame, MessageTag, TcpTransport, MAX_FRAME_BYTES,
+    read_frame, serve, serve_connection, write_frame, MessageTag, TcpTransport,
+    DEFAULT_RESPONSE_TIMEOUT, MAX_FRAME_BYTES,
 };
+
 use crate::room::ClientRoom;
 use crate::session::{ClientSession, PresencePublish};
 use crate::transport::Transport;
@@ -1012,4 +1017,283 @@ fn a_deferred_op_stays_pending_over_a_real_socket() {
         "暂缓的 op 必须留在待确认队列：它还在等依赖，重推才可能推进"
     );
     assert_eq!(session.stats().rejected, 0, "暂缓不是拒绝，不该进拒绝明细");
+}
+
+// ---------------------------------------------------------------------------
+// 4) 对端不回答：必须是**可见的错误**，不能是永久挂住（本次修复的出口判据）
+// ---------------------------------------------------------------------------
+
+/// 起一个"**接了连接但永不说话**"的对端，返回 `(地址, 放行句柄, 线程句柄)`。
+///
+/// # 它模拟的是什么（这决定了判据的成色）
+///
+/// "服务端线程死了 / 进程卡住 / 链路被黑洞"在客户端看到的样子：
+///
+/// 1. 三次握手由**内核**完成（连接进了 backlog）⇒ `connect` 成功；
+/// 2. 请求帧写**得出去**（小帧进内核发送缓冲，对端不读也不影响）⇒ 写不报错；
+/// 3. 然后**一个字节都回不来** ⇒ 修复前客户端会永久阻塞在 `read_exact` 上。
+///
+/// 测试放行之前连接一直被握着（既不回帧、也不关闭）：这正好把"对端失联"与
+/// "对端关闭"两种情形分开 —— 后者本来是能自己报出来的。
+fn silent_peer() -> (
+    std::net::SocketAddr,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener =
+        TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| unreachable!("绑定失败：{e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| unreachable!("拿不到地址：{e}"));
+    let (release, held) = mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            // 握着连接直到测试放行（**不回任何帧**）。`recv_timeout` 是有界的：
+            // 即使测试提前 panic（发送端被 Drop）这个线程也会退出，不留悬挂线程。
+            let _ = held.recv_timeout(Duration::from_secs(10));
+            drop(stream);
+        }
+    });
+    (addr, release, peer)
+}
+
+/// **对端接了连接却不说话 ⇒ 必须拿到类型化的超时错误，而且必须很快返回**。
+///
+/// # 这条判据守的是什么
+///
+/// 修复前这里的行为是**永久阻塞**：测试只能被外层超时杀掉（症状是"卡住"而不是
+/// "失败"，诊断信息极差），用户那边是"程序死了"。因此这条判据有两个断言轴：
+///
+/// - **快**（时限量级，远小于 2 秒的上界）—— 没有它，"最终报错"也可能要等几分钟；
+/// - **类型化**（[`SyncError::Timeout`]，且文案说清"在等哪一帧 / 时限多少"）——
+///   没有它，调用方拿到的是一个笼统的传输错误，分不清"对端死了"与"连接坏了"，
+///   而两者的处置不同（重连 vs 重连）。把超时伪装成"对端关闭"尤其危险：
+///   服务端恰恰是按"读帧头失败"这个片段把"对端关闭"当正常结束的。
+#[test]
+fn a_peer_that_never_answers_is_reported_as_a_timeout_not_a_hang() {
+    /// 极小、但不必"贴近零"：判据比的是**量级**（几十毫秒 vs 上界 2 秒）。
+    const LIMIT: Duration = Duration::from_millis(50);
+    /// 时间上界：远大于时限（给 CI 的调度噪声留足余量），又远小于"永久"。
+    /// 时限没真正生效时这里必然失败 —— 这正是它的职责。
+    const BOUND: Duration = Duration::from_secs(2);
+
+    let (addr, release, peer) = silent_peer();
+    let mut transport =
+        TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("连接失败：{e}"));
+    transport
+        .set_response_timeout(Some(LIMIT))
+        .unwrap_or_else(|e| unreachable!("设时限失败：{e}"));
+
+    let started = Instant::now();
+    let outcome = transport.join(join_request("alice"));
+    let elapsed = started.elapsed();
+    // 先把对端放掉再断言：断言失败（panic）也不会留一个握 10 秒连接的线程。
+    let _ = release.send(());
+    peer.join()
+        .unwrap_or_else(|_| unreachable!("对端线程 panic"));
+
+    let error = match outcome {
+        Ok(_) => unreachable!("对端一个字节都没回，客户端却拿到了响应"),
+        Err(error) => error,
+    };
+    assert!(
+        elapsed < BOUND,
+        "对端不说话时必须在时限量级返回（实测 {elapsed:?}，上界 {BOUND:?}）—— \
+         这里一旦挂住，症状就是「卡死」而不是「失败」：整条测试只能被外层超时杀掉"
+    );
+    assert!(
+        matches!(error, SyncError::Timeout { .. }),
+        "必须是**类型化**的超时错误（不是「连接已断开」，也不是别的传输错误）：{error:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("50"),
+        "超时错误必须说清**时限值**（否则读的人不知道等了多久）：{text}"
+    );
+    assert!(
+        text.contains("JoinRoomResponse"),
+        "超时错误必须说清**在等什么**（哪一帧）：{text}"
+    );
+    assert!(
+        !text.contains("读帧头失败"),
+        "超时**绝不能**伪装成「对端关闭」（服务端按那个片段把关闭当正常结束）：{text}"
+    );
+}
+
+/// **超时之后这条连接被放弃**：不许把可能错位的字节当成"下一帧的开头"。
+///
+/// # 为什么必须有这条
+///
+/// 超时可能落在**帧的中途**（读到一半的帧头/载荷，或只写出去一半的帧），而帧是
+/// **无边界**的 ⇒ 再用这条连接就是把错位字节当成新帧的开头，解出"看似合法的错东西"。
+/// 所以第二次请求必须**立刻**返回可见错误（并要求重连），而不是静默重试 ——
+/// 静默重试在服务端会表现为"同一帧被当成两次请求"。
+#[test]
+fn a_timed_out_connection_is_abandoned_instead_of_reused() {
+    const LIMIT: Duration = Duration::from_millis(50);
+
+    let (addr, release, peer) = silent_peer();
+    let mut transport =
+        TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("连接失败：{e}"));
+    transport
+        .set_response_timeout(Some(LIMIT))
+        .unwrap_or_else(|e| unreachable!("设时限失败：{e}"));
+
+    let first = transport.join(join_request("alice"));
+    match first {
+        Ok(_) => unreachable!("对端不回话却拿到了响应"),
+        Err(SyncError::Timeout { .. }) => {}
+        Err(other) => unreachable!("第一次必须是超时错误：{other}"),
+    }
+
+    let sent_before = transport.frames_sent();
+    let second = transport.join(join_request("alice"));
+    match second {
+        Ok(_) => unreachable!("被放弃的连接不该还能拿到响应"),
+        Err(SyncError::Transport { ref message }) => {
+            assert!(
+                message.contains("放弃") && message.contains("重连"),
+                "文案必须说清「这条连接已放弃、必须重连」（不能只是又一个模糊错误）：{message}"
+            );
+        }
+        Err(other) => unreachable!("被放弃的连接应当报传输错误（连接不可再用）：{other}"),
+    }
+    assert_eq!(
+        transport.frames_sent(),
+        sent_before,
+        "被放弃之后**不该再往这条连接上发帧**（帧边界已不可信）"
+    );
+
+    let _ = release.send(());
+    peer.join()
+        .unwrap_or_else(|_| unreachable!("对端线程 panic"));
+}
+
+/// **客户端的默认时限是有限的**（默认回退成"无限等待"就等于把这次修复撤掉）。
+///
+/// 这条挡的是"有人把默认值改回 `None`"：那种回归在别的判据里只会表现为
+/// "某个测试挂了很久"——症状是卡住，不是失败，正是本次要找出来的形态。
+#[test]
+fn the_client_default_deadline_is_finite() {
+    let addr = start_server();
+    let transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("连接失败：{e}"));
+
+    assert_eq!(
+        transport.response_timeout(),
+        Some(DEFAULT_RESPONSE_TIMEOUT),
+        "客户端默认必须有时限（`None` = 老行为：对端死了就永久挂住）"
+    );
+    assert!(
+        DEFAULT_RESPONSE_TIMEOUT > Duration::from_secs(1)
+            && DEFAULT_RESPONSE_TIMEOUT < Duration::from_secs(300),
+        "默认值要既不像「立刻超时」（会误杀慢但健康的对端）、也不像「等于没有」：\
+         {DEFAULT_RESPONSE_TIMEOUT:?}"
+    );
+}
+
+/// **`Some(Duration::ZERO)` 必须被显式拒绝**：它在两个平台上的含义根本不一致。
+///
+/// # 为什么这不是吹毛求疵
+///
+/// Unix 拒绝零时限（`InvalidInput`），而 **Windows 上 `SO_RCVTIMEO = 0` 的含义是
+/// 「无限等待」** —— 也就是说，一个想写"立刻失败"的调用方在 Windows 上会**静默地**
+/// 把本模块刚补上的保护关掉（正是"对端死了就永久挂住"）。所以必须与平台无关地挡掉它，
+/// 并且**不**把内部记录改成那个没生效的值（否则错误文案会说谎）。
+#[test]
+fn a_zero_deadline_is_refused_instead_of_silently_disabling_the_limit() {
+    let addr = start_server();
+    let mut transport =
+        TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("连接失败：{e}"));
+
+    let outcome = transport.set_response_timeout(Some(Duration::ZERO));
+    assert!(
+        outcome.is_err(),
+        "零时限必须被拒绝（Windows 会把它当成「无限等待」= 关掉了这道保护）"
+    );
+    assert_eq!(
+        transport.response_timeout(),
+        Some(DEFAULT_RESPONSE_TIMEOUT),
+        "被拒绝之后内部记录必须仍是**上一个真正生效过的值**（不能假装设上了 0）"
+    );
+
+    // 一个坏参数不该把一条好连接弄坏：它照常能用。
+    let joined = transport
+        .join(join_request("alice"))
+        .unwrap_or_else(|e| unreachable!("拒绝坏参数之后连接仍须可用：{e}"));
+    assert!(
+        joined.supports_presence,
+        "这条连接必须还是那条与服务端正常对话的连接"
+    );
+}
+
+/// **空闲不是错误**：闲得比时限久得多之后，这条连接必须照常可用。
+///
+/// # 这条判据守的是"天真修法"
+///
+/// 天真修法是"对整条连接一律 `set_read_timeout`"（包括**服务端等下一个请求**那段）。
+/// 它把一种正常状态（用户去倒了杯水）变成错误：连接被掐断、下一次编辑失败。
+/// 本判据把客户端时限设成很小，然后**闲 1 秒（4 倍）**，再走一次正常往返：
+///
+/// - 服务端若在**读**上设了期限（短于空闲窗口），它会在空闲期间把连接关掉
+///   ⇒ 后面的推送以"连接已断开"失败；
+/// - 客户端若把"空闲"也算进某个整连接截止时间/自弃状态，同样会在这里失败。
+///
+/// ⚠️ **诚实边界**：它只能抓住**短于空闲窗口**的服务端读时限（例如 500ms）。
+/// 一个 30 秒的服务端读时限要 30 秒才能抓到，那条判据不该存在（慢且不确定）——
+/// "服务端读不设时限"这条契约由代码本身保证：`serve_connection*` 从不调用
+/// `set_read_timeout`（可 grep 验证）。
+#[test]
+fn an_idle_connection_is_still_usable_after_much_longer_than_the_timeout() {
+    /// 客户端时限：极小（这正是"容易被误伤"的那一档）。
+    const LIMIT: Duration = Duration::from_millis(250);
+    /// 空闲时长：**显著大于**时限，否则"没被掐断"可能只是碰巧。
+    const IDLE: Duration = Duration::from_millis(1_000);
+
+    let addr = start_server();
+    let (mut transport, mut session, backfilled) = connected_client(addr, "alice");
+    assert!(backfilled > 0, "加入必须补回建轨 op");
+    transport
+        .set_response_timeout(Some(LIMIT))
+        .unwrap_or_else(|e| unreachable!("设时限失败：{e}"));
+
+    // 空闲：这段时间里既没有请求在途、也没有人在读 —— 时限无从生效。
+    // （用户去倒水的真实形态。）
+    std::thread::sleep(IDLE);
+
+    let op = session
+        .insert_clip(
+            clip("clip-after-idle"),
+            Anchor::tail(),
+            DeletePolicy::Recycle,
+        )
+        .unwrap_or_else(|e| unreachable!("插入失败：{e}"));
+    let accepted = transport
+        .push_ops(PushOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| {
+            unreachable!(
+                "空闲 {IDLE:?}（时限 {LIMIT:?}）之后推送失败：{e} —— \
+                 对**空闲连接**设读时限就会这样：把一种正常状态变成错误"
+            )
+        });
+    assert_eq!(
+        accepted.accepted,
+        vec![op.id.clone()],
+        "空闲之后的编辑必须照常生效（空闲不是错误）"
+    );
+
+    let pulled = transport
+        .pull_ops(PullOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "alice".to_string(),
+            have: Vec::new(),
+        })
+        .unwrap_or_else(|e| unreachable!("空闲之后拉取失败：{e}"));
+    assert!(
+        pulled.ops.iter().any(|candidate| candidate.id == op.id),
+        "空闲之后的拉取必须能看到刚推上去的 op —— 连接是**活着**的"
+    );
 }

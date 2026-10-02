@@ -32,13 +32,54 @@
 //! - `payload` 就是 `prost` 编出来的字节，**没有任何自定义包装**：
 //!   线格式的唯一实现仍然是 `prost`，本模块只负责把字节搬过去。
 //!
-//! # 三条必须显式处理的失败（静默处理任何一个都是 P0）
+//! # 四条必须显式处理的失败（静默处理任何一个都是 P0）
 //!
 //! 1. **帧过长** → 拒绝（见 [`MAX_FRAME_BYTES`]）。不设上限的话，一个坏掉或
 //!    恶意的长度前缀就能让服务端分配几个 GB —— 那是拒绝服务，不是"小问题"；
 //! 2. **连接中途断开** → 报错，**绝不**把半条消息当成完整消息（那会解出垃圾
 //!    或解出"看似合法"的错 op）；
-//! 3. **读到的 tag 不认识** → 报错。默认成某个类型会让对端收到风马牛不相及的响应。
+//! 3. **读到的 tag 不认识** → 报错。默认成某个类型会让对端收到风马牛不相及的响应；
+//! 4. **对端不回答** → 在**有时限的那段等待**上报错（见下节）。不设时限的表现是
+//!    "永久挂住"：在测试里只能被外层超时杀掉（症状是"卡住"而不是"失败"，
+//!    诊断信息极差），在用户那里是"程序死了"。两者都比一条明确的错误贵得多。
+//!
+//! # 超时：只在「对端欠我们一个应答」的那段等待上设限
+//!
+//! 协议是**严格一问一答**的：一帧请求、一帧响应。因此"等"分两种，**必须分开**：
+//!
+//! - **欠一个应答（设时限）**：客户端刚把请求帧写出去，对端就欠它一帧响应。
+//!   这段等待里对端不说话只有两种解释 —— 它死了，或者它坏了。两者都该报错。
+//!   服务端**写**回响应时同理：写只在"有帧要送出去"时发生，写不动就是卡住。
+//! - **合法空闲（不设时限）**：服务端等"下一个请求"。一个没在编辑的用户可以几分钟
+//!   不发一帧，一个只看不动的观众可能一直不发。**空闲不是错误**。
+//!
+//! 本模块的处置因此是**分位置**的，不是"给整条连接设一个时限"：
+//!
+//! | 位置 | 设时限吗 | 为什么 |
+//! |---|---|---|
+//! | 客户端读响应（[`TcpTransport`]） | **设**（[`DEFAULT_RESPONSE_TIMEOUT`]，可调） | 对端明确欠一个应答 |
+//! | 客户端写请求 | **设**（同一个值） | 有帧要送出去，写不动就是卡住 |
+//! | 服务端写响应（[`handle_one_frame`]） | **设**（[`SERVER_WRITE_TIMEOUT`]） | 同上：写只发生在有帧要送时 |
+//! | 服务端读"下一个请求" | **绝不设** | 空闲合法；设了就会把健康用户踢掉 |
+//!
+//! ⚠️ **天真修法（对这整条连接一律 `set_read_timeout`）是错的**：它会把服务端
+//! "等下一个请求"那段合法空闲判成超时，于是"用户去倒了杯水回来"变成连接被掐断 ——
+//! 那是**把一种正常状态变成了错误**，比原来的"卡住"更难查，因为它会持续产生噪声。
+//!
+//! ## 时限是**每次系统调用**的，不是一个整帧的截止时间
+//!
+//! `set_read_timeout` / `set_write_timeout` 落到 `SO_RCVTIMEO` / `SO_SNDTIMEO`，
+//! 它约束的是**每一次** `read`/`write`。**本机制挡不住的**（诚实边界）：
+//!
+//! - 对端**一个字节一个字节地喂**：每一字节都在时限内到达，于是一帧可以无限久
+//!   （slowloris）。要挡住它必须给"整帧"算一个**绝对截止时间**，那是下一步；
+//! - **半开连接**：对端掉电时我方的**读**会一直等到时限（这正是本机制要的），
+//!   而**写**可能要等内核把重传耗尽，只有真正写出字节、或设了写时限才会发现；
+//! - **没有 TLS**：这里只有字节，没有认证/加密（见下节），超时不改变这一点；
+//! - **超时之后这条连接不可再用**：超时可能落在**帧的中途**（读到一半的帧头/载荷，
+//!   或写出去一半的帧），而帧是**无边界**的 ⇒ 再用它就是把错位字节当成新帧的开头。
+//!   [`TcpTransport`] 因此把超时过的连接标记为**已放弃**，后续请求立刻返回可见错误，
+//!   **不**静默重试 —— "看似合法的错东西"正是本模块从第一行起就在防的形态。
 //!
 //! # ⚠️ 本模块**没有**认证与授权
 //!
@@ -58,6 +99,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 use crate::error::{SyncError, SyncResult};
 use crate::message::{
@@ -72,6 +114,65 @@ use crate::transport::{Backend, Transport};
 /// （含属性表）。全量快照式的推送可能有几 MB，给足余量；但**必须有上限**，
 /// 否则一个 4 字节的长度前缀（最大 4 GiB）就足以让服务端 OOM。
 pub const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+
+/// 客户端等待**一次应答**的默认时限（30 秒）。
+///
+/// # 为什么是 30 秒
+///
+/// - **远大于一次正常往返**：本模块的传输是回环（见模块文档的绑定纪律），
+///   一帧即使顶到 [`MAX_FRAME_BYTES`] 也是毫秒级；30 秒是三个数量级的余量，
+///   所以"慢但健康的服务端"不会被误杀；
+/// - **又远小于"人以为程序死了"的耐心**：真正的失联应当在几十秒内变成一条
+///   看得见的错误，而不是一个永远转不完的等待。
+///
+/// # 它为什么不会杀掉空闲连接
+///
+/// 读时限只作用在"请求已经发出、对端欠一个响应"的那一次读上（见模块文档的表）：
+/// 空闲时客户端**根本不读**，所以时限无从生效。一个几分钟不动的用户不会被踢掉。
+///
+/// 调用方可用 [`TcpTransport::set_response_timeout`] 调整（判据用几十毫秒的极小值）。
+pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 服务端**写一帧响应**时的时限（30 秒，**每一次系统调用**独立计时）。
+///
+/// # 为什么服务端可以设写时限、却绝不能设读时限
+///
+/// 写只发生在"这一帧必须送出去"时（有请求才有响应），所以它**永远不是空闲状态**；
+/// 而对端此时可能已经不读了（进程死了、卡住了、链路被黑洞），
+/// 不设限的表现是这个连接线程被卡住分钟级（要等内核把重传耗尽才报错）。
+/// 读则是"等下一个请求"，那是合法空闲，设了就会踢掉健康用户 —— 两者的区别
+/// 恰恰是"有没有帧欠着对端"，与模块文档里的分类一致。
+///
+/// `SO_SNDTIMEO` 是**每次 `write`** 的时限，因此"慢但一直在读"的对端不会被误杀
+/// （每次写都有进度即可）；只有"彻底不读了"才会撞上它。
+pub const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// IO 错误里"本端设的时限到了"的两种 `ErrorKind`（平台不同，两者都要认）。
+///
+/// Windows 报 `TimedOut`（"信号灯超时期限已过"），Unix 常报 `WouldBlock`。
+/// **只能按 kind 判断**：按错误字符串判断会在换平台/换语言时静默失效。
+fn is_deadline_exceeded(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// 一次底层 IO 失败的分类：**"本端时限到了"与"链路真的坏了"必须分开**
+///（两者处置不同：前者说明对端失联，后者说明连接坏了）。
+enum IoFailure {
+    /// 本端在这条流上设的时限到了。
+    DeadlineExceeded,
+    /// 其他 IO 失败（原文必须保留：平台差异大，"对端关闭"与"载荷不足"都靠它分辨）。
+    Detail(String),
+}
+
+fn classify_io(error: std::io::Error) -> IoFailure {
+    if is_deadline_exceeded(&error) {
+        return IoFailure::DeadlineExceeded;
+    }
+    IoFailure::Detail(error.to_string())
+}
 
 /// 消息种类标签。**写进字节流，因此它的取值是协议的一部分**（不可随意重排）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,20 +218,65 @@ impl MessageTag {
     const fn as_byte(self) -> u8 {
         self as u8
     }
+
+    /// 该请求对应的**响应**名（与 `proto` 里的消息名一致）。**只用于报错文案**：
+    /// "在等什么"必须写清楚，否则调用方只看到"超时了"而不知道是哪一步。
+    const fn response_name(self) -> &'static str {
+        match self {
+            Self::Join => "JoinRoomResponse",
+            Self::Push => "PushOpsResponse",
+            Self::Pull => "PullOpsResponse",
+            Self::Presence => "PresenceUpdateResponse",
+        }
+    }
+
+    /// 该请求**自己**的名字（只用于报错文案，与 [`Self::response_name`] 同理）。
+    const fn request_name(self) -> &'static str {
+        match self {
+            Self::Join => "JoinRoomRequest",
+            Self::Push => "PushOpsRequest",
+            Self::Pull => "PullOpsRequest",
+            Self::Presence => "PresenceUpdateRequest",
+        }
+    }
 }
 
-/// 把一帧写出去：`tag` + 大端长度 + 载荷。
-///
-/// 长度超限**在发送侧就报错**：让坏数据出不去，比让它出去再在对端被拒更早失败。
-pub fn write_frame<W: Write>(writer: &mut W, tag: MessageTag, payload: &[u8]) -> SyncResult<()> {
-    let len = u32::try_from(payload.len()).map_err(|_| SyncError::Transport {
-        message: format!("待发送的帧过大（{} 字节，超过 u32）", payload.len()),
-    })?;
-    if len > MAX_FRAME_BYTES {
-        return Err(SyncError::Transport {
-            message: format!("待发送的帧 {len} 字节，超过上限 {MAX_FRAME_BYTES}"),
-        });
+/// 一帧**写入**的底层失败分类（与 [`FrameReadFailure`] 同一理由）。
+enum FrameWriteFailure {
+    /// 本端在这条流上设的写时限到了。
+    DeadlineExceeded,
+    /// 其他 IO 失败。
+    Io { detail: String },
+    /// 帧本身不可信（载荷超过 u32 / 超过 [`MAX_FRAME_BYTES`]）—— 与 IO 无关。
+    Protocol(SyncError),
+}
+
+impl FrameWriteFailure {
+    /// 没有"本端时限"信息时的可见错误：**超时与"写不出去"文案不同**，
+    /// 绝不把超时伪装成别的东西。
+    fn into_transport_error(self, tag: MessageTag, len: usize) -> SyncError {
+        match self {
+            Self::DeadlineExceeded => SyncError::Transport {
+                message: format!(
+                    "写帧超时：本端在这条流上设了写时限，时限内没能把 tag={tag:?} 的 {len} 字节写完。\
+                     这条连接的帧边界已经不可信（可能只写出去一半），必须重连"
+                ),
+            },
+            Self::Io { detail } => SyncError::Transport {
+                message: format!("写帧失败（tag={tag:?}, {len} 字节）：{detail}"),
+            },
+            Self::Protocol(error) => error,
+        }
     }
+}
+
+/// 三段写 + flush。**帧格式只有这一处写实现**（读侧是 [`read_frame_classified`]）。
+fn write_frame_bytes<W: Write>(
+    writer: &mut W,
+    tag: MessageTag,
+    len: u32,
+    payload: &[u8],
+) -> std::io::Result<()> {
     writer
         .write_all(&[tag.as_byte()])
         .and_then(|()| writer.write_all(&len.to_be_bytes()))
@@ -138,38 +284,183 @@ pub fn write_frame<W: Write>(writer: &mut W, tag: MessageTag, payload: &[u8]) ->
         // 立刻 flush：一问一答的协议里"没 flush"表现为对端永远在等，
         // 而症状是"卡住"不是"报错" —— 那是最难查的一类。
         .and_then(|()| writer.flush())
-        .map_err(|e| SyncError::Transport {
-            message: format!("写帧失败（tag={:?}, {len} 字节）：{e}", tag),
+}
+
+/// 把一帧写出去（不带"本端时限"信息，见 [`write_frame_within`]）。
+///
+/// 长度超限**在发送侧就报错**：让坏数据出不去，比让它出去再在对端被拒更早失败。
+pub fn write_frame<W: Write>(writer: &mut W, tag: MessageTag, payload: &[u8]) -> SyncResult<()> {
+    let len = payload.len();
+    write_frame_classified(writer, tag, payload)
+        .map_err(|failure| failure.into_transport_error(tag, len))
+}
+
+/// 与 [`write_frame`] 相同，但**知道本端在这条流上设了多久的写时限**。
+///
+/// # 它**不**设时限
+///
+/// 时限是设在**流**上的（`TcpStream::set_write_timeout`）；`io::Error` 里没有那个值，
+/// 写入层也无从知道 —— 所以 `timeout` 参数只用于**构造错误**："本端为这条流设了多久"。
+/// 传 `None` 表示调用方（自己知道）没有设时限，此时超时错误退化成
+/// [`write_frame`] 的传输错误（文案仍然明确写出"超时"，不会伪装成别的失败）。
+fn write_frame_within<W: Write>(
+    writer: &mut W,
+    tag: MessageTag,
+    payload: &[u8],
+    timeout: Option<Duration>,
+) -> SyncResult<()> {
+    let len = payload.len();
+    match write_frame_classified(writer, tag, payload) {
+        Ok(()) => Ok(()),
+        Err(FrameWriteFailure::DeadlineExceeded) => Err(match timeout {
+            Some(limit) => SyncError::timeout(
+                format!("发送 {} 帧（{len} 字节）", tag.request_name()),
+                limit,
+            ),
+            None => FrameWriteFailure::DeadlineExceeded.into_transport_error(tag, len),
+        }),
+        Err(other) => Err(other.into_transport_error(tag, len)),
+    }
+}
+
+fn write_frame_classified<W: Write>(
+    writer: &mut W,
+    tag: MessageTag,
+    payload: &[u8],
+) -> Result<(), FrameWriteFailure> {
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        FrameWriteFailure::Protocol(SyncError::Transport {
+            message: format!("待发送的帧过大（{} 字节，超过 u32）", payload.len()),
         })
+    })?;
+    if len > MAX_FRAME_BYTES {
+        return Err(FrameWriteFailure::Protocol(SyncError::Transport {
+            message: format!("待发送的帧 {len} 字节，超过上限 {MAX_FRAME_BYTES}"),
+        }));
+    }
+    if let Err(error) = write_frame_bytes(writer, tag, len, payload) {
+        return Err(match classify_io(error) {
+            IoFailure::DeadlineExceeded => FrameWriteFailure::DeadlineExceeded,
+            IoFailure::Detail(detail) => FrameWriteFailure::Io { detail },
+        });
+    }
+    Ok(())
+}
+
+/// 一帧**读取**的底层失败分类。
+///
+/// # 为什么要有这一层
+///
+/// `io::ErrorKind::WouldBlock` / `TimedOut` 的含义是"**本端设的时限到了**"，
+/// 不是"连接坏了"：前者说明**对端失联**，后者说明链路出了问题，两者的处置不同
+/// （见 [`SyncError::Timeout`]）。但"时限是多少"**不在** `io::Error` 里 ——
+/// 它是本端设在流上的参数，而读取层又是泛型的（测试用 `Cursor`，那里没有时限概念）。
+/// 所以这里只做**分类**，"值"由真正设过时限的调用方补（见 [`read_response_within`]）。
+enum FrameReadFailure {
+    /// 本端在这条流上设的读时限到了。
+    DeadlineExceeded,
+    /// 帧头读失败（对端关闭在 `io` 里表现为 `UnexpectedEof`）。
+    Header { detail: String },
+    /// 载荷读失败（`expected` = 对端声明的字节数，用于文案）。
+    Payload { expected: u32, detail: String },
+    /// 帧本身不可信（标签未知 / 长度超限）—— 与 IO 无关。
+    Protocol(SyncError),
+}
+
+impl From<SyncError> for FrameReadFailure {
+    fn from(error: SyncError) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl FrameReadFailure {
+    /// 没有"本端时限"信息时的可见错误：超时与"连接坏了"至少**文案不同**，
+    /// **绝不**把超时伪装成"对端关闭"（伪装了就等于把"对端失联"藏起来，
+    /// 而服务端恰恰是按 `读帧头失败` 这个片段把"对端关闭"当正常结束的）。
+    fn into_transport_error(self) -> SyncError {
+        match self {
+            Self::DeadlineExceeded => SyncError::Transport {
+                message: "读一帧超时：本端在这条流上设了读时限，时限内没有读到一帧。\
+                          这**不是**「对端关闭」—— 两者处置不同（前者是对端失联），\
+                          不要把超时混进关闭分支"
+                    .to_string(),
+            },
+            Self::Header { detail } => SyncError::Transport {
+                message: format!("读帧头失败（连接可能已断开）：{detail}"),
+            },
+            Self::Payload { expected, detail } => SyncError::Transport {
+                message: format!(
+                    "读帧载荷失败（期望 {expected} 字节，连接可能在中途断开）：{detail}"
+                ),
+            },
+            Self::Protocol(error) => error,
+        }
+    }
 }
 
 /// 读一帧：返回 `(tag, payload)`。
 ///
-/// 三条失败一律显式返回（见模块文档）：帧过长、中途断开、标签不认识。
+/// 四条失败一律显式返回（见模块文档）：帧过长、中途断开、标签不认识、**读超时**。
 pub fn read_frame<R: Read>(reader: &mut R) -> SyncResult<(MessageTag, Vec<u8>)> {
+    read_frame_classified(reader).map_err(FrameReadFailure::into_transport_error)
+}
+
+/// 读**一帧欠我们的响应**，并把"本端设的读时限到了"报成 [`SyncError::Timeout`]。
+///
+/// # 它**不**设时限
+///
+/// 时限是设在**流**上的（`TcpStream::set_read_timeout`，在 [`TcpTransport`] 里）；
+/// `io::Error` 里没有那个值，读取层也无从知道 —— 所以 `timeout` 参数只用于
+/// **构造错误**："本端为这条流设了多久"。传 `None` 表示调用方没有设时限，
+/// 此时超时错误退化成 [`read_frame`] 的传输错误（文案仍然明确写出"超时"）。
+fn read_response_within<R: Read>(
+    reader: &mut R,
+    expected: MessageTag,
+    timeout: Option<Duration>,
+) -> SyncResult<(MessageTag, Vec<u8>)> {
+    match read_frame_classified(reader) {
+        Ok(frame) => Ok(frame),
+        Err(FrameReadFailure::DeadlineExceeded) => Err(match timeout {
+            Some(limit) => {
+                SyncError::timeout(format!("等待响应帧 {}", expected.response_name()), limit)
+            }
+            None => FrameReadFailure::DeadlineExceeded.into_transport_error(),
+        }),
+        Err(other) => Err(other.into_transport_error()),
+    }
+}
+
+fn read_frame_classified<R: Read>(
+    reader: &mut R,
+) -> Result<(MessageTag, Vec<u8>), FrameReadFailure> {
     let mut header = [0u8; 5];
     // `read_exact` 在 EOF 时报 `UnexpectedEof`，这正是"连接断开"的信号 ——
     // 不能把它当成"读到空帧"。
-    reader
-        .read_exact(&mut header)
-        .map_err(|e| SyncError::Transport {
-            message: format!("读帧头失败（连接可能已断开）：{e}"),
-        })?;
+    if let Err(error) = reader.read_exact(&mut header) {
+        return Err(match classify_io(error) {
+            IoFailure::DeadlineExceeded => FrameReadFailure::DeadlineExceeded,
+            IoFailure::Detail(detail) => FrameReadFailure::Header { detail },
+        });
+    }
 
     let tag = MessageTag::from_byte(header[0])?;
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
     if len > MAX_FRAME_BYTES {
-        return Err(SyncError::Transport {
+        return Err(FrameReadFailure::Protocol(SyncError::Transport {
             message: format!("对端声明的帧长度 {len} 超过上限 {MAX_FRAME_BYTES}，拒绝读取"),
-        });
+        }));
     }
 
     let mut payload = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut payload)
-        .map_err(|e| SyncError::Transport {
-            message: format!("读帧载荷失败（期望 {len} 字节，连接可能在中途断开）：{e}"),
-        })?;
+    if let Err(error) = reader.read_exact(&mut payload) {
+        return Err(match classify_io(error) {
+            IoFailure::DeadlineExceeded => FrameReadFailure::DeadlineExceeded,
+            IoFailure::Detail(detail) => FrameReadFailure::Payload {
+                expected: len,
+                detail,
+            },
+        });
+    }
     Ok((tag, payload))
 }
 
@@ -238,6 +529,23 @@ pub fn handle_one_frame<B: Backend>(
     tag: MessageTag,
     payload: &[u8],
 ) -> SyncResult<()> {
+    // 服务端的**写**时限设在这里，而不是各条 accept 循环里：写只发生在"这一帧响应
+    // 必须送出去"时，**永远不是空闲状态**（见模块文档的表）。放在这里还有个实际好处：
+    // 所有服务端形态（本模块的 `serve`/`serve_multi`，以及 `draftlink-server` 自己的
+    // 目录循环）都经过本函数，于是没有哪一条路径需要"记得单独设一次"。
+    //
+    // 设不上就**当场报错**：静默继续意味着"对端不读时这个线程会被卡住分钟级"，
+    // 而那正是本模块要消灭的失败模式。（`set_nodelay` 的 `let _ =` 可以忽略，
+    // 因为它只影响延迟；这一个影响"会不会挂死"，性质不同。）
+    stream
+        .set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
+        .map_err(|e| SyncError::Transport {
+            message: format!(
+                "设写超时失败（{SERVER_WRITE_TIMEOUT:?}）：{e}；\
+                 不设时限 ⇒ 对端不读时本端会长时间卡在写帧上"
+            ),
+        })?;
+
     match tag {
         MessageTag::Join => {
             // 解码成 **wire 类型**（`draftlink.v1.JoinRoomRequest`），再经 `wire`
@@ -253,7 +561,7 @@ pub fn handle_one_frame<B: Backend>(
                 &response,
                 crate::wire::snapshot_to_wire(&response.snapshot, &[], &[], &[]),
             ));
-            write_frame(stream, MessageTag::Join, &bytes)
+            write_frame_within(stream, MessageTag::Join, &bytes, Some(SERVER_WRITE_TIMEOUT))
         }
         MessageTag::Push => {
             let decoded: draftlink_proto::v1::PushOpsRequest = crate::wire::decode(payload)
@@ -263,7 +571,7 @@ pub fn handle_one_frame<B: Backend>(
             let request = crate::wire::push_request_from_wire(&decoded)?;
             let response = backend.handle_push(request)?;
             let bytes = crate::wire::encode(&crate::wire::push_response_to_wire(&response));
-            write_frame(stream, MessageTag::Push, &bytes)
+            write_frame_within(stream, MessageTag::Push, &bytes, Some(SERVER_WRITE_TIMEOUT))
         }
         MessageTag::Pull => {
             let decoded: draftlink_proto::v1::PullOpsRequest = crate::wire::decode(payload)
@@ -273,7 +581,7 @@ pub fn handle_one_frame<B: Backend>(
             let request = crate::wire::pull_request_from_wire(&decoded)?;
             let response = backend.handle_pull(request)?;
             let bytes = crate::wire::encode(&crate::wire::pull_response_to_wire(&response));
-            write_frame(stream, MessageTag::Pull, &bytes)
+            write_frame_within(stream, MessageTag::Pull, &bytes, Some(SERVER_WRITE_TIMEOUT))
         }
         MessageTag::Presence => {
             let decoded: draftlink_proto::v1::PresenceUpdateRequest = crate::wire::decode(payload)
@@ -283,7 +591,12 @@ pub fn handle_one_frame<B: Backend>(
             let request = crate::wire::presence_request_from_wire(&decoded)?;
             let response = backend.handle_presence(request)?;
             let bytes = crate::wire::encode(&crate::wire::presence_response_to_wire(&response));
-            write_frame(stream, MessageTag::Presence, &bytes)
+            write_frame_within(
+                stream,
+                MessageTag::Presence,
+                &bytes,
+                Some(SERVER_WRITE_TIMEOUT),
+            )
         }
     }
 }
@@ -523,9 +836,32 @@ pub fn serve<B: Backend + Send + 'static>(
 ///
 /// 每次调用**一问一答**（阻塞式）。因此它天然是串行的：
 /// 不存在"两个请求同时在途"的情形，也就不需要请求 id 与响应匹配逻辑。
+///
+/// # 超时：这段等待为什么可以设限
+///
+/// 本结构把 [`Self::response_timeout`] 设在这条 socket 的**读与写**上：
+///
+/// - **读**只发生在"请求已经发出去、对端欠一个响应"时（[`Self::round_trip`] 里那一次），
+///   空闲时**根本不读** ⇒ 一个几分钟不动的用户不会被踢掉；
+/// - **写**只发生在"有帧要送出去"时，同理：空闲不是写。
+///
+/// 超时返回的是**类型化**的 [`SyncError::Timeout`]（带时限值），
+/// 不是"连接已断开"，更不是一个永久阻塞 —— 见模块文档的诚实边界。
 #[derive(Debug)]
 pub struct TcpTransport {
     stream: TcpStream,
+    /// 等待**一次应答**的时限（`None` = 显式无限等待，即"对端死了就永久挂住"的老行为）。
+    response_timeout: Option<Duration>,
+    /// 是否已经**因为一次超时**放弃这条连接。
+    ///
+    /// # 为什么必须记这个状态
+    ///
+    /// 超时可能落在**帧的中途**（读到一半的帧头/载荷，或只写出去一半的帧）。
+    /// 帧是**无边界**的，所以这条流上剩下的字节**不能**再当成"下一帧的开头" ——
+    /// 那会解出"看似合法的错东西"，正是本模块从第一行起就在防的形态。
+    /// 因此超时之后本连接**不再可用**：后续请求立刻返回可见错误，**不静默重试**
+    /// （静默重试在服务端会表现为"同一帧被当成两次请求"）。
+    abandoned: bool,
     /// 已经收发过的帧数（诊断；它顺带证明"真的过了 socket"）。
     frames_sent: u64,
     frames_received: u64,
@@ -539,11 +875,85 @@ impl TcpTransport {
         })?;
         // 小消息一问一答：关掉 Nagle，否则 40ms 的延迟会让"三人协同"看起来卡顿。
         let _ = stream.set_nodelay(true);
-        Ok(Self {
+        let mut transport = Self {
             stream,
+            response_timeout: Some(DEFAULT_RESPONSE_TIMEOUT),
+            abandoned: false,
             frames_sent: 0,
             frames_received: 0,
-        })
+        };
+        transport.apply_timeout()?;
+        Ok(transport)
+    }
+
+    /// 把 [`Self::response_timeout`] 设到这条 socket 的**读与写**上。
+    ///
+    /// # 为什么设不上要报错（不能 `let _ =`）
+    ///
+    /// `set_nodelay` 失败只影响延迟，忽略它可以接受；而时限设不上意味着
+    /// **"对端死了客户端会永久挂住"**（正是本模块要消灭的失败模式）——
+    /// 静默忽略就是把一个 P0 藏起来。所以这里如实返回错误。
+    fn apply_timeout(&mut self) -> SyncResult<()> {
+        let timeout = self.response_timeout;
+        self.stream
+            .set_read_timeout(timeout)
+            .map_err(|e| SyncError::Transport {
+                message: format!(
+                    "设读超时失败（{timeout:?}）：{e}；\
+                     不设时限 ⇒ 对端失联时客户端会永久挂住（这是本模块要消灭的症状）"
+                ),
+            })?;
+        self.stream
+            .set_write_timeout(timeout)
+            .map_err(|e| SyncError::Transport {
+                message: format!(
+                    "设写超时失败（{timeout:?}）：{e}；\
+                     不设时限 ⇒ 对端不读时客户端会长时间卡在写帧上"
+                ),
+            })?;
+        Ok(())
+    }
+
+    /// 设置"等待一次应答"的时限；`None` = **显式**无限等待（即回到老行为）。
+    ///
+    /// # 为什么要把它暴露出来
+    ///
+    /// - **判据**需要几十毫秒这样的极小值：否则"对端接了连接却不说话"这条判据
+    ///   只能靠外层超时把测试进程杀掉 —— 而"卡住而不是失败"正是要消灭的症状；
+    /// - **真实调用方**要按链路调整（本机回环 vs 跨机房）。
+    ///
+    /// ⚠️ 三件事：
+    ///
+    /// 1. `Some(Duration::ZERO)` **不是**"只试一次"，而是**拒绝**：Unix 会报
+    ///    `InvalidInput`，而 Windows 上 `SO_RCVTIMEO=0` 的含义是"**无限等待**" ——
+    ///    那正好是本模块要消灭的那个状态。所以这里显式挡掉它，各平台行为一致；
+    /// 2. 设不上就**不假装设上了**：内部记录回退到上一个真正生效过的值
+    ///    （否则"本端自称的时限"与"socket 上实际生效的时限"会不一致，
+    ///    而那种不一致会让错误文案说谎）；
+    /// 3. 它**不能复活**一条已经因为超时被放弃的连接（见字段 `abandoned` 的说明）——
+    ///    那需要换一条新连接。
+    pub fn set_response_timeout(&mut self, timeout: Option<Duration>) -> SyncResult<()> {
+        if timeout == Some(Duration::ZERO) {
+            return Err(SyncError::Transport {
+                message: "时限不能是 0：`Some(Duration::ZERO)` 不是「只试一次」——\
+                          Unix 会拒绝它，而 Windows 会把它当成「无限等待」（正是要消灭的状态）。\
+                          想要「近乎立刻失败」请给几毫秒"
+                    .to_string(),
+            });
+        }
+        let previous = self.response_timeout;
+        self.response_timeout = timeout;
+        if let Err(error) = self.apply_timeout() {
+            self.response_timeout = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 当前的应答时限（`None` = 无限等待）。
+    #[must_use]
+    pub const fn response_timeout(&self) -> Option<Duration> {
+        self.response_timeout
     }
 
     /// 已发送帧数。
@@ -558,6 +968,16 @@ impl TcpTransport {
         self.frames_received
     }
 
+    /// 超时之后把连接标记为**已放弃**（见字段 `abandoned` 的说明）。
+    ///
+    /// 只对 [`SyncError::Timeout`] 生效：别的错误（RST、对端关闭）本身就说明
+    /// 连接已经死了，再补一个标记不会更安全，也没必要改动既有行为。
+    fn abandon_if_timed_out(&mut self, error: &SyncError) {
+        if matches!(error, SyncError::Timeout { .. }) {
+            self.abandoned = true;
+        }
+    }
+
     /// 一问一答：写请求帧、读响应帧。
     fn round_trip<Req, Res>(
         &mut self,
@@ -568,11 +988,31 @@ impl TcpTransport {
     where
         Req: draftlink_proto::prost::Message,
     {
+        // 一次超时之后这条连接的字节边界已经不可信（见 `abandoned` 的说明）：
+        // 立刻返回可见错误，**不**把请求发出去、也不静默重试。
+        if self.abandoned {
+            return Err(SyncError::Transport {
+                message: "这条连接已经因为一次超时被放弃：超时可能落在帧的中途，\
+                          帧边界不再可信 —— 必须重连后重发（本模块不在这里静默重试）"
+                    .to_string(),
+            });
+        }
+
+        let timeout = self.response_timeout;
         let bytes = crate::wire::encode(request);
-        write_frame(&mut self.stream, tag, &bytes)?;
+        if let Err(error) = write_frame_within(&mut self.stream, tag, &bytes, timeout) {
+            self.abandon_if_timed_out(&error);
+            return Err(error);
+        }
         self.frames_sent = self.frames_sent.saturating_add(1);
 
-        let (actual, payload) = read_frame(&mut self.stream)?;
+        let (actual, payload) = match read_response_within(&mut self.stream, tag, timeout) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.abandon_if_timed_out(&error);
+                return Err(error);
+            }
+        };
         self.frames_received = self.frames_received.saturating_add(1);
         if actual != tag {
             // 响应的种类必须与请求一致。对不上说明帧错位了 ——
