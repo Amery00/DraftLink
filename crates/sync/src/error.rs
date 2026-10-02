@@ -47,6 +47,16 @@ pub enum SyncError {
         /// 实际收到的房间。
         actual: String,
     },
+    /// 权限拒绝（WS2-05 的五角色矩阵）：**必须带可操作的理由**。
+    ///
+    /// 它与 [`Self::Backend`] 分开是刻意的：前者是"你**不允许**这么做"（换个人来做就行），
+    /// 后者是"这里出问题了"。把权限拒绝塞进后端错误会让前端给不出正确的话术
+    /// （"没有权限，请联系主持人" vs "出错了，请重试"）。
+    #[error("权限拒绝：{reason}")]
+    PermissionRefused {
+        /// 面向用户的中文理由（来自 `governance::adjudicate`）。
+        reason: String,
+    },
 }
 
 impl SyncError {

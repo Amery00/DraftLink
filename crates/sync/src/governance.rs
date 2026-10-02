@@ -452,6 +452,84 @@ pub fn ownership_advisories(timeline: &Timeline, actor: &str, op: &Operation) ->
     )]
 }
 
+/// **一个 actor 的访问身份**：角色 + 编辑范围 + 演示模式状态。
+///
+/// 它是"把裁决接到通路上"所需的**全部输入**（会话/服务端各自持有它）。
+/// `Default` = **剪辑师 + 不受限 + 演示模式关**：这是"打开就能剪"的默认体验
+/// （与既有 `Role::Editor` 的默认值同源），因此**接上裁决不会改变既有行为** ——
+/// 只有显式降级为效果师/观众/助理或开启演示模式时才会被拦。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// 产品角色。
+    pub role: GovernanceRole,
+    /// 编辑范围（只有助理用得上）。
+    pub scope: EditScope,
+    /// 演示模式状态。
+    pub presentation: Presentation,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            role: GovernanceRole::Editor,
+            scope: EditScope::unrestricted(),
+            presentation: Presentation::inactive(),
+        }
+    }
+}
+
+impl Access {
+    /// 给定角色（范围不受限、演示模式关）。
+    #[must_use]
+    pub fn for_role(role: GovernanceRole) -> Self {
+        Self {
+            role,
+            scope: EditScope::unrestricted(),
+            presentation: Presentation::inactive(),
+        }
+    }
+
+    /// 助理的访问身份（白名单范围）。
+    #[must_use]
+    pub fn assistant(
+        track_ids: impl IntoIterator<Item = String>,
+        property_keys: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            role: GovernanceRole::Assistant,
+            scope: EditScope::limited(track_ids, property_keys),
+            presentation: Presentation::inactive(),
+        }
+    }
+
+    /// 裁决一个 op（转发到 [`adjudicate`]）。
+    #[must_use]
+    pub fn adjudicate(&self, timeline: &Timeline, op: &Operation) -> Verdict {
+        adjudicate(timeline, self.role, &self.scope, &self.presentation, op)
+    }
+}
+
+/// 把拒绝变成**可见记录**（所有端用同一条规则：`rule` 固定、理由原样带上）。
+///
+/// 为什么统一在这里造：拒绝的理由必须**只有一份**（会话、服务端、审计流都用它），
+/// 各端自己拼文案迟早会出现"客户端说没有权限、服务端说目标不存在"这种两套说法。
+#[must_use]
+pub fn refusal_notice(
+    op_id: draftlink_model::OpId,
+    verdict: &Verdict,
+) -> draftlink_model::RepairNotice {
+    draftlink_model::RepairNotice {
+        op_id,
+        rule: "permission_refused".to_string(),
+        message: verdict
+            .reason()
+            .unwrap_or("没有权限（未给出理由 —— 这是缺陷，裁决必须带理由）")
+            .to_string(),
+        before: String::new(),
+        after: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // 测试代码允许 unwrap/expect/panic —— 生产路径由 workspace lint 禁止。
@@ -801,6 +879,232 @@ mod tests {
             track.owner_hint = None;
         }
         assert!(ownership_advisories(&store.timeline, "小王", &op).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // 接进通路（WS2-05 的执行点）：`ClientSession::queue` 是唯一的入队漏斗
+    // -----------------------------------------------------------------------
+
+    use crate::error::SyncError;
+    use crate::session::{ClientSession, REJECTED_HISTORY_CAP};
+    use draftlink_model::Project;
+
+    fn session_with(access: Access) -> ClientSession {
+        ClientSession::new("room-1", "alice", Project::empty("proj-1", "治理用例"))
+            .with_access(access)
+    }
+
+    fn set_track_op() -> draftlink_model::Operation {
+        draftlink_model::Operation::SetTrack(draftlink_model::SetTrackOp {
+            track: draftlink_model::Track {
+                track_id: "track-video-1".to_string(),
+                kind: draftlink_model::TrackKind::Sequence,
+                index: 1,
+                locked: false,
+                owner_hint: None,
+            },
+        })
+    }
+
+    /// **接上裁决不改变既有行为**（默认身份 = 剪辑师 + 不受限 + 演示模式关）。
+    #[test]
+    fn the_default_access_is_an_editor_and_changes_nothing() {
+        let mut session = session_with(Access::default());
+        assert_eq!(session.access().role, GovernanceRole::Editor);
+        let op = set_track_op();
+        let queued = session.local(op);
+        assert!(queued.is_ok(), "默认身份下本地编辑必须照常成功");
+        assert_eq!(session.pending.len(), 1, "入队成功");
+        assert_eq!(session.permission_refusal_count(), 0);
+    }
+
+    /// **观众推结构编辑：被拦、不入队、理由可见**（这就是 G-86 之前缺失的执行点）。
+    #[test]
+    fn a_viewer_cannot_enqueue_a_structure_edit_and_the_refusal_is_visible() {
+        let mut session = session_with(Access::for_role(GovernanceRole::Viewer));
+        let op = set_track_op();
+        let err = match session.local(op) {
+            Ok(_) => unreachable!("观众不该能改结构"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SyncError::PermissionRefused { .. }),
+            "必须是权限拒绝（不是后端错误）：{err:?}"
+        );
+        assert!(err.to_string().contains("观众"), "理由要点名角色：{err}");
+        assert!(session.pending.is_empty(), "被拒的 op **不许**进待确认队列");
+        assert_eq!(session.permission_refusal_count(), 1);
+        // 拒绝明细进了 `rejected`（与服务端拒绝共用一张表），规则名固定。
+        let (rejected_op, notice) = session
+            .rejected
+            .first()
+            .cloned()
+            .unwrap_or_else(|| unreachable!("拒绝必须留下明细"));
+        assert_eq!(rejected_op.kind_name(), "set_track");
+        assert_eq!(notice.rule, "permission_refused");
+        assert!(
+            notice.message.contains("批注"),
+            "理由要告诉他能做什么：{}",
+            notice.message
+        );
+
+        // 换回剪辑师身份：同一条 op 立刻能入队（拒绝不是"把 op 弄坏了"）。
+        session.set_access(Access::for_role(GovernanceRole::Editor));
+        assert!(session.local(set_track_op()).is_ok());
+        assert_eq!(session.pending.len(), 1);
+    }
+
+    /// `queue` 也走同一道闸门（**不许有绕过权限的旁路**）。
+    #[test]
+    fn the_queue_funnel_is_gated_too() {
+        let mut session = session_with(Access::for_role(GovernanceRole::EffectsArtist));
+        let op = envelope(session.next_op_id(), "room-1", "0.1.0", set_track_op());
+        let queued = session.queue(op);
+        assert!(!queued.is_enqueued(), "效果师也不能改结构");
+        assert!(queued.reason().unwrap_or_default().contains("效果师"));
+        assert!(session.pending.is_empty());
+
+        // `try_local` 同样被拦（返回 None），而且拒绝**仍然可见**。
+        let before = session.permission_refusal_count();
+        assert!(session.try_local(set_track_op()).is_none());
+        assert_eq!(
+            session.permission_refusal_count(),
+            before.saturating_add(1),
+            "try_local 的拒绝也必须记下来（不许静默 None）"
+        );
+    }
+
+    /// **演示模式接进通路**：连主持人都改不动；退出后立刻可用。
+    #[test]
+    fn presentation_blocks_everyone_at_the_session_entry_and_exit_restores_editing() {
+        let presentation = Presentation::open(GovernanceRole::Host, "导演甲").expect("主持人可开");
+        let mut session = session_with(Access {
+            role: GovernanceRole::Host,
+            scope: EditScope::unrestricted(),
+            presentation: presentation.clone(),
+        });
+        let err = match session.local(set_track_op()) {
+            Ok(_) => unreachable!("演示模式下不许改结构（含主持人）"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("演示模式"), "{err}");
+        assert!(session.pending.is_empty());
+
+        // 一键盘退出 ⇒ 编辑立刻恢复。
+        session.set_access(Access {
+            role: GovernanceRole::Host,
+            scope: EditScope::unrestricted(),
+            presentation: presentation.exit(),
+        });
+        assert!(session.local(set_track_op()).is_ok());
+        assert_eq!(session.pending.len(), 1);
+    }
+
+    /// **助理范围接进通路**：范围外的轨道被拦，范围内的放行。
+    #[test]
+    fn the_assistant_scope_is_enforced_at_the_session_entry() {
+        // 范围里只有 track-audio-1 ⇒ 落在 track-video-1 上（不存在也要按"查不到就不拦"？）
+        // 这里先用一条**插入到 audio 轨**的 op 证明"范围内放行"，
+        // 再用一条**插入到 video 轨**的 op 证明"范围外被拦"。
+        let mut session = session_with(Access::assistant(
+            ["track-audio-1".to_string()],
+            ["opacity".to_string()],
+        ));
+        let insert_to = |track: &str| {
+            draftlink_model::Operation::InsertClip(Box::new(draftlink_model::InsertClipOp {
+                clip: draftlink_model::Clip {
+                    clip_id: format!("c-{track}"),
+                    track_id: track.to_string(),
+                    asset_id: "draftlink-asset-v1:sha256:x:100".to_string(),
+                    source_in: draftlink_model::Rational::micros(0),
+                    source_out: draftlink_model::Rational::micros(1_000_000),
+                    anchor: draftlink_model::Anchor::tail(),
+                    order_clock: None,
+                    start: draftlink_model::Rational::ZERO,
+                    cut_clock: None,
+                    place_clock: None,
+                    properties: Vec::new(),
+                    tombstone: None,
+                },
+                anchor: draftlink_model::Anchor::tail(),
+                on_anchor_deleted: draftlink_model::DeletePolicy::Recycle,
+            }))
+        };
+        let allowed = session.local(insert_to("track-audio-1"));
+        assert!(allowed.is_ok(), "范围内的轨道必须放行");
+        let refused = match session.local(insert_to("track-video-1")) {
+            Ok(_) => unreachable!("范围外的轨道必须被拦"),
+            Err(err) => err,
+        };
+        assert!(
+            refused.to_string().contains("tracks") || refused.to_string().contains("轨道范围"),
+            "理由要说清范围：{refused}"
+        );
+        assert_eq!(session.pending.len(), 1, "只有范围内那条入队");
+    }
+
+    /// **L2 属性**：会话入口对任意（角色 × op × 演示状态）**要么入队、要么拒绝并留明细**，
+    /// 绝不允许"既没入队也没记录"（那就是静默丢弃）。
+    mod entry_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn every_submission_is_either_enqueued_or_refused_with_a_record(
+                role_index in 0usize..5,
+                presentation_active in any::<bool>(),
+                property_op in any::<bool>(),
+            ) {
+                let role = GovernanceRole::ALL
+                    .get(role_index)
+                    .copied()
+                    .unwrap_or(GovernanceRole::Viewer);
+                let presentation = if presentation_active {
+                    Presentation::open(GovernanceRole::Host, "导演")
+                        .unwrap_or_else(|_| Presentation::inactive())
+                } else {
+                    Presentation::inactive()
+                };
+                let mut session = session_with(Access {
+                    role,
+                    scope: EditScope::unrestricted(),
+                    presentation,
+                });
+                let kind = if property_op {
+                    draftlink_model::Operation::SetProperty(draftlink_model::SetPropertyOp {
+                        target_id: "nobody".to_string(),
+                        key: "opacity".to_string(),
+                        value: serde_json::json!(1),
+                    })
+                } else {
+                    set_track_op()
+                };
+                let op = envelope(session.next_op_id(), "room-1", "0.1.0", kind);
+                let pending_before = session.pending.len();
+                let refusals_before = session.permission_refusal_count();
+                let rejected_before = session.rejected.len();
+
+                let queued = session.queue(op);
+                let pending_after = session.pending.len();
+                let refusals_after = session.permission_refusal_count();
+
+                if queued.is_enqueued() {
+                    // 入队：pending 必须恰好 +1，且没有新增拒绝。
+                    prop_assert_eq!(pending_after, pending_before + 1);
+                    prop_assert_eq!(refusals_after, refusals_before);
+                } else {
+                    // 拒绝：pending 不变、恰好一条新拒绝、理由非空、明细里有记录。
+                    prop_assert_eq!(pending_after, pending_before, "被拒的 op 不许入队");
+                    prop_assert_eq!(refusals_after, refusals_before + 1);
+                    prop_assert!(!queued.reason().unwrap_or_default().trim().is_empty());
+                    prop_assert!(
+                        session.rejected.len() > rejected_before || session.rejected.len() == REJECTED_HISTORY_CAP,
+                        "拒绝必须留下明细"
+                    );
+                }
+            }
+        }
     }
 
     /// **L2 属性**：任意（角色 × op × 演示状态）都恰好一个裁决；

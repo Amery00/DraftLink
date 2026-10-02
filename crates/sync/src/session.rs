@@ -30,6 +30,7 @@ use draftlink_model::{
 };
 
 use crate::error::{SyncError, SyncResult};
+use crate::governance::{Access, Verdict};
 use crate::message::{
     Cursor, JoinRoomRequest, PresenceFrame, PresenceUpdateRequest, PullOpsRequest, PushOpsRequest,
 };
@@ -216,6 +217,44 @@ pub struct ClientSession {
     /// 缺省 `false`：**在拿到服务端的确切答复之前，一律不发标签 4**。
     /// 对旧服务端发标签 4 会被判"不认识的帧"而终止连接（见 `net.rs`）。
     presence_supported: bool,
+    /// **访问身份**（WS2-05：角色 + 编辑范围 + 演示模式）。
+    ///
+    /// 默认 = 剪辑师 / 不受限 / 演示模式关 ⇒ **接上裁决不改变既有行为**
+    /// （只有显式降级或开启演示模式时才会被拦）。
+    access: Access,
+    /// 权限拒绝的**累计条数**（明细在 `rejected` 里，与"服务端拒绝"共用同一张表）。
+    permission_refusal_count: u64,
+}
+
+/// `queue` 的结果（**不许静默丢弃**）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Queued {
+    /// 已入待确认队列。
+    Enqueued(Op),
+    /// **被权限拒绝**：没有入队，理由给调用方（同时记进 `rejected`）。
+    Refused {
+        /// 被拒的那条 op（原样返回，调用方要能重试或换个身份再做）。
+        op: Op,
+        /// 面向用户的中文理由。
+        reason: String,
+    },
+}
+
+impl Queued {
+    /// 是否入队了。
+    #[must_use]
+    pub fn is_enqueued(&self) -> bool {
+        matches!(self, Self::Enqueued(_))
+    }
+
+    /// 被拒的理由（入队时为 `None`）。
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Enqueued(_) => None,
+            Self::Refused { reason, .. } => Some(reason.as_str()),
+        }
+    }
 }
 
 /// 被拒绝意图的明细保留上限。
@@ -271,6 +310,8 @@ impl ClientSession {
             // 在 `join_via` 拿到服务端的答复之前，**默认不支持** ——
             // 这个默认值的方向是刻意的（见字段注释：猜错的代价不对称）。
             presence_supported: false,
+            access: Access::default(),
+            permission_refusal_count: 0,
         }
     }
 
@@ -424,41 +465,80 @@ impl ClientSession {
     /// 所以这里主动跳过已占用的键；真到用尽仍撞（说明本地时钟被外部改坏），
     /// 就返回 `None` 让调用方**显式**处理，而不是继续造一条会被吞掉的 op。
     pub fn try_local(&mut self, kind: draftlink_model::Operation) -> Option<Op> {
+        let op = self.build_local_op(kind).ok()?;
+        match self.queue(op.clone()) {
+            // 入队成功。
+            Queued::Enqueued(_) => Some(op),
+            // **权限拒绝**：不入队、不返回 op —— 但拒绝**已经记进 `rejected`**（带理由），
+            // 而且 `permission_refusal_count` 也加了。因此 `None` 在这里有两种原因
+            // （撞键耗尽 / 权限拒绝）；要区分就用 [`Self::local`]（它给确切错误）。
+            Queued::Refused { .. } => None,
+        }
+    }
+
+    /// 构造一条本地 op（**不入队**）：只负责分配 opId 与撞键重试。
+    fn build_local_op(&mut self, kind: draftlink_model::Operation) -> SyncResult<Op> {
         for _ in 0..64 {
             let id = self.next_op_id();
             let key = OpKey::from(&id);
             if self.confirmed.seen.contains(&key) {
                 continue;
             }
-            let op = envelope(
+            return Ok(envelope(
                 id,
                 self.room_id.clone(),
                 self.confirmed.timeline.project.model_version.clone(),
                 kind,
-            );
-            self.queue(op.clone());
-            return Some(op);
+            ));
         }
-        None
-    }
-
-    /// 同 [`Self::try_local`]，但在撞键耗尽时**抛 panic 之外**的显式错误。
-    ///
-    /// 返回 `SyncResult` 而不是 `Option`：调用方（UI/驱动）必须能看见"这次编辑
-    /// 没能被创建"这件事，而不是拿到一个会被静默吞掉的 op。
-    pub fn local(&mut self, kind: draftlink_model::Operation) -> SyncResult<Op> {
-        self.try_local(kind).ok_or_else(|| SyncError::Backend {
+        Err(SyncError::Backend {
             message: "无法生成本地 opId：连续 64 次都与已确认的 op 撞键，\
                       说明本端逻辑时钟基线不可信（详见 known-gaps 的 G-36）"
                 .to_string(),
         })
     }
 
+    /// 同 [`Self::try_local`]，但撞键耗尽**与权限拒绝**都给出确切错误。
+    ///
+    /// 返回 `SyncResult` 而不是 `Option`：调用方（UI/驱动）必须能看见"这次编辑
+    /// 没能被创建"这件事，而不是拿到一个会被静默吞掉的 op。
+    /// **权限拒绝用 [`SyncError::PermissionRefused`]**（带可操作理由），与
+    /// "时钟基线不可信"分开 —— 否则前端给不出正确话术。
+    pub fn local(&mut self, kind: draftlink_model::Operation) -> SyncResult<Op> {
+        let op = self.build_local_op(kind)?;
+        match self.queue(op) {
+            Queued::Enqueued(op) => Ok(op),
+            Queued::Refused { reason, .. } => Err(SyncError::PermissionRefused { reason }),
+        }
+    }
+
     /// 把一条已经构造好的 op 放进待确认队列（驱动/SimClient 用）。
     ///
     /// 用于"用例显式给出 lamport/seq"的场景：opId 由调用方决定，但**仍然走同一条
     /// 记账路径**，不会出现"测试专用的旁路"。
-    pub fn queue(&mut self, op: Op) -> Op {
+    pub fn queue(&mut self, op: Op) -> Queued {
+        // ---- 权限闸门（WS2-05）----
+        //
+        // **这是唯一的入队漏斗**（`local` 与驱动都走它），因此把裁决放在这里
+        // 就不可能出现"某条路径绕过了权限"（那正是 G-86 之前的状态）。
+        // 裁决用**合成视图**（用户看到的形状）—— 权限判断不该依赖"哪些 op 已被确认"。
+        let verdict = self.access.adjudicate(&self.compose().timeline, &op.kind);
+        if let Verdict::Refused { reason } = &verdict {
+            // 拒绝必须**可见**：记进 `rejected`（与服务端拒绝共用一张表与上限），
+            // 并让调用方拿到理由（`Queued::Refused`）。绝不静默丢弃。
+            let notice = crate::governance::refusal_notice(op.id.clone(), &verdict);
+            if self.rejected.len() >= REJECTED_HISTORY_CAP {
+                self.rejected.remove(0);
+            }
+            self.rejected.push((op.clone(), notice));
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            self.permission_refusal_count = self.permission_refusal_count.saturating_add(1);
+            return Queued::Refused {
+                op,
+                reason: reason.clone(),
+            };
+        }
+
         let origin = if self.connected {
             Origin::Online
         } else {
@@ -480,7 +560,31 @@ impl ClientSession {
             },
             origin,
         });
-        op
+        Queued::Enqueued(op)
+    }
+
+    /// 当前的访问身份。
+    #[must_use]
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// 设置访问身份（角色降级/升级、助理范围、演示模式开关）。
+    #[must_use]
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// **就地**设置访问身份（可变借用版本，外壳用）。
+    pub fn set_access(&mut self, access: Access) {
+        self.access = access;
+    }
+
+    /// 权限拒绝的累计条数（明细在 `rejected` 里）。
+    #[must_use]
+    pub const fn permission_refusal_count(&self) -> u64 {
+        self.permission_refusal_count
     }
 
     // --- 便捷构造（本地编辑）------------------------------------------------
