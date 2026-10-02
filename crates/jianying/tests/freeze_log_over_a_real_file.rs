@@ -21,8 +21,8 @@
 use std::path::PathBuf;
 
 use draftlink_jianying::{
-    freeze, project, sha256_hex, verify_reproduction, AssetMaterialInfo, FreezeError, FreezeLog,
-    FreezeMismatch, ProjectionOptions,
+    freeze, project, sha256_hex, verify_reproduction, AssetMaterialInfo, ChainedRecord,
+    FreezeAnchorLog, FreezeError, FreezeLog, FreezeMismatch, FreezeRecord, ProjectionOptions,
 };
 use draftlink_model::{Anchor, Clip, LogicalClock, Project, Rational, Timeline, Track, TrackKind};
 
@@ -334,5 +334,121 @@ fn the_record_proves_exactly_which_draft_bytes_were_delivered() {
         sha256_hex(&std::fs::read(&draft_path).expect("读草稿")),
         record.stamp.content_hash
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **外部锚让"末尾截断"与"整链重写"在真文件上现形**（G-79）。
+///
+/// 这条判据要同时钉住**两件事**，缺一条它就没有价值：
+/// ① 链校验对这两种改写是**瞎的**（前缀是合法链 / 重写后的链自洽）；
+/// ② 从盘上拿回来的锚**看得见**它们。
+#[test]
+fn an_anchor_beside_a_real_log_catches_what_the_chain_cannot() {
+    let dir = temp_dir("anchor");
+    let path = dir.join("film.freeze.ndjson");
+    let anchor_path = dir.join("film.freeze.anchors.ndjson");
+    let timeline = timeline_with_clip(1_000_000);
+    let projected = project(&timeline, &options()).expect("投影");
+
+    let mut log = FreezeLog::open(&path).expect("新建");
+    // **每写一条就发布一个锚** —— 导出流程就是这么做的（一次导出一对），
+    // 而且这也是唯一能覆盖全部历史的方式：`publish_anchor` 锚的是**最新一条**，
+    // 事后再补发只会把同一条锚三遍（见 B-73）。
+    let mut anchors = FreezeAnchorLog::open(&anchor_path).expect("新建锚日志");
+    for round in 1..=3u64 {
+        log.append(
+            10 * round,
+            timeline.state_fingerprint(),
+            projected.stamp.clone(),
+            7,
+            clock(round),
+        )
+        .expect("追加");
+        let published = log
+            .publish_anchor(
+                &mut anchors,
+                format!("交付清单第 {round} 次（{anchor_path:?}）"),
+            )
+            .expect("发布锚");
+        assert_eq!(published.anchored_record_id, round, "锚的是刚写下的那一条");
+    }
+    anchors.verify().expect("锚日志自己也是自洽的链");
+    let lines: Vec<String> = std::fs::read_to_string(&path)
+        .expect("读")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 3);
+
+    // 锚**从盘上重新打开**（判据里这就是"从别处拿到的那一份"）。
+    let anchors_from_disk = FreezeAnchorLog::open(&anchor_path).expect("重开锚日志");
+    assert_eq!(anchors_from_disk.len(), 3);
+
+    // ① 原样：两关都过（锚不许把好日志判红）。
+    FreezeLog::open(&path)
+        .expect("重开")
+        .verify_against(anchors_from_disk.records())
+        .expect("原样必须两关都过");
+
+    // ② 末尾截断：只留第 1 条。链看不见；锚里**第 2 条**起就没有对应记录了
+    //    （锚按顺序逐条对 ⇒ 先报第 2 个锚）。
+    std::fs::write(&path, format!("{}\n", lines[..1].join("\n"))).expect("截断");
+    let truncated = FreezeLog::open(&path).expect("前缀是合法链");
+    truncated
+        .verify()
+        .expect("链校验对截断是瞎的（这条边界被刻意钉住，不是漏了）");
+    let err = truncated
+        .verify_against(anchors_from_disk.records())
+        .expect_err("锚必须发现截断");
+    assert!(
+        matches!(
+            err,
+            FreezeError::TruncatedTail {
+                anchored_id: 2,
+                present: 1,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    println!("实况：截掉末尾两条 ⇒ 链绿，锚报 → {err}");
+
+    // ③ 整链重写：改第 1 条的内容，并把三条**全部重新封好**（因此链自洽）。
+    //    锚按顺序对 ⇒ 先报第 1 个锚（它锚的就是被改的那一条）。
+    let mut rewritten: Vec<FreezeRecord> = lines
+        .iter()
+        .enumerate()
+        .map(|(position, line)| FreezeLog::parse_line(line, position + 1).expect("解析"))
+        .collect();
+    rewritten[0].ops_included = 999;
+    let mut previous: Option<String> = None;
+    for record in rewritten.iter_mut() {
+        record.previous_hash = previous.clone();
+        let hash = ChainedRecord::compute_hash(record).expect("重算指纹");
+        ChainedRecord::set_hash(record, hash);
+        previous = Some(record.stored_hash().to_string());
+    }
+    let mut bytes = Vec::new();
+    for record in &rewritten {
+        bytes.extend_from_slice(&FreezeLog::encode_record(record).expect("编码"));
+    }
+    std::fs::write(&path, &bytes).expect("写回重写后的历史");
+    let rewritten_log = FreezeLog::open(&path).expect("重写后的链自洽");
+    rewritten_log.verify().expect("链校验对整链重写也是瞎的");
+    let err = rewritten_log
+        .verify_against(anchors_from_disk.records())
+        .expect_err("锚必须发现重写");
+    assert!(
+        matches!(err, FreezeError::AnchorMismatch { record_id: 1, .. }),
+        "{err:?}"
+    );
+    println!("实况：整链重写（改第 1 条并重封三条）⇒ 链绿，锚报 → {err}");
+
+    // ④ 边界另一侧：**没有锚**时，被截断的日志照样"通过" —— 防篡改声明来自锚，不来自链。
+    let no_anchors: [draftlink_jianying::ExternalAnchor; 0] = [];
+    FreezeLog::open(&path)
+        .expect("重开")
+        .verify_against(&no_anchors)
+        .expect("没有锚就没有防篡改声明");
     let _ = std::fs::remove_dir_all(&dir);
 }

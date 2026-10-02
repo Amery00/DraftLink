@@ -159,6 +159,12 @@ pub const FREEZE_LOG_SUFFIX: &str = ".freeze.ndjson";
 /// 配对表日志的文件名后缀（同样放在工程旁边；由 [`crate::jianying_bridge`] 的记账写入）。
 pub const PAIRING_LOG_SUFFIX: &str = ".pairing.ndjson";
 
+/// **外部锚**日志的文件名后缀（G-79：把"第 N 条的指纹是什么"发布到冻结点日志之外）。
+///
+/// 为什么它必须存在：sha256 链**查不出末尾截断**（前缀本身就是合法链），
+/// 也挡不住整条链重写；这两件事只有"别处还留着一份指纹声明"才查得出来。
+pub const ANCHOR_LOG_SUFFIX: &str = ".freeze.anchors.ndjson";
+
 /// 给工程文件路径推出冻结点日志路径（`film.dlproj` → `film.dlproj.freeze.ndjson`）。
 #[must_use]
 pub fn freeze_log_path_for(project_path: &Path) -> PathBuf {
@@ -216,6 +222,8 @@ pub struct ExportFreeze {
     pub record_hash: String,
     /// **配对表**里的那一条（结构 → 这份草稿；成片那一列等用户交付后再补）。
     pub pairing: Option<ExportPairing>,
+    /// **外部锚**里的那一条（G-79：把这条冻结点的指纹发布到日志之外）。
+    pub anchor: Option<ExportAnchor>,
 }
 
 /// 配对表里的一条（[`ExportFreeze`] 的一部分）。
@@ -226,6 +234,22 @@ pub struct ExportPairing {
     /// 第几条。
     pub pairing_id: u64,
     /// 这条记录的指纹。
+    pub record_hash: String,
+}
+
+/// 外部锚里的一条（[`ExportFreeze`] 的一部分）。
+///
+/// **它必须随交付一起走**：锚留在本机上时挡不住本机改写者（见
+/// [`crate::jianying_bridge`] 的模块文档与 `known-gaps.md` 的 G-79）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportAnchor {
+    /// 锚日志路径。
+    pub log_path: PathBuf,
+    /// 第几个锚。
+    pub anchor_id: u64,
+    /// 锚的是第几条冻结点（应与 [`ExportFreeze::freeze_id`] 相同）。
+    pub record_id: u64,
+    /// 被锚的那条冻结记录的指纹（应与 [`ExportFreeze::record_hash`] 相同）。
     pub record_hash: String,
 }
 
@@ -338,7 +362,7 @@ pub fn export_draft_and_freeze(
 
     // **草稿已经真的落盘了**，从这一刻起才允许记冻结点（见函数文档的两条纪律）。
     let (freeze_outcome, freeze_error) = match freeze {
-        Some(request) => match append_freeze(&projection, timeline, request) {
+        Some(request) => match append_freeze(&projection, timeline, request, &path) {
             Ok(recorded) => (Some(recorded), None),
             Err(message) => (None, Some(message)),
         },
@@ -364,10 +388,14 @@ pub fn export_draft_and_freeze(
 /// 记一笔冻结点（只追加）。返回可读的记账结果。
 ///
 /// **切点与时钟由调用方给**（内核侧只读取得），这里只负责"打开日志 → 追加 → 回报"。
+///
+/// `delivered` 是**这次实际交付的那份草稿**：它进外部锚的 `published_to`
+/// （"这个锚是为哪次交付发布的"），也是唯一能说清"锚在给谁作证"的东西。
 fn append_freeze(
     projection: &draftlink_jianying::Projection,
     timeline: &Timeline,
     request: &FreezeRequest,
+    delivered: &Path,
 ) -> Result<ExportFreeze, String> {
     let mut log =
         draftlink_jianying::FreezeLog::open(&request.log_path).map_err(|e| e.to_string())?;
@@ -382,14 +410,42 @@ fn append_freeze(
             request.clock.clone(),
         )
         .map_err(|e| e.to_string())?;
-    // 冻结点那一条**已经落盘了**；配对表那一条失败时不让整次记账失败（如实报告"少了一半"）。
+    // 冻结点那一条**已经落盘了**；后面两步失败时不让整次记账失败（如实报告"少了一半"，
+    // 由 `pairing` / `anchor` 为 `None` 看得出来）。
     let pairing =
         append_pairing_link(projection, timeline, request, record.freeze_id, draft_bytes).ok();
+    // **锚是这两个洞的唯一补法**（末尾截断 / 整链重写，见 G-79）：
+    // 它必须在每次导出时跟着长，否则"最新那几条"没有被任何外部声明覆盖。
+    let anchor = append_anchor(&request.log_path, &log, delivered).ok();
     Ok(ExportFreeze {
         log_path: request.log_path.clone(),
         freeze_id: record.freeze_id,
         record_hash: record.record_hash,
         pairing,
+        anchor,
+    })
+}
+
+/// 把刚写下的那条冻结点发布成**外部锚**（G-79）。
+///
+/// `published_to` 写的是**这次交付的那份草稿**：锚回答的是"这份草稿出自哪个冻结点"，
+/// 而它本身要随交付清单一起走才挡得住改写者。
+fn append_anchor(
+    freeze_log_path: &Path,
+    log: &draftlink_jianying::FreezeLog,
+    delivered: &Path,
+) -> Result<ExportAnchor, String> {
+    let log_path = anchor_log_path_for(freeze_log_path);
+    let mut anchors =
+        draftlink_jianying::FreezeAnchorLog::open(&log_path).map_err(|e| e.to_string())?;
+    let anchor = log
+        .publish_anchor(&mut anchors, delivered.display().to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(ExportAnchor {
+        log_path,
+        anchor_id: anchor.anchor_id,
+        record_id: anchor.anchored_record_id,
+        record_hash: anchor.anchored_record_hash,
     })
 }
 
@@ -435,6 +491,17 @@ pub fn pairing_log_path_for(freeze_log_path: &Path) -> PathBuf {
         .strip_suffix(FREEZE_LOG_SUFFIX)
         .map(|prefix| format!("{prefix}{PAIRING_LOG_SUFFIX}"))
         .unwrap_or_else(|| format!("{text}{PAIRING_LOG_SUFFIX}"));
+    PathBuf::from(replaced)
+}
+
+/// 冻结点日志路径 → **外部锚**日志路径（同目录、同命名，只换后缀）。
+#[must_use]
+pub fn anchor_log_path_for(freeze_log_path: &Path) -> PathBuf {
+    let text = freeze_log_path.to_string_lossy().to_string();
+    let replaced = text
+        .strip_suffix(FREEZE_LOG_SUFFIX)
+        .map(|prefix| format!("{prefix}{ANCHOR_LOG_SUFFIX}"))
+        .unwrap_or_else(|| format!("{text}{ANCHOR_LOG_SUFFIX}"));
     PathBuf::from(replaced)
 }
 
@@ -717,6 +784,24 @@ pub fn outcome_to_json(outcome: &ExportOutcome) -> Json {
                         Json::Int(i64::try_from(freeze.freeze_id).unwrap_or(i64::MAX)),
                     ),
                     ("record_hash", Json::str(freeze.record_hash.clone())),
+                    (
+                        "anchor",
+                        match &freeze.anchor {
+                            Some(anchor) => Json::object(vec![
+                                ("log_path", Json::str(anchor.log_path.display().to_string())),
+                                (
+                                    "anchor_id",
+                                    Json::Int(i64::try_from(anchor.anchor_id).unwrap_or(i64::MAX)),
+                                ),
+                                (
+                                    "record_id",
+                                    Json::Int(i64::try_from(anchor.record_id).unwrap_or(i64::MAX)),
+                                ),
+                                ("record_hash", Json::str(anchor.record_hash.clone())),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
                 ]),
                 None => Json::Null,
             },
@@ -1420,6 +1505,120 @@ mod tests {
             assert!(record.delivered.is_none(), "成片那一列要等交付后再补");
         }
         // 成片补记之后能一键溯源（同一份成片哈希）。
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **每次导出都发布一个外部锚**，而且这个锚真的能发现"冻结点日志被截断"（G-79）。
+    ///
+    /// 这条判据把三件事串起来：导出流程**真的**在发布锚（不是只有 API）、锚**落在工程旁边**
+    /// （不进剪映草稿目录）、以及**链看不见的那两种改写锚看得见**。
+    #[test]
+    fn every_export_publishes_an_anchor_that_catches_a_truncated_freeze_log() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("freeze-anchor");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let project_path = dir.join("film.dlproj");
+        let log_path = freeze_log_path_for(&project_path);
+        let anchor_path = anchor_log_path_for(&log_path);
+        let request = request_for(&store.timeline);
+        let freeze = FreezeRequest {
+            log_path: log_path.clone(),
+            ops_included: 5,
+            clock: store.clock(),
+        };
+
+        let mut last_outcome = None;
+        for expected_id in 1..=2u64 {
+            let outcome =
+                export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
+                    .unwrap_or_else(|e| unreachable!("导出：{e}"));
+            let recorded = outcome
+                .freeze
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("必须记账"));
+            let anchor = recorded
+                .anchor
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("必须发布外部锚（G-79）"));
+            assert_eq!(anchor.anchor_id, expected_id, "锚与冻结点同步增长");
+            assert_eq!(
+                anchor.record_id, recorded.freeze_id,
+                "锚指着刚写下的那条冻结点"
+            );
+            assert_eq!(
+                anchor.record_hash, recorded.record_hash,
+                "锚里的指纹必须就是那条记录的指纹"
+            );
+            assert_eq!(
+                anchor.log_path, anchor_path,
+                "锚日志与冻结点日志同目录、同命名（只换后缀）"
+            );
+            last_outcome = Some(outcome);
+        }
+
+        // 布局纪律：锚也在工程旁边，**不许**进剪映草稿目录（那是剪映的地盘）。
+        let entries: Vec<String> = std::fs::read_dir(&draft_dir)
+            .unwrap_or_else(|e| unreachable!("读草稿目录：{e}"))
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![DRAFT_CONTENT_FILE.to_string()],
+            "锚日志不许放进剪映草稿目录"
+        );
+        assert!(anchor_path.exists(), "锚必须落在工程旁边");
+
+        // 前端看得到它（否则"发布了锚"对用户不可见）。
+        let outcome = last_outcome.unwrap_or_else(|| unreachable!("两次导出"));
+        let value = outcome_to_json(&outcome);
+        let exposed = value
+            .get("freeze")
+            .and_then(|freeze| freeze.get("anchor"))
+            .and_then(|anchor| anchor.get("anchor_id"))
+            .and_then(Json::as_u64);
+        assert_eq!(exposed, Some(2), "外壳必须把锚报给前端：{value:?}");
+
+        // 盘上的两个日志各自自证，而且**互相对得上**。
+        let log = draftlink_jianying::FreezeLog::open(&log_path)
+            .unwrap_or_else(|e| unreachable!("重开冻结点日志：{e}"));
+        log.verify().unwrap_or_else(|e| unreachable!("链：{e}"));
+        let anchors = draftlink_jianying::FreezeAnchorLog::open(&anchor_path)
+            .unwrap_or_else(|e| unreachable!("重开锚日志：{e}"));
+        anchors
+            .verify()
+            .unwrap_or_else(|e| unreachable!("锚链：{e}"));
+        assert_eq!(anchors.len(), 2);
+        log.verify_against(anchors.records())
+            .unwrap_or_else(|e| unreachable!("原样必须通过：{e}"));
+
+        // **故意删掉尾巴**（模拟"有人把最后一条记录删了"）。
+        let text = std::fs::read_to_string(&log_path).unwrap_or_else(|e| unreachable!("读：{e}"));
+        let first = text.lines().next().unwrap_or_default().to_string();
+        assert!(!first.is_empty(), "夹具自检：必须有第 1 条");
+        std::fs::write(&log_path, format!("{first}\n")).unwrap_or_else(|e| unreachable!("写：{e}"));
+        let truncated = draftlink_jianying::FreezeLog::open(&log_path)
+            .unwrap_or_else(|e| unreachable!("前缀是合法链：{e}"));
+        truncated
+            .verify()
+            .unwrap_or_else(|e| unreachable!("链校验对截断是瞎的（这条边界是钉住的）：{e}"));
+        let err = match truncated.verify_against(anchors.records()) {
+            Ok(()) => unreachable!("锚必须发现截断"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                draftlink_jianying::FreezeError::TruncatedTail {
+                    anchored_id: 2,
+                    present: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        println!("实况：删掉冻结点日志的尾巴 ⇒ 链绿，锚报 → {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

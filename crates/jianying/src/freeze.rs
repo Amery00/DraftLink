@@ -51,8 +51,24 @@
 //!   因此它不会自己去拉 op；
 //! - **`ops_included` 不参与复现判据**：它是"切点在哪"，不是"产物是什么"。
 //!   同一份结构可能由不同长度的 op 流得到（例如末尾有几条不改变状态的 op）；
-//! - **链校验不做防篡改证明**：sha256 链能发现"改过"，但挡不住"整条链重写"。
-//!   真正的防篡改要么有外部锚（发布记录、签名），要么有第二份副本 —— 登记在 **G-79**。
+//! - **链校验不做防篡改证明**：sha256 链能发现"改过"，但**查不出"末尾截断"**
+//!   （前缀本身就是合法链），也挡不住"整条链重写"。
+//!
+//! # 外部锚补上那两个洞（G-79）
+//!
+//! [`FreezeLog::publish_anchor`] 把"第 N 条的指纹是什么"发布到冻结点日志**之外**
+//! （[`FreezeAnchorLog`]，它自己也是只追加链式日志）；[`FreezeLog::verify_against`]
+//! 拿**别处拿到的**锚集合来对，于是：
+//!
+//! | 现场 | `verify` | `verify_against` |
+//! |---|---|---|
+//! | 改一条记录 | 红 | 红 |
+//! | **删掉末尾 N 条** | **绿** | **红** |
+//! | **整条链重写** | **绿** | **红** |
+//!
+//! ⚠️ **锚只有在真的离开这台机器之后才算数**：日志与锚躺在同一个目录、同一个账号
+//! 就能改，那么能截断日志的人同样能截断锚 —— 那时它只是"多了一份副本"。
+//! 因此交付时要让锚随交付清单走（这条边界有判据钉着，也写在 G-79 里）。
 
 use std::path::{Path, PathBuf};
 
@@ -60,11 +76,14 @@ use draftlink_model::{LogicalClock, Timeline};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::chain::{ChainedLog, ChainedRecord, LogError};
+use crate::chain::{AnchorLog, ChainedLog, ChainedRecord, ExternalAnchor, LogError};
 use crate::projector::{Projection, ProjectionStamp};
 
 /// 冻结日志的文件后缀（与 `.dlproj` 同目录并列，便于一起备份/交付）。
 pub const FREEZE_LOG_SUFFIX: &str = ".freeze.ndjson";
+
+/// **外部锚日志**（与冻结点日志同目录并列；路径推导在调用点，只有一处）。
+pub type FreezeAnchorLog = AnchorLog;
 
 /// 记录格式版本（本模块能读的版本）。
 pub const FREEZE_FORMAT_VERSION: u32 = 1;
@@ -125,6 +144,47 @@ pub enum FreezeError {
         found: u32,
         /// 本 crate 支持的版本。
         supported: u32,
+    },
+
+    /// **外部锚**发现末尾截断（G-79）。
+    #[error(
+        "外部锚（发布目标：{published_to}）显示第 {anchored_id} 条冻结点已经发布过，而冻结日志里只有 {present} 条 —— **末尾被截断**"
+    )]
+    TruncatedTail {
+        /// 锚声明的冻结点编号。
+        anchored_id: u64,
+        /// 日志里实际有多少条。
+        present: u64,
+        /// 锚的发布目标。
+        published_to: String,
+    },
+
+    /// 与外部锚不一致（历史被重写）。
+    #[error(
+        "第 {record_id} 条冻结记录的指纹与外部锚不一致：锚里是 {expected}，日志里是 {found} —— 历史被重写"
+    )]
+    AnchorMismatch {
+        /// 被锚的冻结点编号。
+        record_id: u64,
+        /// 锚里的指纹。
+        expected: String,
+        /// 日志里的指纹。
+        found: String,
+    },
+
+    /// 空日志没有可锚的东西。
+    #[error("冻结日志是空的：没有可发布成外部锚的记录")]
+    NothingToAnchor,
+
+    /// 锚必须写清发布目标。
+    #[error("外部锚必须写清发布目标：空的 published_to 等于没有发布")]
+    EmptyAnchorTarget,
+
+    /// 锚自己不自洽。
+    #[error("外部锚自身不合法：{detail}")]
+    MalformedAnchor {
+        /// 哪里不合法。
+        detail: String,
     },
 
     /// 投影器自称的内容哈希与它自己的字节算出来的不一致。
@@ -188,6 +248,27 @@ impl From<LogError> for FreezeError {
             LogError::UnsupportedFormat { found, supported } => {
                 Self::UnsupportedFormat { found, supported }
             }
+            LogError::TruncatedTail {
+                anchored_id,
+                present,
+                published_to,
+            } => Self::TruncatedTail {
+                anchored_id,
+                present,
+                published_to,
+            },
+            LogError::AnchorMismatch {
+                record_id,
+                expected,
+                found,
+            } => Self::AnchorMismatch {
+                record_id,
+                expected,
+                found,
+            },
+            LogError::NothingToAnchor => Self::NothingToAnchor,
+            LogError::EmptyAnchorTarget => Self::EmptyAnchorTarget,
+            LogError::MalformedAnchor { detail } => Self::MalformedAnchor { detail },
             LogError::Io { path, source } => Self::Io { path, source },
             LogError::Serialize { detail } => Self::Serialize { detail },
         }
@@ -376,6 +457,36 @@ impl FreezeLog {
     /// 见 [`FreezeError`] 的链类变体。
     pub fn verify(&self) -> Result<(), FreezeError> {
         self.0.verify().map_err(FreezeError::from)
+    }
+
+    /// **把最新一条冻结点发布成外部锚**（G-79）：追加进 [`FreezeAnchorLog`]（只增）。
+    ///
+    /// 发布**不改变**冻结点日志的任何一个字节 —— 锚是"关于日志的声明"，住在日志外面。
+    ///
+    /// # Errors
+    /// - [`FreezeError::NothingToAnchor`]：还没有任何冻结点；
+    /// - [`FreezeError::EmptyAnchorTarget`]：发布目标为空；
+    /// - [`FreezeError::Io`] / [`FreezeError::Serialize`]。
+    pub fn publish_anchor(
+        &self,
+        anchors: &mut FreezeAnchorLog,
+        published_to: impl Into<String>,
+    ) -> Result<ExternalAnchor, FreezeError> {
+        anchors
+            .publish(&self.0, published_to)
+            .map_err(FreezeError::from)
+    }
+
+    /// **用别处拿到的锚集合校验本日志**：这一关才查得出"末尾截断"与"整链重写"
+    /// （链校验对这两件事是瞎的，见模块文档的诚实边界）。
+    ///
+    /// # Errors
+    /// - [`FreezeError::TruncatedTail`]：锚提到了日志里不存在的冻结点；
+    /// - [`FreezeError::AnchorMismatch`]：同编号的指纹与锚不同；
+    /// - [`FreezeError::MalformedAnchor`]：锚自己不自洽；
+    /// - 以及 [`Self::verify`] 的全部错误。
+    pub fn verify_against(&self, anchors: &[ExternalAnchor]) -> Result<(), FreezeError> {
+        self.0.verify_against(anchors).map_err(FreezeError::from)
     }
 
     /// 追加一条（**只增**）：先落盘、再进内存；落盘失败时内存也不变。

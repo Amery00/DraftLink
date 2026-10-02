@@ -18,13 +18,31 @@
 //! # 诚实边界
 //!
 //! sha256 链能发现"改过"，但**查不出"末尾截断"**（前缀本身就是合法链），
-//! 也挡不住"整条链重写"（有写权限的人可以重做一遍）—— 真正的防篡改要**外部锚**
-//! （发布记录 / 对方副本 / 签名），登记在 `known-gaps.md` 的 **G-79**。
+//! 也挡不住"整条链重写"（有写权限的人可以重做一遍）。
+//!
+//! # 外部锚（G-79 的那一半）
+//!
+//! 补上上面那两个洞的办法只有一个：把"第 N 条的指纹是什么"**发布到日志之外**
+//! （[`ExternalAnchor`]）—— 交付清单、对方手里的副本、签名。之后
+//! [`ChainedLog::verify_against`] 拿**别处拿到的**锚集合来对：
+//!
+//! | 现场 | 链校验 | 锚校验 |
+//! |---|---|---|
+//! | 改了一条记录的内容 | 红（指纹） | 红 |
+//! | 删掉末尾 N 条 | **绿**（前缀是合法链） | **红**（锚说第 N 条存在过） |
+//! | 从头重写整条链 | **绿**（自洽） | **红**（第 N 条的指纹变了） |
+//!
+//! **锚本身也是只追加链式日志**（[`AnchorLog`]）：删掉一个锚同样是"有人动了文件"，
+//! 因此它享受同一套机制，而不是"一个谁都能改的 JSON 数组"。
+//!
+//! ⚠️ **锚只有在真的离开这台机器之后才算数**：如果日志和锚躺在同一个目录里、
+//! 用同一个账号就能改，那么能截断日志的人同样能截断锚 —— 那时它只是"多了一份副本"。
+//! 这个边界写在 `known-gaps.md` 的 **G-79** 与模块文档里，不靠读者自己想到。
 
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -84,6 +102,47 @@ pub enum LogError {
         found: u32,
         /// 本 crate 支持的版本。
         supported: u32,
+    },
+
+    /// **外部锚**说第 N 条已经发布过，而这份日志里没有这一条 ⇒ **末尾被截断**。
+    #[error(
+        "外部锚（发布目标：{published_to}）显示第 {anchored_id} 条已经发布过，而日志里只有 {present} 条 —— **末尾被截断**（链校验看不见这件事：前缀本身就是一条合法链）"
+    )]
+    TruncatedTail {
+        /// 锚声明的记录编号。
+        anchored_id: u64,
+        /// 日志里实际有多少条。
+        present: u64,
+        /// 锚的发布目标（人可读）。
+        published_to: String,
+    },
+
+    /// 锚里的指纹与日志里同编号记录的指纹不同 ⇒ 历史被重写。
+    #[error(
+        "第 {record_id} 条的指纹与外部锚不一致：锚里是 {expected}，日志里是 {found} —— 历史被重写（链自洽也没用，锚在日志之外）"
+    )]
+    AnchorMismatch {
+        /// 被锚的记录编号。
+        record_id: u64,
+        /// 锚里的指纹。
+        expected: String,
+        /// 日志里的指纹。
+        found: String,
+    },
+
+    /// 空日志没有可锚的东西。
+    #[error("日志是空的：没有任何记录可以发布成外部锚")]
+    NothingToAnchor,
+
+    /// 锚必须写清"发布到哪儿"。
+    #[error("外部锚必须写清发布目标：空的 published_to 等于没有发布（那样它挡不住本机改写者）")]
+    EmptyAnchorTarget,
+
+    /// 锚自己不自洽。
+    #[error("外部锚自身不合法：{detail}")]
+    MalformedAnchor {
+        /// 哪里不合法。
+        detail: String,
     },
 
     /// 读写失败。
@@ -160,6 +219,143 @@ pub trait ChainedRecord: Clone + Serialize + DeserializeOwned {
             });
         }
         Ok(())
+    }
+}
+
+/// 外部锚日志的格式版本。
+pub const ANCHOR_FORMAT_VERSION: u32 = 1;
+
+/// **外部锚**：把"日志里第 `record_id` 条的指纹是 `record_hash`"发布到日志之外。
+///
+/// 它是一份**声明**，不是一份证明：谁发布的、发布到哪儿由 `published_to` 如实记着，
+/// 本模块**不解释也不校验**那个目标存在（"对方手里有没有这份副本"不是本模块能回答的）。
+/// 锚的价值全部来自"它在别处还有一份" —— 见模块文档的诚实边界。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAnchor {
+    /// 格式版本。
+    pub format_version: u32,
+    /// 锚自己的编号（1-based，只增）。
+    pub anchor_id: u64,
+    /// 锚链：上一条锚的指纹（第一条为 `None`）。
+    pub previous_hash: Option<String>,
+    /// 锚自己的指纹（**除它以外全部字段**的 sha256，含被锚的指纹与发布目标）。
+    pub anchor_hash: String,
+    /// 被锚记录的编号（**日志内**的编号，从 1 开始）。
+    ///
+    /// 名字带 `anchored_` 前缀是刻意的：本结构自己的编号由 [`ChainedRecord::record_id`]
+    /// 给出（它是**锚日志里**的编号）。两个编号都叫 `record_id` 会让调用方读错，
+    /// 而 `clippy::misnamed_getters` 也会（正确地）把这件事指出来。
+    pub anchored_record_id: u64,
+    /// 被锚记录的指纹。
+    pub anchored_record_hash: String,
+    /// 这次发布的目标（人可读，例如交付清单 / 那份草稿；本模块不解释它）。
+    pub published_to: String,
+}
+
+impl ExternalAnchor {
+    /// 锚自己是否自洽（编号 ≥ 1、指纹非空、发布目标非空）。
+    ///
+    /// 为什么空目标要拒绝：一个"发布到 `""`"的锚**看起来**像防篡改措施，
+    /// 实际什么都没发布 —— 而它会在校验里**通过**（因为日志确实没被改）。
+    /// 这种"看起来在工作的保护"比没有保护更糟，所以它必须是显式错误。
+    ///
+    /// # Errors
+    /// [`LogError::MalformedAnchor`]。
+    pub fn check_well_formed(&self) -> Result<(), LogError> {
+        let bad = |detail: &str| {
+            Err(LogError::MalformedAnchor {
+                detail: detail.to_string(),
+            })
+        };
+        if self.anchor_id == 0 {
+            return bad("锚编号为 0（锚从 1 开始）");
+        }
+        if self.anchored_record_id == 0 {
+            return bad("被锚的记录编号为 0（日志编号从 1 开始）");
+        }
+        if self.anchored_record_hash.trim().is_empty() {
+            return bad("被锚记录的指纹是空的");
+        }
+        if self.published_to.trim().is_empty() {
+            return bad("发布目标是空的（空的 published_to 等于没有发布）");
+        }
+        Ok(())
+    }
+}
+
+impl ChainedRecord for ExternalAnchor {
+    const SUPPORTED_FORMAT_VERSION: u32 = ANCHOR_FORMAT_VERSION;
+
+    fn format_version(&self) -> u32 {
+        self.format_version
+    }
+
+    fn record_id(&self) -> u64 {
+        self.anchor_id
+    }
+
+    fn previous_hash(&self) -> Option<&str> {
+        self.previous_hash.as_deref()
+    }
+
+    fn stored_hash(&self) -> &str {
+        &self.anchor_hash
+    }
+
+    fn with_hash_cleared(&self) -> Self {
+        let mut bare = self.clone();
+        bare.anchor_hash = String::new();
+        bare
+    }
+
+    fn set_hash(&mut self, hash: String) {
+        self.anchor_hash = hash;
+    }
+}
+
+/// 外部锚日志（**它自己**也是只追加链式日志）。
+///
+/// 为什么不让锚住在一个普通 JSON 数组里：那样"删掉最后一个锚"是**静默**的
+/// —— 而删掉锚正是"让截断重新变得不可见"的那一步。锚日志因此享受同一套机制。
+pub type AnchorLog = ChainedLog<ExternalAnchor>;
+
+impl ChainedLog<ExternalAnchor> {
+    /// 把 `source` 的**最新一条**发布成锚，并追加进本锚日志（只增）。
+    ///
+    /// 为什么锚"最新一条"而不是任意一条：调用点（导出流程）想说的是
+    /// "我刚刚交付的那份东西对应日志里的第 N 条" —— 那永远是当时的最新一条。
+    ///
+    /// # Errors
+    /// - [`LogError::NothingToAnchor`]：`source` 是空的（**不许凭空造锚**）；
+    /// - [`LogError::EmptyAnchorTarget`]：发布目标为空；
+    /// - [`LogError::Io`] / [`LogError::Serialize`]：落盘或序列化失败。
+    pub fn publish<T: ChainedRecord>(
+        &mut self,
+        source: &ChainedLog<T>,
+        published_to: impl Into<String>,
+    ) -> Result<ExternalAnchor, LogError> {
+        let published_to = published_to.into();
+        if published_to.trim().is_empty() {
+            return Err(LogError::EmptyAnchorTarget);
+        }
+        let latest = source.latest().ok_or(LogError::NothingToAnchor)?;
+        let record_id = latest.record_id();
+        let record_hash = latest.stored_hash().to_string();
+        self.append(|next_id, previous_hash| {
+            let mut anchor = ExternalAnchor {
+                format_version: ANCHOR_FORMAT_VERSION,
+                anchor_id: next_id,
+                previous_hash,
+                anchor_hash: String::new(),
+                anchored_record_id: record_id,
+                anchored_record_hash: record_hash.clone(),
+                published_to: published_to.clone(),
+            };
+            // **写盘之前**封好指纹：盘上的每一个锚都必须能自证。
+            let hash = anchor.compute_hash()?;
+            anchor.set_hash(hash);
+            Ok(anchor)
+        })
     }
 }
 
@@ -276,6 +472,45 @@ impl<T: ChainedRecord> ChainedLog<T> {
                 });
             }
             expected_previous = Some(record.stored_hash().to_string());
+        }
+        Ok(())
+    }
+
+    /// **用别处拿到的锚集合校验本日志**（G-79：这一关才查得出"末尾截断"与"整链重写"）。
+    ///
+    /// 顺序是刻意的：先跑 [`Self::verify`]（记录指纹 / 链 / 编号），再逐条对锚 ——
+    /// 两关查的是**不同**的东西，且第二关无法替代第一关
+    /// （一条被改过的记录配上"改过之后重新发布的锚"照样对得上，但它已经断链了）。
+    /// 因此这个函数**不假设**调用方记得先跑 `verify`。
+    ///
+    /// 锚集合的**来源**是安全性的全部：[`ExternalAnchor`] 只有在"从别处拿到"时才有意义。
+    /// 从同一个目录读回来也能跑（判据就这么做），但那只能证明"两份文件互相对得上"，
+    /// 证明不了"没人改过它们"。
+    ///
+    /// # Errors
+    /// - [`LogError::MalformedAnchor`]：锚自己不自洽；
+    /// - [`LogError::TruncatedTail`]：锚提到了本日志里不存在的编号；
+    /// - [`LogError::AnchorMismatch`]：同编号的指纹与锚不同；
+    /// - 以及 [`Self::verify`] 的全部错误。
+    pub fn verify_against(&self, anchors: &[ExternalAnchor]) -> Result<(), LogError> {
+        self.verify()?;
+        let present = u64::try_from(self.records.len()).unwrap_or(u64::MAX);
+        for anchor in anchors {
+            anchor.check_well_formed()?;
+            let Some(record) = self.get(anchor.anchored_record_id) else {
+                return Err(LogError::TruncatedTail {
+                    anchored_id: anchor.anchored_record_id,
+                    present,
+                    published_to: anchor.published_to.clone(),
+                });
+            };
+            if record.stored_hash() != anchor.anchored_record_hash {
+                return Err(LogError::AnchorMismatch {
+                    record_id: anchor.anchored_record_id,
+                    expected: anchor.anchored_record_hash.clone(),
+                    found: record.stored_hash().to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -525,12 +760,25 @@ mod tests {
         records
     }
 
-    fn bytes_of(records: &[Toy]) -> Vec<u8> {
+    fn bytes_of<T: ChainedRecord>(records: &[T]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for record in records {
-            bytes.extend_from_slice(&ChainedLog::<Toy>::encode_record(record).expect("编码"));
+            bytes.extend_from_slice(&ChainedLog::<T>::encode_record(record).expect("编码"));
         }
         bytes
+    }
+
+    /// 按给定载荷造一条链（载荷可控 ⇒ 判据能独立算出期望值）。
+    fn chain_of(payloads: &[String]) -> Vec<Toy> {
+        let mut records = Vec::new();
+        let mut previous: Option<String> = None;
+        for (position, payload) in payloads.iter().enumerate() {
+            let id = u64::try_from(position + 1).unwrap_or(1);
+            let next = Toy::seal(id, payload, previous.clone());
+            previous = Some(next.record_hash.clone());
+            records.push(next);
+        }
+        records
     }
 
     /// 追加、重开、校验：链是自洽的，而且**只增**。
@@ -629,5 +877,232 @@ mod tests {
             .expect("前缀必须能装载");
         assert_eq!(truncated.len(), 1);
         truncated.verify().expect("前缀自洽");
+    }
+
+    // --- 外部锚（G-79 的那一半）--------------------------------------------
+
+    /// **锚查得出末尾截断**（链校验查不出：前缀本身就是一条合法链）。
+    #[test]
+    fn an_anchor_detects_a_truncated_tail_the_chain_alone_cannot_see() {
+        let good = chain(3);
+        let mut log = ChainedLog::<Toy>::in_memory();
+        log.load(&bytes_of(&good)).expect("装载");
+        let mut anchors = AnchorLog::in_memory();
+        let anchor = anchors.publish(&log, "交付清单-1").expect("发布");
+        assert_eq!(anchor.anchored_record_id, 3, "锚的是**最新**一条");
+        assert_eq!(
+            anchor.anchored_record_hash, good[2].record_hash,
+            "锚里的指纹原样取自记录"
+        );
+        let anchors_vec = anchors.records().to_vec();
+
+        // 截掉末尾两条 ⇒ 只剩第 1 条。
+        let mut truncated = ChainedLog::<Toy>::in_memory();
+        truncated.load(&bytes_of(&good[..1])).expect("前缀是合法链");
+        truncated
+            .verify()
+            .expect("链校验对截断是瞎的（这条边界被刻意钉住，不是漏了）");
+        let err = truncated
+            .verify_against(&anchors_vec)
+            .expect_err("锚必须发现截断");
+        assert!(
+            matches!(
+                err,
+                LogError::TruncatedTail {
+                    anchored_id: 3,
+                    present: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // 边界另一侧：没有锚的时候，前缀照样"通过" —— 防篡改声明来自锚，不来自链。
+        truncated
+            .verify_against(&[])
+            .expect("没有锚就没有防篡改声明");
+    }
+
+    /// **锚查得出整链重写**（重写后的链自洽，但锚在日志之外）。
+    #[test]
+    fn an_anchor_detects_a_whole_chain_rewrite() {
+        let good = chain(3);
+        let mut log = ChainedLog::<Toy>::in_memory();
+        log.load(&bytes_of(&good)).expect("装载");
+        let mut anchors = AnchorLog::in_memory();
+        anchors.publish(&log, "对方副本").expect("发布");
+        let anchors_vec = anchors.records().to_vec();
+        log.verify_against(&anchors_vec).expect("原样必须通过");
+
+        // 从头重做一遍历史：改第 1 条的载荷，并把整条链**重新封好**（因此链自洽）。
+        let mut rewritten = good.clone();
+        rewritten[0].payload = "改过".to_string();
+        let mut previous: Option<String> = None;
+        for (position, record) in rewritten.iter_mut().enumerate() {
+            record.previous_hash = previous.clone();
+            let hash = record.compute_hash().expect("重算指纹");
+            record.set_hash(hash);
+            previous = Some(record.stored_hash().to_string());
+            assert_eq!(
+                record.record_id,
+                u64::try_from(position + 1).unwrap_or(1),
+                "夹具自检：编号没动"
+            );
+        }
+        let mut rewritten_log = ChainedLog::<Toy>::in_memory();
+        rewritten_log
+            .load(&bytes_of(&rewritten))
+            .expect("重写后的链自洽");
+        rewritten_log.verify().expect("链校验对整链重写也是瞎的");
+        let err = rewritten_log
+            .verify_against(&anchors_vec)
+            .expect_err("锚必须发现重写");
+        assert!(
+            matches!(err, LogError::AnchorMismatch { record_id: 3, .. }),
+            "{err:?}"
+        );
+        // 而"改过的那一条"自己的指纹确实变了 —— 期望值独立算一遍。
+        assert_ne!(rewritten[0].record_hash, good[0].record_hash);
+    }
+
+    /// 锚自己不自洽时必须**报错**，而不是被静默跳过（"看起来在工作的保护"最危险）。
+    #[test]
+    fn a_malformed_anchor_is_refused_not_skipped() {
+        let good = chain(2);
+        let mut log = ChainedLog::<Toy>::in_memory();
+        log.load(&bytes_of(&good)).expect("装载");
+        let mut anchors = AnchorLog::in_memory();
+        let anchor = anchors.publish(&log, "交付清单").expect("发布");
+
+        let broken = |mutate: fn(&mut ExternalAnchor)| {
+            let mut bad = anchor.clone();
+            mutate(&mut bad);
+            let err = log.verify_against(&[bad]).expect_err("不合法必须报错");
+            assert!(matches!(err, LogError::MalformedAnchor { .. }), "{err:?}");
+        };
+        broken(|a| a.anchor_id = 0);
+        broken(|a| a.anchored_record_id = 0);
+        broken(|a| a.anchored_record_hash = "   ".to_string());
+        broken(|a| a.published_to = String::new());
+    }
+
+    /// 锚日志自己也是**只追加链式日志**（删掉一个锚同样是"有人动了文件"）；
+    /// 空日志不许造锚，空目标不许发布。
+    #[test]
+    fn the_anchor_log_is_itself_append_only_and_chained() {
+        let first = chain(1);
+        let mut log = ChainedLog::<Toy>::in_memory();
+        log.load(&bytes_of(&first)).expect("装载");
+        assert!(
+            matches!(
+                AnchorLog::in_memory().publish(&log, ""),
+                Err(LogError::EmptyAnchorTarget)
+            ),
+            "空目标必须拒绝（否则它看起来像防篡改措施）"
+        );
+        assert!(
+            matches!(
+                AnchorLog::in_memory().publish(&ChainedLog::<Toy>::in_memory(), "清单"),
+                Err(LogError::NothingToAnchor)
+            ),
+            "空日志没有可锚的东西"
+        );
+
+        let mut anchors = AnchorLog::in_memory();
+        let a1 = anchors.publish(&log, "清单").expect("第一条");
+        assert_eq!(a1.anchor_id, 1);
+        assert_eq!(a1.previous_hash, None);
+        let second = chain(2);
+        let mut log2 = ChainedLog::<Toy>::in_memory();
+        log2.load(&bytes_of(&second)).expect("装载");
+        let a2 = anchors.publish(&log2, "清单").expect("第二条");
+        assert_eq!(a2.anchor_id, 2);
+        assert_eq!(a2.previous_hash.as_deref(), Some(a1.anchor_hash.as_str()));
+        assert_eq!(a2.anchored_record_id, 2);
+        anchors.verify().expect("锚链自洽");
+        // 往返：字节 → 锚日志，逐条相同。
+        let mut reloaded = AnchorLog::in_memory();
+        reloaded.load(&bytes_of(anchors.records())).expect("装载锚");
+        assert_eq!(reloaded.records(), anchors.records());
+        // 改一个锚 ⇒ 拒绝打开（同一套三道关）。
+        let mut tampered = anchors.records().to_vec();
+        tampered[0].published_to = "别的地方".to_string();
+        let err = AnchorLog::in_memory()
+            .load(&bytes_of(&tampered))
+            .expect_err("改锚必须失败");
+        assert!(
+            matches!(err, LogError::RecordHashMismatch { index: 1, .. }),
+            "{err:?}"
+        );
+    }
+
+    /// **L2 属性**：锚的**完整性**（没改动必须通过）与**必要性**（链查不出的两种改写，
+    /// 锚必须查得出）—— 任意载荷、任意截断长度、任意被改的那一条。
+    mod anchor_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn anchors_catch_exactly_what_the_chain_alone_cannot(
+                payloads in prop::collection::vec("[a-z]{1,6}", 2..6),
+                mutation in 0usize..3,
+                pick in 0usize..8,
+            ) {
+                let good = chain_of(&payloads);
+                let count = good.len();
+                let mut log = ChainedLog::<Toy>::in_memory();
+                log.load(&bytes_of(&good)).expect("装载");
+                let mut anchors = AnchorLog::in_memory();
+                anchors.publish(&log, "交付清单").expect("发布");
+                let anchors_vec = anchors.records().to_vec();
+
+                match mutation {
+                    // ① 原样 ⇒ 通过（锚不许把好日志判红）。
+                    0 => {
+                        log.verify_against(&anchors_vec).expect("原样必须通过");
+                    }
+                    // ② 末尾截断 1..=n-1 条 ⇒ 链绿、锚红。
+                    1 => {
+                        let cut = 1 + (pick % (count - 1));
+                        let kept = count - cut;
+                        let mut truncated = ChainedLog::<Toy>::in_memory();
+                        truncated
+                            .load(&bytes_of(&good[..kept]))
+                            .expect("前缀是合法链");
+                        truncated.verify().expect("链对截断是瞎的（这条边界是钉住的）");
+                        let err = truncated
+                            .verify_against(&anchors_vec)
+                            .expect_err("锚必须红");
+                        prop_assert!(
+                            matches!(err, LogError::TruncatedTail { anchored_id, present, .. }
+                                if anchored_id == u64::try_from(count).unwrap_or(0)
+                                    && present == u64::try_from(kept).unwrap_or(0)),
+                            "{err:?}"
+                        );
+                    }
+                    // ③ 改任意一条并**把整条链重新封好** ⇒ 链绿、锚红。
+                    _ => {
+                        let victim = pick % count;
+                        let mut rewritten = good.clone();
+                        rewritten[victim].payload = format!("{}-改", rewritten[victim].payload);
+                        let mut previous: Option<String> = None;
+                        for record in rewritten.iter_mut() {
+                            record.previous_hash = previous.clone();
+                            let hash = record.compute_hash().expect("重算指纹");
+                            record.set_hash(hash);
+                            previous = Some(record.stored_hash().to_string());
+                        }
+                        let mut rewritten_log = ChainedLog::<Toy>::in_memory();
+                        rewritten_log.load(&bytes_of(&rewritten)).expect("重写后自洽");
+                        rewritten_log.verify().expect("链对整链重写也是瞎的");
+                        let err = rewritten_log
+                            .verify_against(&anchors_vec)
+                            .expect_err("锚必须红");
+                        prop_assert!(matches!(err, LogError::AnchorMismatch { .. }), "{err:?}");
+                    }
+                }
+            }
+        }
     }
 }
