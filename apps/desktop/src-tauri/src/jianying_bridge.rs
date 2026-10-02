@@ -18,12 +18,24 @@
 //! 3. **提示与版本戳必须回流**：`notices`（阶段 0 的 schema 占位、降级投影…）与
 //!    `stamp`（四个版本号 + 内容哈希）是用户判断"这份草稿能不能用/是不是同一份"的
 //!    唯一依据。外壳把它们原样交出去，不做任何筛选。
+//!
+//! # 第四个（WS2-05 / B4-IT14）：**权限**
+//!
+//! 矩阵里「冻结/投影」这一列**只有主持人有**，而导出是**唯一不是 op 的那一列**
+//! （它不改时间线，因此没有 op 载荷）。因此 [`export_draft_and_freeze`] 把身份做成
+//! **必填参数**（`&Access`）：
+//!
+//! - 调用方必须说出"谁在导" —— 忘了就**编译不过**（不是"忘了就少一道检查"）；
+//! - 唯一的判断点是 [`Access::adjudicate_capability`]（矩阵只有一份真相）；
+//! - 裁决跑在**动任何东西之前** ⇒ 被拒时盘上不会多一个字节（草稿/冻结点/配对/锚都没有）。
+//!   这条有判据，因为"写到一半才发现没权限"会留下**假交付凭证**。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use draftlink_jianying::PairingTrace;
 use draftlink_model::Timeline;
+use draftlink_sync::governance::{Access, Capability, Verdict};
 
 use crate::json::Json;
 
@@ -100,6 +112,15 @@ pub enum ExportError {
         path: String,
         /// 底层错误。
         message: String,
+    },
+    /// **权限拒绝**（WS2-05 五角色矩阵的「冻结/投影」一列：只有主持人能做）。
+    ///
+    /// 它与 [`Self::Projection`] 分开是刻意的：投影被拒是"这份内容/这个版本不行"，
+    /// 权限被拒是"**你**不行"（换个人来做就行）。前端给的话术完全不同。
+    #[error("权限拒绝：{reason}")]
+    PermissionRefused {
+        /// 面向用户的中文理由（来自 `governance::Access::adjudicate_capability`）。
+        reason: String,
     },
 }
 
@@ -263,11 +284,20 @@ pub fn export_draft(
     timeline: &Timeline,
     draft_dir: &Path,
     request: &ProjectionRequest,
+    access: &Access,
 ) -> Result<ExportOutcome, ExportError> {
-    export_draft_and_freeze(timeline, draft_dir, request, None)
+    export_draft_and_freeze(timeline, draft_dir, request, None, access)
 }
 
 /// 投影 + 原子写 + **（可选）记一笔冻结点**（WS4-01）。
+///
+/// # 权限（WS2-05 的「冻结/投影」一列）
+///
+/// `access` 是**必填参数**，不是环境状态：导出是矩阵里**唯一不是 op** 的那一列，
+/// 而"没人按矩阵裁"正是 G-86 的原始形态。把它做成参数有两个后果，都是想要的：
+/// ① 调用方**必须**为这次导出说出"谁在导"（忘了就编译不过）；
+/// ② 唯一的出口是 [`Access::adjudicate_capability`]，没有第二个判断点。
+/// 裁决在**做任何事之前**跑：被拒时**盘上不会多一个字节**（草稿、冻结点、配对、锚都没有）。
 ///
 /// # 记账的两个纪律
 ///
@@ -278,7 +308,8 @@ pub fn export_draft(
 ///    [`ExportOutcome::freeze_error`] 里，由调用方提示"草稿写出去了，但没记上冻结点"。
 ///
 /// # Errors
-/// 见 [`ExportError`]（投影被拒 / 目录不可用 / 写盘失败）。**记账失败不在这里报**。
+/// 见 [`ExportError`]（**权限被拒** / 投影被拒 / 目录不可用 / 写盘失败）。
+/// **记账失败不在这里报**。
 ///
 /// # 为什么投影的是"合成视图"而不是"已确认状态"
 ///
@@ -294,7 +325,14 @@ pub fn export_draft_and_freeze(
     draft_dir: &Path,
     request: &ProjectionRequest,
     freeze: Option<&FreezeRequest>,
+    access: &Access,
 ) -> Result<ExportOutcome, ExportError> {
+    // ---- 权限闸门（WS2-05）：**在动任何东西之前** ----
+    if let Verdict::Refused { reason } = access.adjudicate_capability(Capability::FreezeAndProject)
+    {
+        return Err(ExportError::PermissionRefused { reason });
+    }
+
     if !draft_dir.is_dir() {
         return Err(ExportError::DraftDir {
             path: draft_dir.display().to_string(),
@@ -904,6 +942,15 @@ pub fn probe_env() -> Option<draftlink_jianying::JianyingEnv> {
 mod tests {
     use super::*;
     use draftlink_model::{Anchor, DeletePolicy, InsertClipOp, Operation, Rational, TimelineStore};
+    use draftlink_sync::governance::GovernanceRole;
+
+    /// 判据里的默认身份：**主持人**（矩阵里唯一能做「冻结/投影」的角色）。
+    ///
+    /// 既有判据验的是"投影写出来的字节对不对"，与角色无关 ⇒ 它们统一用主持人，
+    /// 权限那一层由本轮新增的三条判据专门验。
+    fn host() -> Access {
+        Access::for_role(GovernanceRole::Host)
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
@@ -974,7 +1021,7 @@ mod tests {
         let dir = temp_dir("basic");
         let request = request_for(&store.timeline);
 
-        let outcome = export_draft(&store.timeline, &dir, &request)
+        let outcome = export_draft(&store.timeline, &dir, &request, &host())
             .unwrap_or_else(|e| unreachable!("导出必须成功：{e}"));
         assert!(outcome.path.exists(), "草稿文件必须真的写出来");
         assert_eq!(
@@ -1017,10 +1064,10 @@ mod tests {
         let request = request_for(&store.timeline);
         let dir_a = temp_dir("det-a");
         let dir_b = temp_dir("det-b");
-        let first =
-            export_draft(&store.timeline, &dir_a, &request).unwrap_or_else(|e| unreachable!("{e}"));
-        let second =
-            export_draft(&store.timeline, &dir_b, &request).unwrap_or_else(|e| unreachable!("{e}"));
+        let first = export_draft(&store.timeline, &dir_a, &request, &host())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let second = export_draft(&store.timeline, &dir_b, &request, &host())
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             first.stamp.content_hash, second.stamp.content_hash,
             "同一输入的内容哈希必须相同"
@@ -1055,7 +1102,7 @@ mod tests {
             .unwrap_or_else(|| unreachable!("样例必须至少有两个片段"));
         request = request.with_asset(registered_asset, "C:/media/only-first.mp4");
 
-        let err = export_draft(&store.timeline, &dir, &request);
+        let err = export_draft(&store.timeline, &dir, &request, &host());
         let message = match err {
             Err(ExportError::Projection { detail }) => detail,
             other => unreachable!(
@@ -1081,7 +1128,7 @@ mod tests {
         let store = timeline_with_two_clips();
         let dir = temp_dir("no-dir").join("does-not-exist");
         let request = request_for(&store.timeline);
-        let err = export_draft(&store.timeline, &dir, &request);
+        let err = export_draft(&store.timeline, &dir, &request, &host());
         assert!(
             matches!(err, Err(ExportError::DraftDir { .. })),
             "目录不存在必须报 DraftDir，实际 {err:?}"
@@ -1097,7 +1144,7 @@ mod tests {
         let mut request = request_for(&store.timeline);
         request.force_unsupported_version = false;
         request.jianying_version = None;
-        let err = export_draft(&store.timeline, &dir, &request);
+        let err = export_draft(&store.timeline, &dir, &request, &host());
         let message = match err {
             Err(ExportError::Projection { detail }) => detail,
             // 探测不到版本时也可能被判为"支持"（阶段 0 的矩阵允许未知版本）。
@@ -1153,7 +1200,7 @@ mod tests {
                 request = request.with_asset(c.asset_id.clone(), "C:/media/keep.mp4");
             }
         }
-        let outcome = export_draft(&store.timeline, &dir, &request)
+        let outcome = export_draft(&store.timeline, &dir, &request, &host())
             .unwrap_or_else(|e| unreachable!("删除的片段不该让导出失败：{e}"));
         assert_eq!(outcome.segment_count, 1, "只剩一个片段");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1164,8 +1211,8 @@ mod tests {
         let store = timeline_with_two_clips();
         let dir = temp_dir("json");
         let request = request_for(&store.timeline);
-        let outcome =
-            export_draft(&store.timeline, &dir, &request).unwrap_or_else(|e| unreachable!("{e}"));
+        let outcome = export_draft(&store.timeline, &dir, &request, &host())
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let value = outcome_to_json(&outcome);
         assert!(value.get("path").and_then(Json::as_str).is_some());
         assert!(value.get("segment_count").and_then(Json::as_i64) == Some(2));
@@ -1270,8 +1317,14 @@ mod tests {
             clock: clock.clone(),
         };
 
-        let outcome = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-            .unwrap_or_else(|e| unreachable!("导出必须成功：{e}"));
+        let outcome = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        )
+        .unwrap_or_else(|e| unreachable!("导出必须成功：{e}"));
         let recorded = outcome
             .freeze
             .as_ref()
@@ -1345,11 +1398,23 @@ mod tests {
             ops_included: 2,
             clock: store.clock(),
         };
-        let first = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-            .unwrap_or_else(|e| unreachable!("第一次：{e}"));
+        let first = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        )
+        .unwrap_or_else(|e| unreachable!("第一次：{e}"));
         let before = std::fs::read(&log_path).unwrap_or_else(|e| unreachable!("读日志：{e}"));
-        let second = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-            .unwrap_or_else(|e| unreachable!("第二次：{e}"));
+        let second = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        )
+        .unwrap_or_else(|e| unreachable!("第二次：{e}"));
         let after = std::fs::read(&log_path).unwrap_or_else(|e| unreachable!("读日志：{e}"));
 
         assert_eq!(
@@ -1404,7 +1469,13 @@ mod tests {
             ops_included: 2,
             clock: store.clock(),
         };
-        let err = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze));
+        let err = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        );
         assert!(err.is_err(), "缺素材必须让导出失败");
         assert!(
             !log_path.exists(),
@@ -1442,6 +1513,7 @@ mod tests {
             &draft_dir,
             &request_for(&store.timeline),
             None,
+            &host(),
         )
         .unwrap_or_else(|e| unreachable!("没有冻结点不影响导出：{e}"));
         assert!(outcome.path.exists());
@@ -1465,9 +1537,14 @@ mod tests {
             clock: store.clock(),
         };
         for expected_id in 1..=2u64 {
-            let outcome =
-                export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-                    .unwrap_or_else(|e| unreachable!("导出：{e}"));
+            let outcome = export_draft_and_freeze(
+                &store.timeline,
+                &draft_dir,
+                &request,
+                Some(&freeze),
+                &host(),
+            )
+            .unwrap_or_else(|e| unreachable!("导出：{e}"));
             let recorded = outcome
                 .freeze
                 .as_ref()
@@ -1530,9 +1607,14 @@ mod tests {
 
         let mut last_outcome = None;
         for expected_id in 1..=2u64 {
-            let outcome =
-                export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-                    .unwrap_or_else(|e| unreachable!("导出：{e}"));
+            let outcome = export_draft_and_freeze(
+                &store.timeline,
+                &draft_dir,
+                &request,
+                Some(&freeze),
+                &host(),
+            )
+            .unwrap_or_else(|e| unreachable!("导出：{e}"));
             let recorded = outcome
                 .freeze
                 .as_ref()
@@ -1622,6 +1704,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// **矩阵的「冻结/投影」一列终于有执行点**（WS2-05 / G-86 ③）：
+    /// 只有主持人能导出，而且**被拒时盘上不会多一个字节**。
+    ///
+    /// 这条判据的牙齿在最后那四条 `assert`：权限拒绝如果发生在"写草稿之后"，
+    /// 用户会得到"没权限 + 盘上多了一份草稿"，而冻结/配对/锚可能已经记上了 ——
+    /// 那是一条**假交付凭证**，比直接报错糟得多。
+    #[test]
+    fn only_the_host_may_export_and_a_refusal_writes_nothing() {
+        let store = timeline_with_two_clips();
+        let dir = temp_dir("export-permission");
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap_or_else(|e| unreachable!("建目录：{e}"));
+        let project_path = dir.join("film.dlproj");
+        let log_path = freeze_log_path_for(&project_path);
+        let request = request_for(&store.timeline);
+        let freeze = FreezeRequest {
+            log_path: log_path.clone(),
+            ops_included: 2,
+            clock: store.clock(),
+        };
+
+        // ① 四种非主持人角色逐一被拒：理由点名角色，且**盘上什么都没有**。
+        for role in [
+            GovernanceRole::Editor,
+            GovernanceRole::Assistant,
+            GovernanceRole::EffectsArtist,
+            GovernanceRole::Viewer,
+        ] {
+            let access = Access::for_role(role);
+            let err = match export_draft_and_freeze(
+                &store.timeline,
+                &draft_dir,
+                &request,
+                Some(&freeze),
+                &access,
+            ) {
+                Ok(_) => unreachable!("{} 不该能导出", role.label_zh()),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, ExportError::PermissionRefused { .. }),
+                "必须是权限拒绝（不是投影失败）：{err:?}"
+            );
+            assert!(
+                err.to_string().contains(role.label_zh()),
+                "理由要点名角色：{err}"
+            );
+            // **记完账的那条入口也一样被挡**（否则"少传一个参数"就能绕过权限）。
+            assert!(matches!(
+                export_draft(&store.timeline, &draft_dir, &request, &access),
+                Err(ExportError::PermissionRefused { .. })
+            ));
+            assert!(
+                !draft_dir.join(DRAFT_CONTENT_FILE).exists(),
+                "被拒的导出不许写出草稿"
+            );
+            assert!(!log_path.exists(), "被拒的导出不许留下冻结点");
+            assert!(!pairing_log_path_for(&log_path).exists(), "也不许留下配对");
+            assert!(!anchor_log_path_for(&log_path).exists(), "也不许留下锚");
+        }
+
+        // ② 主持人照常导出，而且四样东西都真的落了盘。
+        let outcome = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        )
+        .unwrap_or_else(|e| unreachable!("主持人导出必须成功：{e}"));
+        assert!(outcome.path.exists());
+        assert!(outcome
+            .freeze
+            .as_ref()
+            .and_then(|recorded| recorded.anchor.as_ref())
+            .is_some());
+        assert!(log_path.exists() && pairing_log_path_for(&log_path).exists());
+
+        // ③ **演示模式连主持人都拦**，理由是"先退出演示模式"，且退出之后立刻能导。
+        let presentation =
+            draftlink_sync::governance::Presentation::open(GovernanceRole::Host, "导演甲")
+                .unwrap_or_else(|e| unreachable!("主持人可开演示模式：{e}"));
+        let demo = Access {
+            role: GovernanceRole::Host,
+            scope: draftlink_sync::governance::EditScope::unrestricted(),
+            presentation: presentation.clone(),
+        };
+        let err = match export_draft(&store.timeline, &draft_dir, &request, &demo) {
+            Ok(_) => unreachable!("演示模式下不许导出"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, ExportError::PermissionRefused { .. }),
+            "{err:?}"
+        );
+        assert!(
+            text.contains("演示模式") && text.contains("Esc"),
+            "理由要说清状态与出口：{text}"
+        );
+        let exited = Access {
+            presentation: presentation.exit(),
+            ..demo
+        };
+        export_draft(&store.timeline, &draft_dir, &request, &exited)
+            .unwrap_or_else(|e| unreachable!("退出演示模式后必须能导：{e}"));
+        println!("实况：观众导出 → {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 判据用的辅助：同一份时间线 + 请求投影出来的内容哈希。
     fn outcome_hash(timeline: &Timeline, request: &ProjectionRequest) -> String {
         let mut options = draftlink_jianying::ProjectionOptions::new(request.draft_name.clone());
@@ -1661,8 +1853,14 @@ mod tests {
             ops_included: 2,
             clock: store.clock(),
         };
-        let outcome = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-            .unwrap_or_else(|e| unreachable!("记账失败不该让导出失败：{e}"));
+        let outcome = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        )
+        .unwrap_or_else(|e| unreachable!("记账失败不该让导出失败：{e}"));
         assert!(outcome.path.exists(), "草稿必须已经落盘");
         assert!(outcome.freeze.is_none(), "没记上就不许说记上了");
         let message = outcome
@@ -1705,8 +1903,14 @@ mod tests {
             ops_included: op_count,
             clock: store.clock(),
         };
-        let outcome = export_draft_and_freeze(&store.timeline, &draft_dir, &request, Some(&freeze))
-            .unwrap_or_else(|e| unreachable!("导出：{e}"));
+        let outcome = export_draft_and_freeze(
+            &store.timeline,
+            &draft_dir,
+            &request,
+            Some(&freeze),
+            &host(),
+        )
+        .unwrap_or_else(|e| unreachable!("导出：{e}"));
         let freeze_id = outcome
             .freeze
             .as_ref()

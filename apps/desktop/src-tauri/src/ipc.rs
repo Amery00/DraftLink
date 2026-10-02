@@ -444,6 +444,10 @@ pub fn export_draft(
         &draft_dir,
         &projection,
         freeze.as_ref(),
+        // **权限来自会话身份**（WS2-05 的「冻结/投影」一列：只有主持人能做）。
+        // 为什么不从 JSON 入参读角色：那等于让前端自称身份 —— 权限判断的依据
+        // 必须是服务端/会话的事实，不是调用方的一句话。
+        shell.session().access(),
     )
     .map_err(|e| e.to_string())?;
     Ok(render(&jianying_bridge::outcome_to_json(&outcome)))

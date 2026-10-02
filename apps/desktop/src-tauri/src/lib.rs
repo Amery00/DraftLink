@@ -192,6 +192,18 @@ pub struct ShellState {
     provenance: evidence_bundle::ProvenanceLog,
 }
 
+/// 本机用户的**默认身份**：他就是这个工程的**主持人**（单机形态）。
+///
+/// 为什么不是 `Access::default()`（剪辑师）：矩阵里「冻结/投影」**只有主持人**有，
+/// 而单机形态下按导出键的人就是工程的所有者 —— 用剪辑师当默认值会让本机用户
+/// **导不出来**（而 B0 的出口判据正是"外部剪辑师剪完一条 3 分钟片子"）。
+/// 协作场景里"谁是什么角色"由身份层决定（见 `known-gaps.md` 的 G-52 / G-86），
+/// 不该由一个本地默认值来代表。
+#[must_use]
+fn local_access() -> draftlink_sync::governance::Access {
+    draftlink_sync::governance::Access::for_role(draftlink_sync::governance::GovernanceRole::Host)
+}
+
 impl ShellState {
     /// 新建外壳状态（一个空工程 + 双轨骨架），**不关联**恢复日志。
     ///
@@ -267,7 +279,8 @@ impl ShellState {
         let room_id = draftlink_model::SKELETON_ROOM.to_string();
         // 唯一与 `fresh_session` 的差别：**不** seed 骨架。
         let session =
-            ClientSession::new(room_id, actor, Project::empty("proj-skeleton", "纵切骨架"));
+            ClientSession::new(room_id, actor, Project::empty("proj-skeleton", "纵切骨架"))
+                .with_access(local_access());
         Self {
             session,
             journal: None,
@@ -299,7 +312,8 @@ impl ShellState {
             room_id.clone(),
             actor,
             Project::empty("proj-skeleton", "纵切骨架"),
-        );
+        )
+        .with_access(local_access());
         // 骨架的**唯一来源**是内核的 `skeleton_timeline`（两轨结构只定义一次）。
         // 这里把它的 **op 流**导出来，再用 `seed` 投进会话 —— 于是 `seen` 与状态一致。
         let bootstrap = draftlink_model::skeleton_timeline(&session.actor);
@@ -2460,8 +2474,13 @@ mod tests {
                 request =
                     request.with_asset(c.asset_id.clone(), format!("C:/media/{}.mp4", c.clip_id));
             }
-            let outcome = export_draft(&shell.store().timeline, &draft_dir, &request)
-                .unwrap_or_else(|e| unreachable!("导出必须成功：{e}"));
+            let outcome = export_draft(
+                &shell.store().timeline,
+                &draft_dir,
+                &request,
+                &local_access(),
+            )
+            .unwrap_or_else(|e| unreachable!("导出必须成功：{e}"));
             assert_eq!(outcome.segment_count, 3, "三个片段都必须进草稿");
             assert!(outcome.path.exists());
             assert!(!outcome.stamp.content_hash.is_empty());
@@ -2497,8 +2516,13 @@ mod tests {
         for c in reopened.store().timeline.clips.values() {
             request = request.with_asset(c.asset_id.clone(), format!("C:/media/{}.mp4", c.clip_id));
         }
-        let again = export_draft(&reopened.store().timeline, &draft_dir, &request)
-            .unwrap_or_else(|e| unreachable!("重开后导出必须成功：{e}"));
+        let again = export_draft(
+            &reopened.store().timeline,
+            &draft_dir,
+            &request,
+            &local_access(),
+        )
+        .unwrap_or_else(|e| unreachable!("重开后导出必须成功：{e}"));
         assert_eq!(again.segment_count, 3);
         let first_hash = reopened
             .store()

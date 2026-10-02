@@ -507,6 +507,40 @@ impl Access {
     pub fn adjudicate(&self, timeline: &Timeline, op: &Operation) -> Verdict {
         adjudicate(timeline, self.role, &self.scope, &self.presentation, op)
     }
+
+    /// 裁决一个**不是 op 的动作**（能力级，例如导出/投影）。
+    ///
+    /// 为什么必须单独有一个入口：矩阵里有**一列不是 op** —— **冻结/投影**是外壳的导出命令
+    /// （它不改时间线，因此没有 op 载荷；硬造一条假 op 就会让"矩阵"和"真实动作"变成两回事）。
+    /// 在调用点各写一遍 `if role != Host` 同样不行：那是**第二份**权限真相，
+    /// 而 G-86 的原始形态正是"矩阵写好了、没人按它裁"。
+    ///
+    /// 语义两条：
+    /// 1. **演示模式是全局只读**（含本地交付动作）：演示模式下连主持人也不许导出 ——
+    ///    理由是"看片时误导出一份会被当成交付"。裁决里**点名出口**（一键盘退出），
+    ///    因此"被拦住但出不去"不会发生（那是 §8 风险 18 的形态）；
+    /// 2. **角色矩阵**：矩阵里 `冻结/投影` 只有主持人有（`GovernanceRole::may`）。
+    #[must_use]
+    pub fn adjudicate_capability(&self, capability: Capability) -> Verdict {
+        if self.presentation.is_active() {
+            return Verdict::Refused {
+                reason: format!(
+                    "演示模式正在运行（全局只读，含「{}」）：先退出演示模式（Esc）再做这件事",
+                    capability.label_zh()
+                ),
+            };
+        }
+        if !self.role.may(capability) {
+            return Verdict::Refused {
+                reason: format!(
+                    "{} 没有「{}」权限（设计文档 §7 的五角色矩阵）—— 请联系主持人代做",
+                    self.role.label_zh(),
+                    capability.label_zh()
+                ),
+            };
+        }
+        Verdict::Allowed
+    }
 }
 
 /// 把拒绝变成**可见记录**（所有端用同一条规则：`rule` 固定、理由原样带上）。
@@ -1041,6 +1075,115 @@ mod tests {
             "理由要说清范围：{refused}"
         );
         assert_eq!(session.pending.len(), 1, "只有范围内那条入队");
+    }
+
+    // -----------------------------------------------------------------------
+    // 能力级裁决（矩阵里**不是 op** 的那一列：冻结/投影）
+    // -----------------------------------------------------------------------
+
+    /// **「冻结/投影」只有主持人能做**（矩阵这一列的逐格核对）。
+    #[test]
+    fn freeze_and_project_is_host_only() {
+        for role in GovernanceRole::ALL {
+            let verdict =
+                Access::for_role(role).adjudicate_capability(Capability::FreezeAndProject);
+            if role == GovernanceRole::Host {
+                assert!(verdict.is_allowed(), "主持人必须能导出");
+                continue;
+            }
+            assert!(!verdict.is_allowed(), "{} 不该能导出", role.label_zh());
+            let reason = verdict.reason().unwrap_or_default();
+            assert!(reason.contains(role.label_zh()), "理由要点名角色：{reason}");
+            assert!(reason.contains("冻结/投影"), "理由要点名能力：{reason}");
+            assert!(reason.contains("主持人"), "理由要告诉他能找谁：{reason}");
+        }
+        // 其余四列各自由自己的入口裁决，但"谁有这一列"**始终来自同一张表**：
+        // 剪辑师能编辑与批注，而**开启演示模式不行**（矩阵里那一格只有主持人有 ✅ 可开启）。
+        let editor = Access::for_role(GovernanceRole::Editor);
+        for capability in [
+            Capability::EditStructure,
+            Capability::EditProperties,
+            Capability::Comment,
+        ] {
+            assert!(
+                editor.adjudicate_capability(capability).is_allowed(),
+                "剪辑师的「{}」应当被允许",
+                capability.label_zh()
+            );
+        }
+        let open = editor.adjudicate_capability(Capability::OpenPresentation);
+        assert!(
+            !open.is_allowed(),
+            "矩阵里「开启演示模式」只有主持人有 —— 剪辑师不许自己开"
+        );
+    }
+
+    /// **演示模式连主持人的交付动作也拦**，而且理由里**点名出口**（一键盘退出）。
+    #[test]
+    fn presentation_blocks_the_hosts_delivery_actions_too() {
+        let presentation = Presentation::open(GovernanceRole::Host, "导演甲").expect("主持人可开");
+        let demo = Access {
+            role: GovernanceRole::Host,
+            scope: EditScope::unrestricted(),
+            presentation: presentation.clone(),
+        };
+        let verdict = demo.adjudicate_capability(Capability::FreezeAndProject);
+        assert!(!verdict.is_allowed(), "演示模式下连主持人也不许导出");
+        let reason = verdict.reason().unwrap_or_default();
+        assert!(reason.contains("演示模式"), "{reason}");
+        assert!(reason.contains("Esc"), "理由必须说清怎么出去：{reason}");
+        // **出口真的通**：退出之后同一次导出立刻允许（"被拦住但出不去"不会发生）。
+        let exited = Access {
+            presentation: presentation.exit(),
+            ..demo
+        };
+        assert!(exited
+            .adjudicate_capability(Capability::FreezeAndProject)
+            .is_allowed());
+    }
+
+    /// **L2 属性**：任意（角色 × 演示状态 × 五种能力）都恰好一个裁决，
+    /// 拒绝必有非空理由，且演示模式开着时**一律**拒绝。
+    mod capability_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn every_capability_gets_exactly_one_verdict(
+                role_index in 0usize..5,
+                capability_index in 0usize..5,
+                presentation_active in any::<bool>(),
+            ) {
+                let role = GovernanceRole::ALL
+                    .get(role_index)
+                    .copied()
+                    .unwrap_or(GovernanceRole::Viewer);
+                let capability = Capability::ALL
+                    .get(capability_index)
+                    .copied()
+                    .unwrap_or(Capability::Comment);
+                let presentation = if presentation_active {
+                    Presentation::open(GovernanceRole::Host, "导演")
+                        .unwrap_or_else(|_| Presentation::inactive())
+                } else {
+                    Presentation::inactive()
+                };
+                let access = Access { role, scope: EditScope::unrestricted(), presentation };
+                let verdict = access.adjudicate_capability(capability);
+
+                match &verdict {
+                    Verdict::Allowed => prop_assert!(verdict.reason().is_none()),
+                    Verdict::Refused { reason } => prop_assert!(!reason.trim().is_empty()),
+                }
+                if presentation_active {
+                    prop_assert!(!verdict.is_allowed(), "演示模式必须拦住：{:?}", capability);
+                } else {
+                    // 没有演示模式时，裁决**只**取决于矩阵那一格。
+                    prop_assert_eq!(verdict.is_allowed(), role.may(capability));
+                }
+            }
+        }
     }
 
     /// **L2 属性**：会话入口对任意（角色 × op × 演示状态）**要么入队、要么拒绝并留明细**，
