@@ -1,9 +1,14 @@
 # ============================================================================
 # DraftLink · 每日构建 / 夜间 / 每周（手册 §4.1 触发矩阵第二、三行）
 # ============================================================================
-# 每日构建：PR 全部内容（L1–L3 + 三端构建 + 生成物一致性）
+# 每日构建：PR 全部内容（L1–L3 + **服务端集成（真进程/真 TCP/落盘）** + 三端构建 + 生成物一致性）
 #           + **L4 性能基准与基线对比，劣化 > 5% 报警**
 # 夜间/每周：+ **L5 三客户端 8 小时长跑** + **L6 剪映版本矩阵回归**
+#
+# ⚠️ 「服务端集成」那一步是 **G-73** 的修法：test-l3 的 `--test 'timeline*'` 只覆盖
+#    **名字**匹配的 target，而 crates/server/tests 下 4 个 target（真进程 / 真端口 /
+#    落盘 / 崩溃恢复）此前从未在 CI 上跑过。pr-gate / nightly / release 三处都要有 ——
+#    这三处的 test-l3 是唯一能到达它们的 job。
 #
 # 🖥 L4/L6 必须真机（手册 §1.2）：用自托管 GPU Runner，至少 1 台 Windows + 1 台 macOS。
 #    标签约定：`[self-hosted, windows, gpu]` / `[self-hosted, macos, gpu]`
@@ -149,6 +154,17 @@ jobs:
           else
             cargo test --workspace --test 'timeline*' -- --nocapture
           fi
+
+      - name: 服务端集成测试（真进程 / 真 TCP / 落盘；G-73）
+        # 与 pr-gate 的同一步是**同一条判据**（见 pr-gate.yml 的详细说明）：
+        # `--test 'timeline*'` 只覆盖名字匹配的 target，而 crates/server/tests 下
+        # 4 个 target（net_persistence / server_process /
+        # repair_visibility_over_the_wire / networked_long_run）此前从未在 CI 上跑过。
+        # nightly 与 pr-gate 都要有，是因为这两处 test-l3 是**唯一**能到达这些 target 的地方，
+        # 而 nightly 的 longrun-l5 / jianying-matrix-l6 都 needs: [test-l3]。
+        # 刻意不加 `--ignored`：L5 长跑默认 1 小时（实测 3953.47s），属人和定时任务。
+        timeout-minutes: 10
+        run: cargo test -p draftlink-server --tests -- --nocapture
 
   ui-typecheck:
     name: ui-typecheck（tsc + vitest）

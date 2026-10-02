@@ -4,8 +4,12 @@
 # 触发：pull_request（含推送到已有 PR 分支）
 #
 # 门禁内容（严格对齐 §4.1「PR」行）：
-#   L1 单元 + L2 属性（限时）+ L3 时序回放 + 三端构建 + 生成物一致性校验
-#   + 文档引用一致性（G-31）
+#   L1 单元 + L2 属性（限时）+ L3 时序回放 + **服务端集成（真进程/真 TCP/落盘）**
+#   + 三端构建 + 生成物一致性校验 + 文档引用一致性（G-31）
+#
+#   ⚠️ 最后那一步（服务端集成）是 **G-73** 的修法：在此之前 `--test 'timeline*'` 只覆盖
+#   **名字**匹配的 target，而 crates/server/tests 下 4 个 target / 21 条判据
+#   （真进程、真端口、落盘、崩溃恢复）从未在 CI 上跑过 —— "门禁跑了，但只跑了三层里的一层半"。
 #
 # ⏱ 总预算 **< 15 分钟**（§4.1 时长预算）。
 #   **超时即视为流程缺陷，必须优化** —— 不是"慢"，是缺陷。
@@ -255,6 +259,28 @@ jobs:
           else
             cargo test --workspace --test 'timeline*' -- --nocapture
           fi
+
+      - name: 服务端集成测试（真进程 / 真 TCP / 落盘；G-73）
+        # 为什么要有这一步：`--test 'timeline*'` 只覆盖**名字**匹配的 target，
+        # 而 crates/server/tests 下的 net_persistence / server_process /
+        # repair_visibility_over_the_wire / networked_long_run（4 个 target、21 条判据）
+        # 从来没有在 CI 上跑过一次 —— 它们守的恰是"跨进程 / 真传输 / 落盘 / 重启重建"
+        # 这一类只有集成层能判的东西（B-41 就是"两个零件各自都对、合起来不通"）。
+        # 登记：docs/process/known-gaps.md 的 G-73。
+        #
+        # 为什么放在 test-l3 而不是 test-l1：与 L3 共用同一个 job、同一个 target 目录与
+        # 同一把 cargo-l3 缓存键 —— `--test 'timeline*'` 已经把 draftlink-server 与它的
+        # 依赖编好了，这里只多编 4 个集成测试二进制。
+        # 为什么用包级 `--tests` 而不是逐个列 `--test <name>`：列名字的写法会在新增
+        # `tests/xxx.rs` 时**静默漏跑** —— 那正是 G-73 的形态。
+        # 为什么刻意**不加** `--ignored`：networked_long_run 里那条 L5 长跑默认 1 小时
+        # （实测 3953.47s），它属于人和定时任务，不属于门禁。
+        # 为什么不用 `--workspace --tests`：那会把 L2 已经跑过的
+        # model/crdt/sync/media/jianying 集成目标再跑一遍（并多编 media/jianying），
+        # 对关闭 G-73 零收益，却直接顶到 15 分钟预算 —— 预算被击穿本身就是本文件定义的缺陷。
+        # 本机实测（debug、含编译）：整步 17.3 秒，其中真进程 2.15s / 真 TCP 长跑 4.63s。
+        timeout-minutes: 10
+        run: cargo test -p draftlink-server --tests -- --nocapture
 
   # --------------------------------------------------------------------------
   # 5) ui-typecheck：tsc --noEmit + vitest

@@ -369,6 +369,10 @@ Anchor 对象：
 ## 5. 验证状态
 
 **驱动已落地并已在 CI 的 `test-l3` job 里运行**（`cargo test --workspace --test 'timeline*'`）。
+同一个 job 里还有一步 **`cargo test -p draftlink-server --tests`**（G-73 的修法）：这一步覆盖
+`crates/server/tests` 下**另外 4 个**集成 target（真进程 / 真端口 / 落盘 / 崩溃恢复）——
+`--test 'timeline*'` 这样的**按名字**过滤只覆盖本驱动，今后新增的集成测试文件会静默漏跑，
+而"计划里跑过"与"CI 上跑过"是两件事。
 20 组用例的真实回放结果：
 
 - schema 与数据校验：20/20 通过；

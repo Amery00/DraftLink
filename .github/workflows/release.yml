@@ -221,6 +221,14 @@ jobs:
             cargo test --workspace --test 'timeline*' -- --nocapture
           fi
 
+      - name: 服务端集成测试（真进程 / 真 TCP / 落盘；G-73）
+        # 发布路径也必须跑这一步：`publish` 的"缺一不发"表声称 L1–L3 全绿，
+        # 而在此之前的 L3 定义**不包含** crates/server/tests 的 4 个集成 target
+        # （真进程 / 真端口 / 落盘 / 崩溃恢复）—— 不改这里，等于按一份未经验证的
+        # L3 定义发布。见 pr-gate.yml 的详细说明与 known-gaps.md 的 G-73。
+        timeout-minutes: 15
+        run: cargo test -p draftlink-server --tests -- --nocapture
+
   # --------------------------------------------------------------------------
   # 1.1 质量门禁：L4 性能（清单 1.1「性能不低于基线」）
   # --------------------------------------------------------------------------
@@ -652,6 +660,7 @@ jobs:
             echo "| L1 单元全绿 | l1-unit | ✅ |"
             echo "| L2 属性全绿 | l2-property | ✅ |"
             echo "| L3 时序回放全绿 | l3-timeline | ✅ |"
+            echo "| L3 服务端集成全绿（真进程 / 真 TCP / 落盘；G-73） | l3-timeline | ✅ |"
             echo "| L4 性能不低于基线 | l4-perf | ✅（无基线时该 job 输出待办，需人工确认） |"
             echo "| L5 长跑通过 | l5-longrun | ✅ |"
             echo "| L6 剪映矩阵通过 | l6-jianying | ✅ |"
