@@ -1190,6 +1190,19 @@ mod tests {
             1usize..8
         }
 
+        /// 把"任意的受害者下标"折进合法区间（**不要用 `prop_assume!` 过滤**）。
+        ///
+        /// 为什么这条小函数值得单独写：`victim in 0usize..8` 配上 `count() = 1..8` 时，
+        /// "越界 ⇒ 丢弃重来"的比例**恰好 50%**，而 proptest 的全局丢弃预算是
+        /// **固定 1024 次、不随例数增长**（`max_global_rejects`）——
+        /// 于是 `PROPTEST_CASES=1024` 时大约要丢 1024 次 ⇒ **卡在预算边界上**：
+        /// 同一份代码有时过、有时以 `Test aborted: Too many global rejects` 失败
+        /// （release.yml 用的是 4096，那里必然爆）。**随机变红的门禁比红门禁更糟** ——
+        /// 它会训练人"再跑一次"。构造输入（取模）而不是过滤输入，丢弃数就是 0。
+        fn victim_of(raw: usize, len: usize) -> usize {
+            raw % len.max(1)
+        }
+
         proptest! {
             /// ① 完好链：装载 + 校验必须通过，条数与编号都对。
             #[test]
@@ -1208,11 +1221,12 @@ mod tests {
             #[test]
             fn editing_any_field_of_any_record_is_refused(
                 len in count(),
-                victim in 0usize..8,
+                victim_raw in 0usize..8,
                 field in 0u8..5,
                 value in 1u64..1000,
             ) {
-                prop_assume!(victim < len);
+                // 取模折进区间 ⇒ **不丢弃任何输入**（见 `victim_of` 的说明与 B-76）。
+                let victim = victim_of(victim_raw, len);
                 let records = chain_of(u64::try_from(len).unwrap_or(1));
                 let mut tampered = records.clone();
                 if let Some(target) = tampered.get_mut(victim) {
@@ -1250,8 +1264,9 @@ mod tests {
             /// "把最后几条删掉"这件事**链校验查不出来**（它需要一个外部锚 —— 见 G-79）。
             /// 这条性质因此把两侧都写清楚：非末尾删除必须红，末尾截断**允许**通过。
             #[test]
-            fn dropping_or_swapping_records_is_refused(len in 2usize..8, victim in 0usize..8) {
-                prop_assume!(victim < len);
+            fn dropping_or_swapping_records_is_refused(len in 2usize..8, victim_raw in 0usize..8) {
+                // 同样取模折进区间（`len ≥ 2` ⇒ 两个分支都仍会被覆盖到）。
+                let victim = victim_of(victim_raw, len);
                 let records = chain_of(u64::try_from(len).unwrap_or(1));
 
                 // 非末尾删除 ⇒ 后面的记录编号与链都对不上 ⇒ 必须失败。

@@ -305,6 +305,21 @@ fn timed_ops(steps: &[(u8, u8, u8)]) -> Vec<Op> {
     ops
 }
 
+/// 随机脚本 + **前面固定加一条插入**。
+///
+/// 为什么需要它：`timed_ops` 对"目标还不存在"的步骤会 `continue`（不产出 op），
+/// 于是随机脚本有约 1/4 的概率**一条 op 都不产出**。旧写法用
+/// `prop_assume!(!ops.is_empty())` 把这些输入丢掉 —— 而 proptest 的全局丢弃预算是
+/// **固定 1024 次、不随例数增长**，于是 `PROPTEST_CASES=4096`（发布路径）必然
+/// `Test aborted: Too many global rejects`（见 B-76）。
+/// 加一条**插入**（kind 0 必然产出 op）之后，"脚本非空"是**构造**出来的：
+/// 丢弃数为 0，而全部随机步骤一个都没少。
+fn timed_ops_with_seed(steps: &[(u8, u8, u8)]) -> Vec<Op> {
+    let mut all: Vec<(u8, u8, u8)> = vec![(0, 0, 0)];
+    all.extend_from_slice(steps);
+    timed_ops(&all)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         // 限时：PR 门禁预算 < 15 分钟，L2 只分到其中一小段
@@ -363,8 +378,9 @@ proptest! {
     fn p10_timed_layout_is_order_independent(
         steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
     ) {
-        let ops = timed_ops(&steps);
-        prop_assume!(!ops.is_empty());
+        let ops = timed_ops_with_seed(&steps);
+        // 非空由**构造**保证（见 `timed_ops_with_seed`），不再过滤输入：B-76。
+        prop_assert!(!ops.is_empty(), "构造保证至少一条 op");
 
         let n = ops.len();
         let forward: Vec<usize> = (0..n).collect();
@@ -422,7 +438,18 @@ proptest! {
         let mut ops: Vec<Op> = Vec::new();
         let mut used: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (index, actor) in actors.iter().enumerate() {
-            let name = NAMES.get(usize::from(*actor)).copied().unwrap_or("alice");
+            // 取一个**还没被用过**的名字：先试生成器给的那个，撞名才往后挪一个位置。
+            // 于是"前两个 actor 必然不同"是**构造**出来的（撞名时 `used` 里只有 1 个，
+            // `NAMES` 有 3 个 ⇒ 挪一步必不同），不需要 `prop_assume!` 去过滤输入 ——
+            // 过滤会吃掉 proptest **固定 1024 次、不随例数增长**的全局丢弃预算（见 B-76）。
+            let mut slot = usize::from(*actor);
+            let name_at = |index: usize| -> &'static str {
+                NAMES.get(index % NAMES.len()).copied().unwrap_or("alice")
+            };
+            while used.contains(name_at(slot)) && used.len() < NAMES.len() {
+                slot = slot.saturating_add(1);
+            }
+            let name = name_at(slot);
             if !used.insert(name) {
                 continue;
             }
@@ -438,7 +465,8 @@ proptest! {
                 }),
             ));
         }
-        prop_assume!(ops.len() >= 2);
+        // 至少两个不同的 actor 由**构造**保证（上面按下标错开取名）⇒ 这里不再过滤。
+        prop_assert!(ops.len() >= 2, "构造保证至少两条并发删除");
 
         let mut fingerprints: Vec<String> = Vec::new();
         for perm in perms.iter().copied().chain(std::iter::once(0usize)) {
@@ -561,8 +589,7 @@ proptest! {
         );
         prop_assert_eq!(store.apply(&c1).status, OpStatus::Applied);
 
-        let older_lamport = newer_lamport.saturating_sub(gap).max(1);
-        prop_assume!(older_lamport < newer_lamport);
+        let older_lamport = newer_lamport - 1 - (gap % newer_lamport.saturating_sub(1).max(1));
         let write = |lamport: u64, actor: &str, value: u16| {
             envelope(
                 OpId::new(LogicalClock::new(lamport, actor, 1)),
@@ -838,8 +865,9 @@ proptest! {
         raw in prop::collection::vec((0u8..8, 0u8..6, 1u8..4), 0..8),
         probe in 0u16..40,
     ) {
-        let ops = timed_ops(&steps);
-        prop_assume!(!ops.is_empty());
+        let ops = timed_ops_with_seed(&steps);
+        // 非空由**构造**保证（见 `timed_ops_with_seed`），不再过滤输入：B-76。
+        prop_assert!(!ops.is_empty(), "构造保证至少一条 op");
         let n = ops.len();
         let store = apply_in_order(&ops, &(0..n).collect::<Vec<usize>>());
         let index = PlaybackIndex::build(&store.timeline);
@@ -879,8 +907,9 @@ proptest! {
     fn p13_every_frame_of_a_sweep_is_accounted_for(
         steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
     ) {
-        let ops = timed_ops(&steps);
-        prop_assume!(!ops.is_empty());
+        let ops = timed_ops_with_seed(&steps);
+        // 非空由**构造**保证（见 `timed_ops_with_seed`），不再过滤输入：B-76。
+        prop_assert!(!ops.is_empty(), "构造保证至少一条 op");
         let n = ops.len();
         let store = apply_in_order(&ops, &(0..n).collect::<Vec<usize>>());
         let index = PlaybackIndex::build(&store.timeline);
@@ -944,8 +973,9 @@ proptest! {
         probe in 0u16..40,
         horizon_units in 0u8..12,
     ) {
-        let ops = timed_ops(&steps);
-        prop_assume!(!ops.is_empty());
+        let ops = timed_ops_with_seed(&steps);
+        // 非空由**构造**保证（见 `timed_ops_with_seed`），不再过滤输入：B-76。
+        prop_assert!(!ops.is_empty(), "构造保证至少一条 op");
         let n = ops.len();
         let store = apply_in_order(&ops, &(0..n).collect::<Vec<usize>>());
         let index = PlaybackIndex::build(&store.timeline);
@@ -1001,8 +1031,9 @@ proptest! {
         steps in prop::collection::vec((0u8..4, 0u8..6, 0u8..12), 1..14),
         probe in 0u16..40,
     ) {
-        let ops = timed_ops(&steps);
-        prop_assume!(!ops.is_empty());
+        let ops = timed_ops_with_seed(&steps);
+        // 非空由**构造**保证（见 `timed_ops_with_seed`），不再过滤输入：B-76。
+        prop_assert!(!ops.is_empty(), "构造保证至少一条 op");
         let n = ops.len();
         let forward: Vec<usize> = (0..n).collect();
         let mut backward = forward.clone();

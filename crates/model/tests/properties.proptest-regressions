@@ -11,3 +11,4 @@ cc 6e317eab2e5b8b05bb6c514aa3f620345d56cab85a33e542c6d64f014cb4434a # shrinks to
 cc c13bdab02f8d9eabb75dd914706e1695a49614af4cf788bab38d7abce53f0846 # shrinks to steps = [Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 0 }, Insert { seq: 0, anchor: 0 }, Move { target: 0, anchor: 1 }]
 cc 919bbf9ae1127dd23e4eae58876b889034fbf881ed90300dbdc66946b470f80f # shrinks to steps = [(0, 0, 0)], raw = [(0, 0, 3), (0, 0, 2)], probe = 2
 cc 90f717eff24f2ecaa15aedb456dc2e3951ae743c51fec45fbd99757ac3e3b442 # shrinks to steps = [SetIntent { id: 0, kind: 0, at_tenths: 0 }, RemoveIntent { id: 0 }, SetIntent { id: 0, kind: 0, at_tenths: 0 }]
+cc b134ade0d4cc2abeb7852eec04999a43dc24c9a5e6a4493b25827d8d0b5b7889 # shrinks to actors = [0, 2], perms = [0]
