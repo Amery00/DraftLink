@@ -46,12 +46,15 @@ pub mod sha256;
 // 正是它被漏掉的原因）。
 #[cfg(test)]
 mod icon_tests;
-
 // 外壳接**真实 socket** 的纵切判据（G-42 后半）：三条判据真的起服务端、真的过 TCP。
 // 它判的是 `ShellState::join_room / flush / pull / reconnect` 这四条泛型于 `Transport`
 // 的方法 —— 内存骨架（`ShellCluster`）从来不经过它们。
 #[cfg(test)]
 mod networked_shell_tests;
+// 交付物写入器接缝的结构性判据（G-87）：只允许经 `authorize` 拿许可的桥提到那些公开 API。
+// 它补的是"类型挡不住"的那一半：同一文件内绕过闸门、或在别的模块里新写一处交付物写入。
+#[cfg(test)]
+mod delivery_seam_tests;
 
 /// 当前墙钟时间（Unix 毫秒）。
 ///

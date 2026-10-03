@@ -320,6 +320,48 @@ pub fn export_draft(
 /// ⚠️ 但未确认意图是"世界还没认可"的编辑。外壳应当在导出前用
 /// `sync_status().pending` 提醒用户（"还有 N 条改动未确认，导出的是你当前看到的版本"）。
 /// 这个提醒放在 UI 侧，因为它是**交互决策**，不是数据决策。
+/// **交付许可**（G-87）：写出四类交付物（草稿 / 冻结点 / 配对 / 锚）的**唯一凭据**。
+///
+/// # 为什么需要它（G-87 的形态）
+///
+/// "矩阵说只有主持人能导出"与"每个写入器都问矩阵"之间原来只有**一处接缝**：
+/// 闸门在 [`export_draft_and_freeze`] 的第一行，而 `append_freeze` / `append_anchor` /
+/// `append_pairing_link` / `write_atomically` 这些**真正动手写**的函数**不要求任何凭据** ——
+/// 于是本 crate 里任何一行新代码都能不碰闸门把交付物写出来（`crates/jianying` 自己的
+/// 测试就是"无闸门写出冻结点/配对/锚"的现成例子）。
+///
+/// 现在：那些函数都要求 `&DeliveryPermit`，而 `DeliveryPermit` 的字段**私有**、
+/// **只有 [`authorize`] 能构造**（同一 crate 的其它模块连结构体字面量都写不出来，
+/// 那是编译错误，不是约定）。
+///
+/// # 诚实边界（它挡不住什么）
+///
+/// ① **跨 crate 挡不住**：`crates/jianying` 的写入器是公开的 —— 那是刻意的分层
+///    （投影器不依赖 `draftlink-sync`，因此拿不到 `Access`，也就无法自己收口）。
+///    这一层由 `delivery_seam_tests.rs` 的**结构性判据**守：只有本文件可以提到那些 API。
+/// ② **同一文件内挡不住**"绕过 `authorize` 直接调 jianying 的原始 API" —— 同样由那条判据守。
+///
+/// 因此两条**一起**才是完整的：**类型挡同一 crate 的其它模块，文本判据挡本模块的绕过**。
+/// 两条都有判据，且都验过会红。
+#[derive(Debug)]
+pub struct DeliveryPermit {
+    /// 私有字段：它是"只有 [`authorize`] 能造"这件事的全部实现 ——
+    /// 不加这个字段，别的模块就能写 `DeliveryPermit { .. }` 把闸门绕过去。
+    _seal: (),
+}
+
+/// **交付动作的唯一闸门**：矩阵只有一份真相（[`Access::adjudicate_capability`]）。
+///
+/// 它是 `DeliveryPermit` 的**唯一**构造点 —— 因此"写出交付物"这件事在本 crate 里
+/// 必然经过矩阵裁决，而不是靠每个调用点自觉。
+fn authorize(access: &Access) -> Result<DeliveryPermit, ExportError> {
+    if let Verdict::Refused { reason } = access.adjudicate_capability(Capability::FreezeAndProject)
+    {
+        return Err(ExportError::PermissionRefused { reason });
+    }
+    Ok(DeliveryPermit { _seal: () })
+}
+
 pub fn export_draft_and_freeze(
     timeline: &Timeline,
     draft_dir: &Path,
@@ -327,11 +369,8 @@ pub fn export_draft_and_freeze(
     freeze: Option<&FreezeRequest>,
     access: &Access,
 ) -> Result<ExportOutcome, ExportError> {
-    // ---- 权限闸门（WS2-05）：**在动任何东西之前** ----
-    if let Verdict::Refused { reason } = access.adjudicate_capability(Capability::FreezeAndProject)
-    {
-        return Err(ExportError::PermissionRefused { reason });
-    }
+    // ---- 权限闸门（WS2-05）：**在动任何东西之前**，而且它是**唯一**的闸门 ----
+    let permit = authorize(access)?;
 
     if !draft_dir.is_dir() {
         return Err(ExportError::DraftDir {
@@ -382,7 +421,7 @@ pub fn export_draft_and_freeze(
     })?;
 
     let path = draft_dir.join(DRAFT_CONTENT_FILE);
-    write_atomically(&path, &bytes)?;
+    write_atomically(&permit, &path, &bytes)?;
 
     let notices = projection
         .notices
@@ -400,7 +439,7 @@ pub fn export_draft_and_freeze(
 
     // **草稿已经真的落盘了**，从这一刻起才允许记冻结点（见函数文档的两条纪律）。
     let (freeze_outcome, freeze_error) = match freeze {
-        Some(request) => match append_freeze(&projection, timeline, request, &path) {
+        Some(request) => match append_freeze(&permit, &projection, timeline, request, &path) {
             Ok(recorded) => (Some(recorded), None),
             Err(message) => (None, Some(message)),
         },
@@ -430,6 +469,7 @@ pub fn export_draft_and_freeze(
 /// `delivered` 是**这次实际交付的那份草稿**：它进外部锚的 `published_to`
 /// （"这个锚是为哪次交付发布的"），也是唯一能说清"锚在给谁作证"的东西。
 fn append_freeze(
+    permit: &DeliveryPermit,
     projection: &draftlink_jianying::Projection,
     timeline: &Timeline,
     request: &FreezeRequest,
@@ -450,11 +490,18 @@ fn append_freeze(
         .map_err(|e| e.to_string())?;
     // 冻结点那一条**已经落盘了**；后面两步失败时不让整次记账失败（如实报告"少了一半"，
     // 由 `pairing` / `anchor` 为 `None` 看得出来）。
-    let pairing =
-        append_pairing_link(projection, timeline, request, record.freeze_id, draft_bytes).ok();
+    let pairing = append_pairing_link(
+        permit,
+        projection,
+        timeline,
+        request,
+        record.freeze_id,
+        draft_bytes,
+    )
+    .ok();
     // **锚是这两个洞的唯一补法**（末尾截断 / 整链重写，见 G-79）：
     // 它必须在每次导出时跟着长，否则"最新那几条"没有被任何外部声明覆盖。
-    let anchor = append_anchor(&request.log_path, &log, delivered).ok();
+    let anchor = append_anchor(permit, &request.log_path, &log, delivered).ok();
     Ok(ExportFreeze {
         log_path: request.log_path.clone(),
         freeze_id: record.freeze_id,
@@ -469,6 +516,8 @@ fn append_freeze(
 /// `published_to` 写的是**这次交付的那份草稿**：锚回答的是"这份草稿出自哪个冻结点"，
 /// 而它本身要随交付清单一起走才挡得住改写者。
 fn append_anchor(
+    // 交付许可（G-87）：**刻意不用** —— 它的作用在类型上（见 `DeliveryPermit`）。
+    _permit: &DeliveryPermit,
     freeze_log_path: &Path,
     log: &draftlink_jianying::FreezeLog,
     delivered: &Path,
@@ -492,6 +541,8 @@ fn append_anchor(
 /// 冻结点日志与配对表回答**不同的问题**：前者是"这个结构版本是什么、能不能复现"，
 /// 后者是"这份草稿（以及将来的成片）出自哪个冻结点、哪份结构"。
 fn append_pairing_link(
+    // 交付许可（G-87）：**刻意不用**（理由同 `append_anchor`）。
+    _permit: &DeliveryPermit,
     projection: &draftlink_jianying::Projection,
     timeline: &Timeline,
     request: &FreezeRequest,
@@ -704,7 +755,12 @@ pub fn migration_to_json(list: &draftlink_jianying::MigrationList) -> Json {
 /// 直接写 `draft_content.json` 时，写到一半崩溃会留下**半截 JSON** ——
 /// 用户的剪映工程直接打不开，而且他多半会以为"是剪映坏了"。
 /// 原子替换把最坏情况限定为"这次导出没生效，上一份草稿还在"。
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
+fn write_atomically(
+    // 交付许可（G-87）：**刻意不用**（理由同 `append_anchor`）。
+    _permit: &DeliveryPermit,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), ExportError> {
     use std::io::Write as _;
     let tmp = {
         let mut name = path
