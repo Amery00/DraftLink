@@ -1036,12 +1036,34 @@ impl ClientSession {
                 continue;
             };
             let op = item.intent.op.clone();
+            // **服务端给的理由要原样带上**（第 67 轮）。
+            //
+            // 权威侧拒绝时会附一条说明（权限拒绝是 `permission_refused`：点名角色与能力，
+            // 并告诉用户"你可以做什么"）。早先这里一律丢掉它、只发下面那句通用文案，
+            // 于是"观众改结构被拒"会被解释成"工程级设置写入属契约级变更" ——
+            // **一句与真实原因无关的话比没有理由更糟**：它把人指向错误的方向。
+            //
+            // 做法是**带上**而不是**替换**：`server_refused_op` 那句"重试也不会变"
+            // 是终局拒绝必须传达的信息（用户会一直重试），服务端的具体理由
+            // 则是"为什么"。两者都在，才既知道停手又知道找谁。
+            let from_authority = response
+                .repairs
+                .iter()
+                .find(|notice| notice.op_id == op.id)
+                .map(|notice| notice.message.clone());
+            let message = match from_authority {
+                Some(reason) => format!(
+                    "服务端**终局拒绝**了这条操作：它没有生效，**重试也不会变**。\
+                     服务端给的理由：{reason}"
+                ),
+                None => "服务端**终局拒绝**了这条操作：它没有生效，**重试也不会变**。\
+                         请检查后重做（例如工程级设置写入属契约级变更，本阶段不接受）"
+                    .to_string(),
+            };
             let notice = RepairNotice::with_diff(
                 op.id.clone(),
                 "server_refused_op",
-                "服务端**终局拒绝**了这条操作：它没有生效，**重试也不会变**。\
-                 请检查后重做（例如工程级设置写入属契约级变更，本阶段不接受）"
-                    .to_string(),
+                message,
                 op.kind_name().to_string(),
                 "refused",
             );

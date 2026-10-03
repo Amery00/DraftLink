@@ -44,6 +44,7 @@ use std::sync::Arc;
 use draftlink_model::Project;
 use draftlink_server::registry::serve_directory;
 use draftlink_server::{EvictionPolicy, RoomDirectory};
+use draftlink_sync::{Grant, RolePolicy};
 
 /// 参数/用法错误（**没有**动过任何东西）。
 const EXIT_USAGE: u8 = 2;
@@ -91,6 +92,11 @@ struct Config {
     idle_steps: Option<u64>,
     heartbeat_seconds: u64,
     allow_non_loopback: bool,
+    /// **权威侧的角色台账**（谁能在本服务端的房间里做什么）。
+    ///
+    /// 它是**启动配置**而不是运行期状态：见 [`draftlink_sync::RolePolicy`] ——
+    /// 运行期可改的授权会在重启后悄悄回到配置值（"降级自己失效"）。
+    roles: RolePolicy,
 }
 
 /// 用法文本（`--help` 与用法错误共用一份，避免两处漂移）。
@@ -106,8 +112,17 @@ draftlink-server —— DraftLink 协同服务端（真实进程形态）
   --max-rooms <N>           同目录最多多少个房间，默认 64
   --idle-steps <N>          空闲多少个逻辑步之后放掉房间，默认 32；0 = 全部常驻
   --heartbeat-seconds <N>   每 N 秒打印一行存活自述，默认 0（不打）
+  --role <actor=角色>       给某个 actor 授权（可重复）；角色见下
+  --role-default <角色>     未登记 actor 的授权，默认 editor
   --allow-non-loopback      允许绑非回环地址（**本版本无认证授权**，见 known-gaps G-52）
-  --help                    打印本说明";
+  --help                    打印本说明
+
+角色（--role / --role-default 的取值）：
+  host / editor / viewer / effects_artist     不带范围
+  assistant:<轨道 id,轨道 id>[;<属性键,属性键>]  助理**必须**显式给范围
+
+权限由**服务端配置**决定，不是客户端自报（客户端无法给自己提权）。
+真正的身份凭证尚未落地（G-52），因此本版本的台账是「可信度不高但方向正确」的中间形态。";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -161,6 +176,8 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
     let mut idle_steps = Some(32u64);
     let mut heartbeat_seconds = 0u64;
     let mut allow_non_loopback = false;
+    // 默认 = 所有人剪辑师（与既有行为一致；见 `RolePolicy`）。
+    let mut roles = RolePolicy::default();
 
     let mut index = 0usize;
     while index < args.len() {
@@ -207,6 +224,20 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
                 })?;
                 index += 2;
             }
+            "--role" => {
+                let spec = value_at(args, index, "--role")?;
+                let (actor, grant) = parse_role_assignment(&spec)?;
+                roles = roles.assign(actor, grant);
+                index += 2;
+            }
+            "--role-default" => {
+                let spec = value_at(args, index, "--role-default")?;
+                let grant = Grant::parse_spec(&spec).map_err(|e| {
+                    CliError::usage(format!("--role-default 的取值有问题（{spec}）：{e}"))
+                })?;
+                roles = roles.with_default(grant);
+                index += 2;
+            }
             "--allow-non-loopback" => {
                 allow_non_loopback = true;
                 index += 1;
@@ -229,7 +260,33 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
         idle_steps,
         heartbeat_seconds,
         allow_non_loopback,
+        roles,
     }))
+}
+
+/// 解析 `--role` 的取值：`actor=角色`。
+///
+/// # 为什么空 actor 必须报错（而不是"当成没配"）
+///
+/// 台账是按 actor 查的；一个空 actor 的条目**永远匹配不到任何参与者**，
+/// 于是"我明明配了权限"会表现为"配置没有生效"。配置错误必须在启动那一刻响亮地失败 ——
+/// 静默忽略一条写错的权限，正是"看起来在工作的保护"（B-75 那一族）。
+fn parse_role_assignment(spec: &str) -> Result<(String, Grant), CliError> {
+    let Some((actor, role)) = spec.split_once('=') else {
+        return Err(CliError::usage(format!(
+            "--role 的格式是 `actor=角色`（收到 `{spec}`，例如 `--role alice=viewer`）"
+        )));
+    };
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return Err(CliError::usage(format!(
+            "--role 的 actor 不能为空（收到 `{spec}`）—— 空 actor 永远匹配不到任何参与者，\
+             那条配置会静默失效"
+        )));
+    }
+    let grant = Grant::parse_spec(role)
+        .map_err(|e| CliError::usage(format!("--role {} 的取值有问题（{spec}）：{e}", actor)))?;
+    Ok((actor.to_string(), grant))
 }
 
 /// 解析监听地址，并在**动任何东西之前**执行回环纪律检查。
@@ -273,7 +330,7 @@ fn run(config: &Config) -> Result<(), CliError> {
     }
 
     // ② 数据目录（不存在则创建）。
-    let policy = match config.idle_steps {
+    let eviction = match config.idle_steps {
         Some(steps) => EvictionPolicy {
             idle_steps: steps,
             enabled: true,
@@ -284,9 +341,11 @@ fn run(config: &Config) -> Result<(), CliError> {
         &config.dir,
         Project::empty("proj-server", "协同服务端"),
         config.max_rooms,
-        policy,
+        eviction,
     )
-    .map_err(|e| CliError::io(format!("打开数据目录 {} 失败：{e}", config.dir.display())))?;
+    .map_err(|e| CliError::io(format!("打开数据目录 {} 失败：{e}", config.dir.display())))?
+    // 权限台账是**部署配置**：每个房间（含按需新建的）都继承它。
+    .with_role_policy(config.roles.clone());
 
     // ③ 绑定端口（地址由调用方显式给出，绝不藏在默认值里 —— G-52 的同一条纪律）。
     let listener =
@@ -329,6 +388,9 @@ fn self_report(
         format!("data_dir={}", config.dir.display()),
         format!("eviction={eviction}"),
         format!("max_rooms={}", config.max_rooms),
+        // 权限台账必须**在启动自述里看得见**：配置错了（例如把某个 actor 写成了
+        // 不存在的角色）不该靠"用户投诉改不动"才发现。
+        format!("roles={}", directory.role_policy().describe()),
         format!("known_rooms={}", directory.known_count()),
         format!("listening={bound}"),
     ];
@@ -426,6 +488,67 @@ mod tests {
         };
         assert_eq!(err.code, EXIT_USAGE);
         assert!(err.message.contains("--dir"), "错误必须点名缺的参数");
+    }
+
+    #[test]
+    fn the_role_flags_land_in_the_policy_and_defaults_stay_editor() {
+        // 不配 = 所有人剪辑师（与既有行为一致）；配了就看得到。
+        let bare = config(&["--dir", "d"]);
+        assert_eq!(bare.roles.exception_count(), 0);
+        assert!(bare.roles.describe().contains("默认 剪辑师"));
+
+        let configured = config(&[
+            "--dir",
+            "d",
+            "--role",
+            "alice=viewer",
+            "--role",
+            "bob=assistant:track-audio-1;volume",
+            "--role-default",
+            "viewer",
+        ]);
+        assert_eq!(
+            configured.roles.grant_of("alice").role(),
+            draftlink_sync::GovernanceRole::Viewer
+        );
+        assert_eq!(
+            configured.roles.grant_of("bob").role(),
+            draftlink_sync::GovernanceRole::Assistant
+        );
+        assert!(configured
+            .roles
+            .grant_of("bob")
+            .scope()
+            .allows_track("track-audio-1"));
+        // 名单外的人拿到被收紧的默认值 —— "只允许名单里的人编辑"这种做法要能表达。
+        assert_eq!(
+            configured.roles.grant_of("carol").role(),
+            draftlink_sync::GovernanceRole::Viewer
+        );
+    }
+
+    #[test]
+    fn malformed_role_flags_are_usage_errors() {
+        // 每一条都必须**响亮报错**：写错的权限会以"我明明配了"的方式静默失效。
+        for raw in [
+            vec!["--dir", "d", "--role", "alice"],
+            vec!["--dir", "d", "--role", "=viewer"],
+            vec!["--dir", "d", "--role", "alice=boss"],
+            vec!["--dir", "d", "--role", "alice=assistant"],
+            vec!["--dir", "d", "--role-default", "nonsense"],
+            vec!["--dir", "d", "--role-default", "assistant"],
+        ] {
+            let err = match parse_args(&args(&raw)) {
+                Err(err) => err,
+                Ok(other) => unreachable!("{raw:?} 必须是用法错误，而不是{other:?}"),
+            };
+            assert_eq!(err.code, EXIT_USAGE, "{raw:?}");
+            assert!(
+                err.message.contains("--role"),
+                "{raw:?} 的错误必须点名那个参数：{}",
+                err.message
+            );
+        }
     }
 
     #[test]

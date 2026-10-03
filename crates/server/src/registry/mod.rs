@@ -145,6 +145,12 @@ pub struct RoomDirectory {
     /// 房间数上限（**仍然需要**：它挡的是"磁盘/内存被无限的新房间撑爆"）。
     max_rooms: usize,
     eviction: EvictionPolicy,
+    /// **权威侧的角色台账**（每个房间一份克隆）。
+    ///
+    /// 为什么放在目录上而不是每个房间各自配：它是**部署配置**（谁在这台服务端上
+    /// 是什么角色），一个服务端进程一份；房间是按需创建的，配置必须能自动带到
+    /// 每个新房间 —— 否则"第二个房间忘了配权限"就会成为一个静默的越权入口。
+    policy: draftlink_sync::RolePolicy,
     state: Mutex<DirectoryState>,
 }
 
@@ -197,6 +203,8 @@ impl RoomDirectory {
             template,
             max_rooms,
             eviction,
+            // 默认 = 所有人剪辑师（与既有行为一致；见 `RolePolicy` 的文档）。
+            policy: draftlink_sync::RolePolicy::default(),
             state: Mutex::new(DirectoryState {
                 index,
                 loaded: BTreeMap::new(),
@@ -205,6 +213,19 @@ impl RoomDirectory {
                 evicted: 0,
             }),
         })
+    }
+
+    /// 换掉角色台账（builder；服务端启动参数用）。
+    #[must_use]
+    pub fn with_role_policy(mut self, policy: draftlink_sync::RolePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// 当前的角色台账（只读；启动自述与诊断用）。
+    #[must_use]
+    pub fn role_policy(&self) -> &draftlink_sync::RolePolicy {
+        &self.policy
     }
 
     /// 推进一个逻辑步（每次请求处理时调用一次），并**顺带回收空闲房间**。
@@ -290,7 +311,12 @@ impl RoomDirectory {
         };
 
         let storage = FileStorage::open(&dir)?;
-        let room = PersistentRoom::load(storage, self.template.clone(), room_id)?;
+        let room = PersistentRoom::load_with_policy(
+            storage,
+            self.template.clone(),
+            room_id,
+            self.policy.clone(),
+        )?;
         // ⚠️ **立刻把元数据落盘**（这里踩过一个坑）：`FileStorage::save_meta` 只在
         // `push` 之后由 `PersistentRoom` 写入，因此"创建了房间但一个 op 都没推"
         // 时盘上只有 `ops.ndjson`（甚至什么都没有），而 `room.json` 缺失。

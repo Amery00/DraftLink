@@ -346,18 +346,37 @@ impl<S: Storage> PersistentRoom<S> {
         fallback_project: Project,
         fallback_room_id: &str,
     ) -> ServerResult<Self> {
+        Self::load_with_policy(
+            storage,
+            fallback_project,
+            fallback_room_id,
+            draftlink_sync::RolePolicy::default(),
+        )
+    }
+
+    /// 同 [`Self::load`]，但带上**权威侧的角色台账**（见 [`draftlink_sync::RolePolicy`]）。
+    ///
+    /// # 重放为什么**不走权限裁决**（这一行是数据安全的要害）
+    ///
+    /// 盘上的 op 是**当年合法生效过**的。重放若也裁决，那么"收紧角色 + 重启"
+    /// 会让权威副本**丢掉**那些编辑（客户端盘上有、服务端盘上也有，只有内存里少了），
+    /// 也就是把"权限收紧"做成了数据丢失。因此重放走
+    /// [`ClientRoom::replay_accepted`]：新推送才裁决。
+    pub fn load_with_policy(
+        storage: S,
+        fallback_project: Project,
+        fallback_room_id: &str,
+        policy: draftlink_sync::RolePolicy,
+    ) -> ServerResult<Self> {
         let meta = storage.load_meta()?;
         let (room_id, project) = match meta {
             Some(pair) => pair,
             None => (fallback_room_id.to_string(), fallback_project),
         };
-        let mut room = ClientRoom::new(room_id, project);
+        let mut room = ClientRoom::new(room_id, project).with_role_policy(policy);
         for op in storage.load_ops()? {
-            let _ = room.push(&PushOpsRequest {
-                room_id: room.room_id.clone(),
-                actor: op.actor().to_string(),
-                ops: vec![op],
-            });
+            // **重放**（不是推送）：见上方说明。
+            room.replay_accepted(&op);
         }
         // 加载时的暂缓队列也要排空：审计流里可能本来就存在"子操作先于父操作"
         // 的历史顺序（客户端乱序推送是允许的）。

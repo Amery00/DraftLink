@@ -33,16 +33,18 @@
 //! 只提醒 —— "不硬拦，只提醒"是产品主张）；[`governance::Presentation`] 的演示模式
 //! 是**全局只读**且**一键盘退出**。
 //! **它与 [`room::Role`] 的关系是明确映射**（产品角色 → 成员角色），不立第二份真相。
-//! ✅ **裁决已接进两条通路**：① **op 通路** —— [`session::ClientSession::queue`] 是**唯一的入队漏斗**
+//! ✅ **裁决已接进三条通路**：① **op 通路（客户端）** —— [`session::ClientSession::queue`] 是**唯一的入队漏斗**
 //! （`local` / `try_local` / 驱动都走它），因此不存在绕过权限的旁路；拒绝会**可见**地记进
 //! `rejected`（`rule = "permission_refused"`）并让调用方拿到 `SyncError::PermissionRefused`
 //! （带可操作理由）；② **矩阵里不是 op 的那一列** ——
 //! [`governance::Access::adjudicate_capability`] 按矩阵裁决「冻结/投影」（只有主持人能做），
 //! 执行点是外壳的导出漏斗，而 `Access` 在那里是**必填参数**（调用方必须说出"谁在导"，
-//! 忘了就编译不过；被拒时**盘上不会多一个字节**）。
-//! ⚠️ **仍未做**：**服务端推送入口**尚未按角色裁决（粗门禁仍是 [`room::Role::can_write`]）、
-//! **批注没有载体**（协议里没有这种操作）、**UI**（演示模式横幅 / 段落徽章 / 只读态）
-//! —— 三者都登记在 `known-gaps.md` 的 G-86。
+//! 忘了就编译不过；被拒时**盘上不会多一个字节**）；③ **op 通路（权威侧）** ——
+//! [`room::ClientRoom::push`] 逐条走 [`governance::Grant::adjudicate`]（**同一份矩阵**），
+//! 台账 [`governance::RolePolicy`] 由**部署配置**给出（客户端无法给自己提权）；
+//! 被拒的 op **一次都不碰内核**，拒绝带理由回到发起端的拒绝明细里。
+//! ⚠️ **仍未做**：**批注没有载体**（协议里没有这种操作）、**UI**（演示模式横幅 / 段落徽章 / 只读态）
+//! —— 两者登记在 `known-gaps.md` 的 G-86；而**身份凭证**（台账按自报的 actor 查）属 **G-52**。
 //!
 //! ## 与 `draftlink-crdt` 的关系（裁决 C1 的落地）
 //!
@@ -74,8 +76,8 @@ mod tests;
 pub use dedup::DedupSet;
 pub use error::{SyncError, SyncResult};
 pub use governance::{
-    adjudicate, affected_track, ownership_advisories, Capability, EditScope, GovernanceRole,
-    Presentation, Verdict,
+    adjudicate, affected_track, ownership_advisories, Capability, EditScope, GovernanceRole, Grant,
+    Presentation, RolePolicy, Verdict,
 };
 pub use message::{
     Cursor, JoinRoomRequest, JoinRoomResponse, PresenceFrame, PresenceUpdateRequest,

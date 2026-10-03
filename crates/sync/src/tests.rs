@@ -757,6 +757,420 @@ fn room_rejects_ops_from_another_room() {
 }
 
 // ---------------------------------------------------------------------------
+// 权威侧的权限门禁（第 67 轮；G-86①）
+//
+// 这一组守的是"**矩阵在权威侧真的算数**"：被拒的 op 一个字节都不许落到权威状态上，
+// 拒绝必须可见（带可操作理由），而既有行为（默认台账 = 所有人剪辑师）不许变。
+// ---------------------------------------------------------------------------
+
+/// 一个已建好轨道（v1）的房间，并按配置串给 `actor` 授权。
+fn room_with_grant(actor: &str, spec: &str) -> ClientRoom {
+    let grant = crate::governance::Grant::parse_spec(spec)
+        .unwrap_or_else(|e| unreachable!("配置串必须合法（{spec}）：{e}"));
+    let mut room = ClientRoom::new("room-1", project())
+        .with_role_policy(crate::governance::RolePolicy::default().assign(actor, grant));
+    // 建轨走 op（不绕过"op 是唯一修改入口"）。
+    let mut seed = ClientSession::new("room-1", "seed", project());
+    let op = ok(seed.set_track(video_track()));
+    let _ = room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "seed".to_string(),
+        ops: vec![op],
+    });
+    room
+}
+
+/// **权威侧会拒绝**：观众的推送既没生效、也没留下幂等痕迹，而拒绝本身看得见。
+#[test]
+fn the_authority_refuses_a_viewers_push_and_changes_nothing() {
+    let mut room = room_with_grant("alice", "viewer");
+    let fingerprint_before = room.store.state_fingerprint();
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let op = ok(session.set_track(Track {
+        track_id: "v2".to_string(),
+        kind: TrackKind::Sequence,
+        index: 1,
+        locked: false,
+        owner_hint: None,
+    }));
+
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+
+    assert!(
+        outcome.response.accepted.is_empty(),
+        "观众的结构编辑不许被接受"
+    );
+    assert_eq!(
+        outcome.response.refused,
+        vec![op.id.clone()],
+        "被拒的 op 必须被点名（否则发起端的意图永久挂在待确认队列里）"
+    );
+    let notice = outcome
+        .response
+        .repairs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| unreachable!("拒绝必须带一条可见说明"));
+    assert_eq!(notice.rule, "permission_refused");
+    assert!(
+        notice.message.contains("观众") && notice.message.contains("结构编辑"),
+        "理由必须点名角色与能力，并告诉他可以做什么：{}",
+        notice.message
+    );
+    assert!(notice.message.contains("批注"), "{}", notice.message);
+
+    // ① 状态逐字节不变（"拒绝了但改了一半"是最坏的拒绝）。
+    assert_eq!(
+        room.store.state_fingerprint(),
+        fingerprint_before,
+        "被拒的 op 不许改权威状态"
+    );
+    // ② 不进幂等记账：否则"被拒过"会被当成"服务端见过"，
+    //    而将来同一条 op（角色修正后）会被判 `Duplicate` 而**永远无法生效**。
+    assert!(!room.applied_keys().contains(&op.key()));
+    assert!(
+        !room.store.seen.contains(&op.key()),
+        "被拒的 op 不许进 `seen` —— 它没有被裁决过，只是没有被允许"
+    );
+    // ③ 也不许随补发回来（补发只取生效过的 op）。
+    let pulled = room
+        .pull(&PullOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            have: Vec::new(),
+        })
+        .unwrap_or_else(|e| unreachable!("观众读得到：{e}"));
+    assert!(
+        pulled.ops.iter().all(|candidate| candidate.id != op.id),
+        "补发不许包含被拒的 op（否则会变成每轮重发同一条永远不生效的 op 的永动机）"
+    );
+    // ④ 审计流里一条记录，写清"谁、什么角色、被拒了"。
+    let entry = room
+        .audit()
+        .last()
+        .cloned()
+        .unwrap_or_else(|| unreachable!("被拒的推送同样要留痕"));
+    assert_eq!(entry.pushed_by, "alice");
+    assert_eq!(entry.status, draftlink_model::OpStatus::Refused);
+    assert_eq!(entry.role, Role::Viewer);
+    assert!(!entry.write_allowed, "这一列必须反映真实裁决");
+    assert_eq!(entry.repairs.len(), 1);
+}
+
+/// 同一条 op 在"允许它的房间"里照样生效 —— 拒绝是**政策的属性**，不是 op 被弄坏了。
+#[test]
+fn a_refused_op_is_not_poisoned_and_a_second_push_is_refused_again() {
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let op = ok(session.set_track(Track {
+        track_id: "v2".to_string(),
+        kind: TrackKind::Sequence,
+        index: 1,
+        locked: false,
+        owner_hint: None,
+    }));
+
+    let mut viewer_room = room_with_grant("alice", "viewer");
+    for round in 0..2 {
+        let outcome = viewer_room
+            .push(&PushOpsRequest {
+                room_id: "room-1".to_string(),
+                actor: "alice".to_string(),
+                ops: vec![op.clone()],
+            })
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+        assert_eq!(
+            outcome.response.refused,
+            vec![op.id.clone()],
+            "第 {} 次推送也必须判『权限拒绝』，而不是判成幂等重复",
+            round + 1
+        );
+        assert!(
+            viewer_room.audit().len() > round,
+            "每一次被拒都要留痕（不能因为拒绝而静默）"
+        );
+    }
+
+    // 同一个 op 交给"默认台账"的房间：它是合法的编辑，必须生效。
+    let mut editor_room = ClientRoom::new("room-1", project());
+    let mut seed = ClientSession::new("room-1", "seed", project());
+    let bootstrap = ok(seed.set_track(video_track()));
+    let _ = editor_room.push(&PushOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "seed".to_string(),
+        ops: vec![bootstrap],
+    });
+    let outcome = editor_room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(
+        outcome.response.accepted,
+        vec![op.id.clone()],
+        "默认台账（剪辑师）下同一条 op 必须生效 —— 拒绝不是把 op 弄坏了"
+    );
+    assert!(outcome.response.refused.is_empty());
+}
+
+/// **助理的"限定"在权威侧同样算数**（矩阵里那一格是"限定轨道 / 限定属性"）。
+#[test]
+fn an_assistant_can_only_touch_its_own_track_at_the_authority() {
+    let mut room = room_with_grant("alice", "assistant:v1;volume");
+    let mut session = ClientSession::new("room-1", "alice", project());
+
+    // ① 范围外的轨道：拒绝，且理由点出是哪条轨道。
+    let stray = ok(session.insert_clip(
+        clip("c9", "v9", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![stray.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(outcome.response.refused, vec![stray.id.clone()]);
+    let reason = outcome
+        .response
+        .repairs
+        .first()
+        .map(|notice| notice.message.clone())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("v9") && reason.contains("轨道范围"),
+        "理由要点出被拒的轨道：{reason}"
+    );
+
+    // ② 范围内的轨道 + 范围内的属性：放行。
+    let inside = ok(session.insert_clip(
+        clip("c1", "v1", 0, 1_000_000),
+        Anchor::tail(),
+        DeletePolicy::Recycle,
+    ));
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![inside.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(outcome.response.accepted, vec![inside.id.clone()]);
+
+    // ③ 属性键不在范围里：拒绝（范围的两半各自算数）。
+    let wrong_key = ok(session.set_property("c1", "opacity", serde_json::json!(1)));
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![wrong_key.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(outcome.response.refused, vec![wrong_key.id.clone()]);
+    let reason = outcome
+        .response
+        .repairs
+        .first()
+        .map(|notice| notice.message.clone())
+        .unwrap_or_default();
+    assert!(reason.contains("opacity"), "{reason}");
+
+    // ④ 范围内的属性键：放行。
+    let right_key = ok(session.set_property("c1", "volume", serde_json::json!(1)));
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![right_key.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(outcome.response.accepted, vec![right_key.id.clone()]);
+}
+
+/// 审计流的 `role` 列**不再恒为 editor**（它是台账的投影）。
+#[test]
+fn the_membership_role_column_follows_the_policy_not_a_hardcoded_default() {
+    let mut room = room_with_grant("alice", "viewer");
+    let _ = room.join(&join("alice"));
+    let _ = room.join(&join("bob"));
+    let alice = room
+        .members()
+        .get("alice")
+        .cloned()
+        .unwrap_or_else(|| unreachable!("加入了就有成员记录"));
+    let bob = room
+        .members()
+        .get("bob")
+        .cloned()
+        .unwrap_or_else(|| unreachable!("加入了就有成员记录"));
+    assert_eq!(alice.role, Role::Viewer, "观众必须被记成 viewer");
+    assert_eq!(bob.role, Role::Editor, "名单外的人拿默认授权（不变）");
+    assert_eq!(room.grant_of("alice").role(), crate::GovernanceRole::Viewer);
+}
+
+/// **跨端不一致时的可见化**：客户端以为自己能改（本地放行），权威侧拒绝它 ——
+/// 用户必须看到**权威侧给的那条理由**，而不是一句客户端编的通用文案。
+#[test]
+fn the_authoritys_refusal_reason_reaches_the_user_verbatim() {
+    // 客户端：默认身份 = 剪辑师 ⇒ 本地漏斗放行（这正是"跨端不一致"的形态：
+    // 服务端的台账里这个人已经是观众了，而客户端还不知道）。
+    let room = room_with_grant("alice", "viewer");
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let mut link = InMemoryTransport::connected_to(room.clone());
+
+    let op = ok(session.set_track(Track {
+        track_id: "v2".to_string(),
+        kind: TrackKind::Sequence,
+        index: 1,
+        locked: false,
+        owner_hint: None,
+    }));
+    let queued = session.queue(op.clone());
+    assert!(
+        queued.is_enqueued(),
+        "本地身份是剪辑师 ⇒ 本地漏斗不该拦（否则这条判据测的是本地闸门）：{queued:?}"
+    );
+
+    let accepted = session
+        .flush_to(&mut link)
+        .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+    assert_eq!(accepted, 0, "权威侧拒绝了，就不许算作已接受");
+    assert_eq!(session.stats().pending, 0, "终局拒绝必须当场结清意图");
+    assert_eq!(session.stats().rejected, 1, "拒绝必须进明细");
+    let notice = session
+        .rejected
+        .first()
+        .map(|(_, notice)| notice.clone())
+        .unwrap_or_else(|| unreachable!("必须有拒绝明细"));
+    // ① 终局拒绝的框架话必须还在（用户要知道"重试没用"）。
+    assert!(
+        notice.message.contains("重试也不会变"),
+        "终局拒绝必须说清重试无意义：{}",
+        notice.message
+    );
+    // ② 权威侧的**具体理由**必须原样带上（点名角色与能力）——
+    //    早先这里被一句"工程级设置写入属契约级变更"盖掉了：那是误导。
+    assert!(
+        notice.message.contains("观众") && notice.message.contains("结构编辑"),
+        "权威侧的理由必须到达用户：{}",
+        notice.message
+    );
+    // ③ 同一条说明也在"推送那一刻可见"的修复通道里（G-68 的那条通道）。
+    assert!(
+        session
+            .confirmed
+            .repairs
+            .iter()
+            .any(|notice| notice.rule == "permission_refused"),
+        "修复通道里必须有这条拒绝（当场可见）"
+    );
+}
+
+/// **L2 属性**：房间的行为**恰好等于**它自己的台账裁决 ——
+/// 放行 ⇔ 被接受；拒绝 ⇔ 状态指纹逐字节不变 + 恰好一条 `permission_refused`。
+mod authority_room_properties {
+    use super::*;
+    use crate::governance::{GovernanceRole, Grant, RolePolicy};
+    use proptest::prelude::*;
+
+    fn any_op(session: &mut ClientSession, index: usize) -> draftlink_model::Op {
+        let built = match index {
+            0 => session.set_track(Track {
+                track_id: "v2".to_string(),
+                kind: TrackKind::Sequence,
+                index: 1,
+                locked: false,
+                owner_hint: None,
+            }),
+            1 => session.insert_clip(
+                clip("c2", "v1", 0, 1_000_000),
+                Anchor::tail(),
+                DeletePolicy::Recycle,
+            ),
+            _ => session.set_property("c1", "opacity", serde_json::json!(1)),
+        };
+        ok(built)
+    }
+
+    proptest! {
+        #[test]
+        fn the_room_does_exactly_what_its_policy_says(
+            role_index in 0usize..5,
+            op_index in 0usize..3,
+        ) {
+            let role = GovernanceRole::ALL
+                .get(role_index)
+                .copied()
+                .unwrap_or(GovernanceRole::Viewer);
+            // 范围给宽一点，好让"放行"这一侧真的出现过（否则属性退化成恒拒绝）。
+            let grant = if role == GovernanceRole::Assistant {
+                Grant::assistant(["v1".to_string()], ["opacity".to_string()])
+            } else {
+                Grant::for_role(role)
+            };
+            let mut room = ClientRoom::new("room-1", project())
+                .with_role_policy(RolePolicy::default().assign("alice", grant.clone()));
+            // 夹具：v1 轨道 + c1 片段（否则 insert/属性两条 op 会因"目标不存在"被暂缓，
+            // 而那与权限无关 —— 判据会测错东西）。
+            let mut seed = ClientSession::new("room-1", "seed", project());
+            for op in [
+                ok(seed.set_track(video_track())),
+                ok(seed.insert_clip(
+                    clip("c1", "v1", 0, 1_000_000),
+                    Anchor::tail(),
+                    DeletePolicy::Recycle,
+                )),
+            ] {
+                let _ = room.push(&PushOpsRequest {
+                    room_id: "room-1".to_string(),
+                    actor: "seed".to_string(),
+                    ops: vec![op],
+                });
+            }
+            let before = room.store.state_fingerprint();
+
+            let mut session = ClientSession::new("room-1", "alice", project());
+            let op = any_op(&mut session, op_index);
+            let expected = grant.adjudicate(&room.store.timeline, &op.kind).is_allowed();
+            let outcome = room
+                .push(&PushOpsRequest {
+                    room_id: "room-1".to_string(),
+                    actor: "alice".to_string(),
+                    ops: vec![op.clone()],
+                })
+                .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"));
+            let accepted = outcome.response.accepted.contains(&op.id);
+            prop_assert_eq!(accepted, expected);
+            prop_assert_eq!(
+                outcome.response.refused.contains(&op.id),
+                !expected
+            );
+            let refusals = outcome
+                .response
+                .repairs
+                .iter()
+                .filter(|notice| notice.rule == "permission_refused")
+                .count();
+            prop_assert_eq!(refusals, usize::from(!expected));
+            if expected {
+                prop_assert_ne!(room.store.state_fingerprint(), before);
+            } else {
+                prop_assert_eq!(room.store.state_fingerprint(), before);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 会话：乐观意图 / 离线续编 / 重连合并
 // ---------------------------------------------------------------------------
 

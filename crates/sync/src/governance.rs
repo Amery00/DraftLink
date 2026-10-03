@@ -33,7 +33,7 @@
 //! 因此本模块给出这两格的**裁决**（`may(Capability::Comment)` 等）与**执行点的说明**，
 //! 但"批注写到哪里"仍是契约问题 —— 登记在 `known-gaps.md` 的 **G-86**。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use draftlink_model::{Operation, Timeline};
 
@@ -479,12 +479,27 @@ impl Default for Access {
 }
 
 impl Access {
-    /// 给定角色（范围不受限、演示模式关）。
+    /// 给定角色（演示模式关）。
+    ///
+    /// # 助理是**失败关闭**的例外（第 67 轮由"两个执行点同判"的判据当场抓出）
+    ///
+    /// 早先这个构造函数对**任何**角色都给不受限范围 —— 于是
+    /// `Access::for_role(GovernanceRole::Assistant)` 造出来的助理**可以改任何轨道**，
+    /// 而"限定"恰恰是助理这个角色的定义。这不是"少写一个参数"：它是**越权**，
+    /// 而且形态极隐蔽（读代码的人看到 `for_role` 会以为"按角色配好了"）。
+    /// 现在它与权威侧的 [`Grant::for_role`] 同一条规则：**代码里的默认值一律失败关闭**，
+    /// 助理的范围必须用 [`Access::assistant`] 显式给。
     #[must_use]
     pub fn for_role(role: GovernanceRole) -> Self {
+        let scope = if role == GovernanceRole::Assistant {
+            // 空白名单 = 什么都不能改（与 `EditScope` 的默认语义一致）。
+            EditScope::default()
+        } else {
+            EditScope::unrestricted()
+        };
         Self {
             role,
-            scope: EditScope::unrestricted(),
+            scope,
             presentation: Presentation::inactive(),
         }
     }
@@ -541,6 +556,258 @@ impl Access {
         }
         Verdict::Allowed
     }
+}
+
+/// **权威侧发给某个 actor 的授权**：产品角色 + 编辑范围。
+///
+/// # 它为什么与 [`Access`] 是两个类型（而不是"把演示模式也算进授权"）
+///
+/// [`Access`] 是**会话身份**："此刻这个人在这个会话里能做什么"，其中
+/// **演示模式是会话状态**（谁在什么时候开、什么时候退），**不是一种授权**。
+/// 把它塞进权威侧的授权表会立刻产生一个荒谬结论：**"某人被永久设为演示中"** ——
+/// 那不是只读，那是把一个人钉死。因此权威侧只持有"角色 + 范围"，裁决时
+/// **显式**用一份未开启的演示模式（见 [`Grant::adjudicate`]），
+/// 而这一点写在类型上，不靠调用方自觉。
+///
+/// # 为什么角色必须是权威侧的东西（而不是客户端自报）
+///
+/// 客户端自报的角色等于**没有角色**：谁都能说自己是主持人。真正的身份凭证属
+/// **G-52**（传输层认证，B4 私有化交付前落地）；在那之前，权威侧的台账来自
+/// **部署配置**（服务端启动参数）—— 这是一个"可信度不高、但方向正确"的中间形态：
+/// **客户端无法给自己提权**。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    /// 产品角色。
+    role: GovernanceRole,
+    /// 编辑范围（只有助理用得上）。
+    scope: EditScope,
+}
+
+impl Grant {
+    /// 给定角色 + **不受限**范围。
+    ///
+    /// **助理是例外**：它的"限定"就是它的定义，因此这里给它的是**空范围**
+    /// （空 = 什么都不能改，见 [`EditScope`]）。也就是：代码里的默认值一律
+    /// **失败关闭**，而配置字符串里写错必须**报错**（见 [`Grant::parse_spec`]）——
+    /// 两条通道的要求不同，是因为它们的读者不同：前者是写代码的人，
+    /// 后者是部署的人。
+    #[must_use]
+    pub fn for_role(role: GovernanceRole) -> Self {
+        let scope = if role == GovernanceRole::Assistant {
+            EditScope::default()
+        } else {
+            EditScope::unrestricted()
+        };
+        Self { role, scope }
+    }
+
+    /// 助理的授权（**显式**范围）。
+    #[must_use]
+    pub fn assistant(
+        track_ids: impl IntoIterator<Item = String>,
+        property_keys: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            role: GovernanceRole::Assistant,
+            scope: EditScope::limited(track_ids, property_keys),
+        }
+    }
+
+    /// 角色。
+    #[must_use]
+    pub const fn role(&self) -> GovernanceRole {
+        self.role
+    }
+
+    /// 范围。
+    #[must_use]
+    pub fn scope(&self) -> &EditScope {
+        &self.scope
+    }
+
+    /// 裁决一条 op（**权威侧口径**：演示模式按未开启处理，理由见类型文档）。
+    ///
+    /// 转发到同一个 [`adjudicate`]：**矩阵只有一份**，客户端漏斗与权威侧入口
+    /// 用的是同一条规则 —— 两边各写一遍 `if role == ...` 正是 G-86 的原始形态。
+    #[must_use]
+    pub fn adjudicate(&self, timeline: &Timeline, op: &Operation) -> Verdict {
+        adjudicate(
+            timeline,
+            self.role,
+            &self.scope,
+            &Presentation::inactive(),
+            op,
+        )
+    }
+
+    /// 从**部署配置**解析一个授权：
+    ///
+    /// - `host` / `editor` / `viewer` / `effects_artist`（不带范围）；
+    /// - `assistant:<轨道 id,轨道 id>[;<属性键,属性键>]`（助理必须显式给范围）。
+    ///
+    /// # Errors
+    /// 未知角色名、助理没给范围、非助理却给了范围 —— 都返回**可读的中文理由**。
+    /// 配置错误必须响亮：一个静默降级（例如把 `assistant` 当成"什么都不能改"）
+    /// 在部署现场表现为"助理改不动任何东西"，而没人知道是配置写错了。
+    pub fn parse_spec(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let (role_text, scope_text) = match text.split_once(':') {
+            Some((role, scope)) => (role.trim(), Some(scope)),
+            None => (text, None),
+        };
+        let role = GovernanceRole::parse(role_text).ok_or_else(|| {
+            let known: Vec<&str> = GovernanceRole::ALL.iter().map(|r| r.as_str()).collect();
+            format!("不认识的角色 `{role_text}`（可用：{}）", known.join(" / "))
+        })?;
+        match (role, scope_text) {
+            (GovernanceRole::Assistant, None) => Err(
+                "助理必须显式给出范围（例如 assistant:track-audio-1;volume）—— \
+                 空范围等于什么都不能改，那几乎不可能是本意"
+                    .to_string(),
+            ),
+            (GovernanceRole::Assistant, Some(spec)) => {
+                let (tracks, keys) = spec.split_once(';').map_or((spec, ""), |(t, k)| (t, k));
+                let tracks = comma_list(tracks);
+                let keys = comma_list(keys);
+                if tracks.is_empty() && keys.is_empty() {
+                    return Err("助理的范围是空的（例如 assistant:track-audio-1;volume）—— \
+                         那等于什么都不能改"
+                        .to_string());
+                }
+                Ok(Self::assistant(tracks, keys))
+            }
+            (_, Some(_)) => Err(format!(
+                "{} 不接受范围（范围只对助理有意义）",
+                role.label_zh()
+            )),
+            (_, None) => Ok(Self::for_role(role)),
+        }
+    }
+}
+
+/// 逗号分隔的清单（空项丢掉；全空返回空向量）。
+fn comma_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// **权威侧的角色台账**：actor → [`Grant`]，外加一份**默认授权**。
+///
+/// # 为什么默认授权是"剪辑师"
+///
+/// 与 [`Access::default`] / [`crate::room::Role::default`] 同源：既有行为
+///（"打开就能剪"）**不许**因为引入权限而改变 —— 否则几百条判据、20 组时序用例
+/// 与 L5 长跑会一起变红，而那不是"权限变严格"，那是把默认值改坏了。
+/// 要收紧部署就显式配（`--role-default viewer` + 例外名单），
+/// 而"收紧"这件事必须**在部署命令行上看得见**。
+///
+/// # 为什么它是**不可变**的（builder 而不是 `set_role`）
+///
+/// 运行期可改的授权有一个很具体的危险形态：**改了 → 重启 → 回到配置值**，
+/// 也就是"降级在重启后自己失效"（fail-open）。今天的做法是：
+/// 授权只来自部署配置，改授权 = 改配置 + 重启（**重启不丢，因为配置不是状态**）。
+/// 运行期授权变更需要契约（谁有权改、改动如何审计），登记在 G-52 / G-86。
+///
+/// # 它是白名单式的例外表
+///
+/// **没登记的 actor 拿默认授权**（今天 = 剪辑师）。因此"只允许名单里的人编辑"
+/// 要把默认值改成 `viewer`；只列几个观众、默认仍是剪辑师，那是"给这几个人降级"。
+/// 两种意图都合法，区别必须在配置里写出来 —— 而不是由读代码的人猜。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolePolicy {
+    /// 未登记 actor 的授权。
+    default_grant: Grant,
+    /// 例外名单（按 actor 有序）。
+    grants: BTreeMap<String, Grant>,
+}
+
+impl RolePolicy {
+    /// 所有人同一个角色（**默认** = 剪辑师）。
+    #[must_use]
+    pub fn everyone(role: GovernanceRole) -> Self {
+        Self {
+            default_grant: Grant::for_role(role),
+            grants: BTreeMap::new(),
+        }
+    }
+
+    /// 换掉默认授权（builder：**授权不可运行期变更**，见类型文档）。
+    #[must_use]
+    pub fn with_default(mut self, grant: Grant) -> Self {
+        self.default_grant = grant;
+        self
+    }
+
+    /// 给某个 actor 一个授权（builder）。actor 为空串是调用方错误：
+    /// 空 actor 永远匹配不到任何参与者，配置入口（CLI）会在解析处拒绝它。
+    #[must_use]
+    pub fn assign(mut self, actor: impl Into<String>, grant: Grant) -> Self {
+        self.grants.insert(actor.into().trim().to_string(), grant);
+        self
+    }
+
+    /// 未登记 actor 的授权。
+    #[must_use]
+    pub fn default_grant(&self) -> &Grant {
+        &self.default_grant
+    }
+
+    /// 某个 actor 的授权（名单优先，未登记 ⇒ 默认）。
+    #[must_use]
+    pub fn grant_of(&self, actor: &str) -> &Grant {
+        self.grants.get(actor).unwrap_or(&self.default_grant)
+    }
+
+    /// 例外名单的条数（诊断）。
+    #[must_use]
+    pub fn exception_count(&self) -> usize {
+        self.grants.len()
+    }
+
+    /// 一段可直接打印的自我描述（**启动自述**用它：配置错了要当场看得见）。
+    #[must_use]
+    pub fn describe(&self) -> String {
+        if self.grants.is_empty() {
+            return format!("默认 {}（无例外）", self.default_grant.role().label_zh());
+        }
+        let exceptions: Vec<String> = self
+            .grants
+            .iter()
+            .map(|(actor, grant)| format!("{actor}={}", describe_grant(grant)))
+            .collect();
+        format!(
+            "默认 {}；例外 {} 个：{}",
+            self.default_grant.role().label_zh(),
+            self.grants.len(),
+            exceptions.join("、")
+        )
+    }
+}
+
+impl Default for RolePolicy {
+    /// **默认 = 所有人剪辑师**：接上权限裁决**不改变任何既有行为**，
+    /// 只有显式配置了例外或收紧了默认值才会出现拒绝。
+    fn default() -> Self {
+        Self::everyone(GovernanceRole::Editor)
+    }
+}
+
+/// 一个授权的可读描述（启动自述与配置回显用）。
+fn describe_grant(grant: &Grant) -> String {
+    let role = grant.role();
+    if role != GovernanceRole::Assistant {
+        return role.label_zh().to_string();
+    }
+    let scope = grant.scope();
+    format!(
+        "{}（轨道 {:?}，属性 {:?}）",
+        role.label_zh(),
+        scope.track_ids,
+        scope.property_keys
+    )
 }
 
 /// 把拒绝变成**可见记录**（所有端用同一条规则：`rule` 固定、理由原样带上）。
@@ -1337,6 +1604,251 @@ mod tests {
                 let again = adjudicate(&timeline, role, &scope, &presentation, &op);
                 prop_assert_eq!(verdict.is_allowed(), again.is_allowed());
                 let _ = advisories;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 权威侧台账（第 67 轮：G-86① —— 让"矩阵说不行"在权威侧真的算数）
+    // -----------------------------------------------------------------------
+
+    /// 配置字符串：合法取值都解析得出来，写错了一律**响亮报错**。
+    #[test]
+    fn grant_parsing_is_loud_about_config_mistakes() {
+        for role in GovernanceRole::ALL {
+            if role == GovernanceRole::Assistant {
+                continue;
+            }
+            let grant = Grant::parse_spec(role.as_str())
+                .unwrap_or_else(|e| panic!("{} 应当能解析：{e}", role.as_str()));
+            assert_eq!(grant.role(), role);
+            assert_eq!(grant.scope(), &EditScope::unrestricted());
+        }
+        // 助理**必须**给范围：不给就是配置错误（而不是静默变成"什么都不能改"）。
+        let err = Grant::parse_spec("assistant").err().unwrap_or_default();
+        assert!(err.contains("助理必须显式给出范围"), "{err}");
+        let err = Grant::parse_spec("assistant:  ;  ")
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("范围是空的"), "{err}");
+        // 给了范围就真的带上（轨道 + 属性两半）。
+        let grant = Grant::parse_spec("assistant: track-audio-1 , track-video-2 ; volume")
+            .unwrap_or_else(|e| panic!("应当能解析：{e}"));
+        assert_eq!(grant.role(), GovernanceRole::Assistant);
+        assert!(grant.scope().allows_track("track-audio-1"));
+        assert!(grant.scope().allows_track("track-video-2"));
+        assert!(!grant.scope().allows_track("track-video-1"));
+        assert!(grant.scope().allows_property("volume"));
+        assert!(!grant.scope().allows_property("opacity"));
+        // 非助理给范围：报错（范围只对助理有意义 —— 静默忽略会让配置骗人）。
+        let err = Grant::parse_spec("editor:track-video-1")
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("不接受范围"), "{err}");
+        // 不认识的角色：报错并列出可用值。
+        let err = Grant::parse_spec("boss").err().unwrap_or_default();
+        assert!(
+            err.contains("不认识的角色") && err.contains("viewer"),
+            "{err}"
+        );
+    }
+
+    /// 代码里的默认值**失败关闭**：助理没给范围 = 什么都不能改（不是"什么都能改"）。
+    #[test]
+    fn a_code_default_grant_for_an_assistant_is_fail_closed() {
+        let store = timeline_with_clip();
+        let grant = Grant::for_role(GovernanceRole::Assistant);
+        let property = Operation::SetProperty(SetPropertyOp {
+            target_id: "c1".to_string(),
+            key: "opacity".to_string(),
+            value: serde_json::json!(1),
+        });
+        let verdict = grant.adjudicate(&store.timeline, &property);
+        assert!(!verdict.is_allowed(), "空范围必须什么都不许");
+        assert!(
+            verdict.reason().unwrap_or_default().contains("范围"),
+            "理由要说清是范围问题：{:?}",
+            verdict.reason()
+        );
+        // 而"不受限"的角色默认值照旧放行（既有行为不变）。
+        assert!(Grant::for_role(GovernanceRole::Editor)
+            .adjudicate(&store.timeline, &property)
+            .is_allowed());
+    }
+
+    /// 权威侧入口与客户端漏斗**同判**（一份矩阵，两个执行点）。
+    ///
+    /// 这条判据守的是 G-86 的原始形态："矩阵写好了，两边各写一遍 `if role == …`" ——
+    /// 那种写法迟早两边不一致，而"客户端说不行、权威侧说行"就是最坏的一种组合。
+    #[test]
+    fn the_authority_and_the_client_funnel_agree_on_every_role() {
+        let store = timeline_with_clip();
+        let mut store_for_property = store.clone();
+        let property = property_op(&mut store_for_property, "opacity");
+        let structure = Operation::SetTrack(draftlink_model::SetTrackOp {
+            track: draftlink_model::Track {
+                track_id: "track-video-1".to_string(),
+                kind: draftlink_model::TrackKind::Sequence,
+                index: 1,
+                locked: false,
+                owner_hint: None,
+            },
+        });
+        let mut allowed_in_authority = 0usize;
+        let mut refused_in_authority = 0usize;
+        for role in GovernanceRole::ALL {
+            let authority = Grant::for_role(role);
+            let client = Access::for_role(role);
+            for op in [&structure, &property] {
+                let from_authority = authority.adjudicate(&store.timeline, op);
+                let from_client = client.adjudicate(&store.timeline, op);
+                assert_eq!(
+                    from_authority.is_allowed(),
+                    from_client.is_allowed(),
+                    "{} 对 {:?} 的裁决必须两处一致",
+                    role.label_zh(),
+                    op
+                );
+                assert_eq!(from_authority.reason(), from_client.reason());
+                if from_authority.is_allowed() {
+                    allowed_in_authority += 1;
+                } else {
+                    refused_in_authority += 1;
+                }
+            }
+        }
+        // 夹具自检：这一轮输入里**两种答案都出现过** —— 否则"两边一致"毫无意义。
+        assert!(
+            allowed_in_authority > 0 && refused_in_authority > 0,
+            "夹具必须同时造出放行与拒绝（放行 {allowed_in_authority} 次、拒绝 {refused_in_authority} 次）"
+        );
+    }
+
+    /// 台账：默认值 + 例外名单；查询是**全函数**（任何 actor 都有授权）。
+    #[test]
+    fn the_role_policy_is_total_and_its_default_is_the_old_behaviour() {
+        let default = RolePolicy::default();
+        for actor in ["alice", "", "  ", "不存在的设备", "@server"] {
+            assert_eq!(
+                default.grant_of(actor).role(),
+                GovernanceRole::Editor,
+                "未登记 actor 必须拿默认授权（既有行为：打开就能剪）"
+            );
+        }
+        assert_eq!(default.exception_count(), 0);
+        assert!(default.describe().contains("默认 剪辑师"));
+
+        let policy = RolePolicy::default()
+            .assign(
+                "alice",
+                Grant::parse_spec("viewer").unwrap_or_else(|e| unreachable!("{e}")),
+            )
+            .assign(
+                "bob",
+                Grant::parse_spec("assistant:track-audio-1;volume")
+                    .unwrap_or_else(|e| unreachable!("{e}")),
+            )
+            .with_default(Grant::for_role(GovernanceRole::Viewer));
+        assert_eq!(policy.grant_of("alice").role(), GovernanceRole::Viewer);
+        assert_eq!(policy.grant_of("bob").role(), GovernanceRole::Assistant);
+        // 名单外的人拿到被**收紧**的默认值（"只允许名单里的人编辑"这种做法）。
+        assert_eq!(policy.grant_of("carol").role(), GovernanceRole::Viewer);
+        assert_eq!(policy.exception_count(), 2);
+        let text = policy.describe();
+        assert!(
+            text.contains("alice=观众")
+                && text.contains("bob=助理")
+                && text.contains("track-audio-1"),
+            "启动自述必须能看出配置长什么样：{text}"
+        );
+        // 名字两边带空白也要能查到（配置是手写的）。
+        assert_eq!(policy.grant_of(" alice ").role(), GovernanceRole::Viewer);
+    }
+
+    /// **L2 属性**：任意（角色 × op × 范围）下，权威侧与客户端入口的裁决**逐项相同**，
+    /// 且拒绝一定带非空理由 —— "一份矩阵、两个执行点"必须在整个输入空间上成立。
+    mod authority_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// 三种 op（结构 / 删除 / 属性）—— 覆盖矩阵里两列可被 op 表达的能力。
+        fn any_op(timeline: &draftlink_model::TimelineStore) -> Vec<Operation> {
+            let clip_id = timeline
+                .timeline
+                .clips
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default();
+            vec![
+                Operation::SetTrack(draftlink_model::SetTrackOp {
+                    track: draftlink_model::Track {
+                        track_id: "track-video-1".to_string(),
+                        kind: draftlink_model::TrackKind::Sequence,
+                        index: 1,
+                        locked: false,
+                        owner_hint: None,
+                    },
+                }),
+                Operation::DeleteClip(DeleteClipOp {
+                    clip_id: clip_id.clone(),
+                    policy: draftlink_model::DeletePolicy::Eager,
+                    recycle_window_ms: 0,
+                }),
+                Operation::SetProperty(SetPropertyOp {
+                    target_id: clip_id,
+                    key: "opacity".to_string(),
+                    value: serde_json::json!(1),
+                }),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn the_two_enforcement_points_never_disagree(
+                role_index in 0usize..5,
+                op_index in 0usize..3,
+                scope_wide in any::<bool>(),
+            ) {
+                let store = timeline_with_clip();
+                let ops = any_op(&store);
+                let op = match ops.get(op_index) {
+                    Some(op) => op.clone(),
+                    None => Operation::DeleteClip(DeleteClipOp {
+                        clip_id: "c1".to_string(),
+                        policy: draftlink_model::DeletePolicy::Eager,
+                        recycle_window_ms: 0,
+                    }),
+                };
+                let role = GovernanceRole::ALL
+                    .get(role_index)
+                    .copied()
+                    .unwrap_or(GovernanceRole::Viewer);
+                let scope = if scope_wide {
+                    EditScope::unrestricted()
+                } else {
+                    EditScope::limited(["track-audio-1".to_string()], ["volume".to_string()])
+                };
+                let grant = if role == GovernanceRole::Assistant {
+                    Grant::assistant(
+                        scope.track_ids.iter().cloned(),
+                        scope.property_keys.iter().cloned(),
+                    )
+                } else {
+                    Grant::for_role(role)
+                };
+                let from_authority = grant.adjudicate(&store.timeline, &op);
+                let from_client = Access {
+                    role,
+                    scope: scope.clone(),
+                    presentation: Presentation::inactive(),
+                }
+                .adjudicate(&store.timeline, &op);
+                prop_assert_eq!(from_authority.is_allowed(), from_client.is_allowed());
+                prop_assert_eq!(from_authority.reason(), from_client.reason());
+                if !from_authority.is_allowed() {
+                    prop_assert!(!from_authority.reason().unwrap_or_default().trim().is_empty());
+                }
             }
         }
     }

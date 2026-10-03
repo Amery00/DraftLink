@@ -53,11 +53,28 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 // 夹具：真的起进程、真的读它的 stdout
 // ---------------------------------------------------------------------------
 
+/// 测试临时文件的根目录。
+///
+/// 默认用系统临时目录；可用 `DRAFTLINK_TEST_TMP` 覆盖。
+///
+/// # 为什么需要这个覆盖（这不是"为了绕开一个断言"）
+///
+/// 本判据要起**真实子进程**，而子进程要能在那个目录里建目录。有的受限环境
+/// （Windows 上的沙箱/受限令牌）里，父进程能写 `%TEMP%`、而它派生的子进程**不能**
+/// （实测报 `os error 5`，服务端因此连 `listening=` 都打不出来）。那种环境下
+/// 唯一诚实的做法是**把临时根指到一个子进程真能写的地方**，而不是把这条判据删掉 ——
+/// 它守的正是"真实进程边界"这件事，CI（GitHub 托管的 runner）上系统临时目录本来就可用。
+fn temp_root() -> PathBuf {
+    std::env::var_os("DRAFTLINK_TEST_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// 独立的临时目录（按测试名 + 进程区分，避免并行测试互相踩）。
 ///
 /// **故意不创建**：测试要能断言"被拒的启动连目录都不该建出来"。
 fn temp_dir(tag: &str) -> PathBuf {
-    let mut dir = std::env::temp_dir();
+    let mut dir = temp_root();
     dir.push(format!(
         "draftlink-server-proc-{tag}-{}",
         std::process::id()
@@ -99,6 +116,23 @@ impl Server {
             .stdout
             .take()
             .unwrap_or_else(|| unreachable!("stdout 已被 pipe 起来"));
+        // stderr 也必须有人读，而且要**留下来**：服务端"自报端口之前就退出"的
+        // 时候，它唯一的解释在 stderr 里，而被丢掉的话判据只能告诉你"它没了"。
+        // （这不是假设：本仓真的为此多花过三次实验才定位到原因。）
+        let stderr = child
+            .stderr
+            .take()
+            .unwrap_or_else(|| unreachable!("stderr 已被 pipe 起来"));
+        let captured_stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = std::sync::Arc::clone(&captured_stderr);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut text) = sink.lock() {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+        });
         let (tx, lines) = mpsc::channel();
         // 读线程必须一直在：stdout 是管道，没人读就会把服务端**卡在写日志上**。
         std::thread::spawn(move || {
@@ -108,7 +142,7 @@ impl Server {
                 }
             }
         });
-        let (echo, listening) = wait_for_listening(&lines);
+        let (echo, listening) = wait_for_listening(&lines, &captured_stderr);
         let addr = parse_addr(&listening);
         Self {
             child,
@@ -169,7 +203,19 @@ impl Drop for Server {
 }
 
 /// 读启动自述直到 `listening=`，返回（之前所有行, `listening=` 那一行）。
-fn wait_for_listening(lines: &Receiver<String>) -> (Vec<String>, String) {
+///
+/// 失败时把**子进程的 stderr**一并报出来：服务端起不来时唯一的原因写在那里，
+/// 而它同时是"服务端进程 ↔ 测试进程"这条边界上最容易被丢掉的信息。
+fn wait_for_listening(
+    lines: &Receiver<String>,
+    stderr: &std::sync::Arc<std::sync::Mutex<String>>,
+) -> (Vec<String>, String) {
+    let captured = || {
+        stderr
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_else(|_| "<stderr 读线程中毒>".to_string())
+    };
     let started = Instant::now();
     let mut echo = Vec::new();
     loop {
@@ -183,11 +229,17 @@ fn wait_for_listening(lines: &Receiver<String>) -> (Vec<String>, String) {
             }
             Err(RecvTimeoutError::Timeout) => {
                 if started.elapsed() > STARTUP_TIMEOUT {
-                    unreachable!("等服务端自报 `listening=` 超时；已看到：{echo:?}");
+                    unreachable!(
+                        "等服务端自报 `listening=` 超时；已看到：{echo:?}；stderr：{}",
+                        captured()
+                    );
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                unreachable!("服务端在自报端口之前就退出了；已看到：{echo:?}");
+                unreachable!(
+                    "服务端在自报端口之前就退出了；已看到：{echo:?}；stderr：{}",
+                    captured()
+                );
             }
         }
     }
@@ -255,6 +307,23 @@ fn read_all(mut reader: impl Read) -> String {
 
 fn args(raw: &[&str]) -> Vec<String> {
     raw.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// 数据目录下**全部房间**的审计流（拼成一段文本）。
+///
+/// 房间数据在 `room-NNNNNN/ops.ndjson`（目录名是序号，与 room_id 无关），
+/// 因此这里遍历一级子目录。判据问的是"盘上有没有这段字节"，而不是"哪个房间的哪一行"。
+fn ops_on_disk(base: &Path) -> String {
+    let mut text = String::new();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return text;
+    };
+    for entry in entries.flatten() {
+        if let Ok(part) = std::fs::read_to_string(entry.path().join("ops.ndjson")) {
+            text.push_str(&part);
+        }
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------
@@ -651,5 +720,185 @@ fn a_real_server_process_reclaims_idle_rooms_and_rebuilds_them_from_disk() {
         snapshot(&carol),
         expected,
         "回收重载之后重建的权威状态必须与回收前逐字节相同"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3) 权限台账：权威侧真的拒绝，而且台账来自**配置**（G-86①）
+// ---------------------------------------------------------------------------
+
+/// **真实进程边界上的权限拒绝**：观众改不动，编辑照常，被拒的东西不落盘。
+///
+/// # 这条判据要一次证明四件事（缺一件都不够）
+///
+/// 1. **权威侧真的拒绝**：观众的插入 op 在**服务端**被拒（不是被客户端本地档住的）——
+///    客户端此时以为自己是剪辑师（跨端台账不一致，这正是门禁存在的理由）；
+/// 2. **拒绝可见且可操作**：发起端的拒绝明细里带权威侧给的理由（点名角色与能力）；
+/// 3. **拒绝没有落盘**：`ops.ndjson` 里找不到那条被拒的 op（"拒绝了但写了一半"是最坏的拒绝）；
+/// 4. **台账来自配置而不是盘上**：不带 `--role` 重启之后，同一个 actor 的同一条 op
+///    立刻能生效 —— 说明权限不是从磁盘里猜出来的，而是启动配置说了算。
+#[test]
+fn a_real_server_refuses_a_viewer_and_says_why() {
+    let dir = temp_dir("roles");
+    let server = Server::spawn(&dir, &["--role", "viewer-a=viewer"]);
+    // ① 台账必须在启动自述里看得见（配置错了不该靠"用户投诉改不动"才发现）。
+    let echo = server.echo_line("roles=");
+    assert!(
+        echo.contains("viewer-a=观众") && echo.contains("默认 剪辑师"),
+        "启动自述必须回显角色台账：{echo}"
+    );
+
+    let (mut editor_link, mut editor, _) = connect(server.addr, "editor-b");
+    let (mut viewer_link, mut viewer, _) = connect(server.addr, "viewer-a");
+
+    // 让编辑先把骨架推上去（否则后续插入会因"目标轨道不存在"被**暂缓** ——
+    // 那与权限无关，会把这条判据测错东西）。
+    for op in skeleton_ops() {
+        let _ = editor.queue(op);
+    }
+    assert!(
+        editor
+            .flush_to(&mut editor_link)
+            .unwrap_or_else(|e| unreachable!("骨架推送失败：{e}"))
+            > 0
+    );
+
+    // ② 观众：本地放行（他以为自己是剪辑师），权威侧拒绝。
+    //
+    // `insert` 走 `ClientSession::local`，**它自己就会入队**；这里因此不再调
+    // `queue`（否则同一条 op 会进队列两次，服务端回两条 accepted，计数虚高一倍）。
+    let refused_op = insert(&mut viewer, "c-refused-1");
+    assert_eq!(
+        viewer.stats().pending,
+        1,
+        "本地漏斗应当放行（否则这条判据测的是本地闸门）"
+    );
+    assert_eq!(
+        viewer
+            .flush_to(&mut viewer_link)
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}")),
+        0,
+        "观众的插入不许被权威侧接受"
+    );
+    assert_eq!(viewer.stats().pending, 0, "终局拒绝必须当场结清意图");
+    assert_eq!(
+        viewer.rejected.first().map(|(op, _)| op.id.clone()),
+        Some(refused_op.id),
+        "被结清的必须**正是**这条被拒的 op（而不是别的什么）"
+    );
+    let reason = viewer
+        .rejected
+        .first()
+        .map(|(_, notice)| notice.message.clone())
+        .unwrap_or_else(|| unreachable!("拒绝必须留下可见明细"));
+    assert!(
+        reason.contains("观众") && reason.contains("结构编辑") && reason.contains("重试也不会变"),
+        "理由必须既说清『为什么』又说清『重试没用』：{reason}"
+    );
+
+    // ③ 同一台服务端上，编辑照常（拒绝不是"服务端坏了"）。
+    //
+    // 注意：`insert` 已经入队（`local` 会入队），这里不再 `queue`。
+    // 也**不能**断言 `flush_to == 1`：它推的是**整个待确认队列**，
+    // 而骨架里"子操作先于父操作"的那几条会被暂缓并留在队列里，下一次推送会把它们带上。
+    let accepted_op = insert(&mut editor, "c-accepted");
+    assert!(
+        editor
+            .flush_to(&mut editor_link)
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"))
+            > 0,
+        "编辑的推送必须有被接受的 op"
+    );
+
+    // ④ 观众**仍然读得到**：编辑的那条插入经权威侧到达观众，
+    //    而观众自己被拒的那条**在任何人的已确认状态里都不存在**。
+    //
+    // 这一条比"客户端本地有没有它"强：客户端的已确认状态是自己算的，
+    // 而这里是**从权威侧拉回来的**（真实进程 + 真实 TCP）。
+    let pulled = viewer
+        .pull_missing(&mut viewer_link)
+        .unwrap_or_else(|e| unreachable!("观众要能拉：{e}"));
+    assert!(pulled > 0, "观众必须能拉到别人生效过的 op");
+    assert!(
+        viewer
+            .confirmed_ops(ROOM)
+            .iter()
+            .any(|op| op.id == accepted_op.id),
+        "编辑的编辑必须经权威侧到达另一端"
+    );
+    assert!(
+        !viewer
+            .confirmed_ops(ROOM)
+            .iter()
+            .any(|op| matches!(&op.kind, Operation::InsertClip(insert) if insert.clip.clip_id == "c-refused-1")),
+        "被拒的 op 不许出现在任何人的已确认状态里"
+    );
+
+    // ⑤ 盘上：被拒的 op 一个字节都不许有，而被接受的 op 必须在。
+    let on_disk = ops_on_disk(&dir);
+    assert!(
+        !on_disk.is_empty(),
+        "被接受的 op 必须落盘（一条审计流都没读到说明前面几步根本没生效）"
+    );
+    assert!(
+        !on_disk.contains("c-refused-1"),
+        "被权限拒绝的 op 不许落盘（否则重启后它会被重放成『已生效』）"
+    );
+    assert!(on_disk.contains("c-accepted"), "被接受的 op 必须落盘");
+
+    // ⑥ 用**同样的配置**重启：台账还在（重启不丢 —— 因为配置不是状态）。
+    drop(viewer_link);
+    drop(editor_link);
+    let mut server = server;
+    server.kill_now();
+    let server2 = Server::spawn(&dir, &["--role", "viewer-a=viewer"]);
+    let (mut viewer_link2, mut viewer2, backfilled) = connect(server2.addr, "viewer-a");
+    assert!(backfilled > 0, "重启后应当补发别人生效过的 op");
+    let again = insert(&mut viewer2, "c-refused-2");
+    assert_eq!(
+        viewer2
+            .flush_to(&mut viewer_link2)
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}")),
+        0,
+        "重启后台账必须还在：同一个 actor 依旧被拒"
+    );
+    assert_eq!(
+        viewer2.rejected.first().map(|(op, _)| op.id.clone()),
+        Some(again.id),
+        "重启之后的拒绝必须落在同一条 op 上"
+    );
+
+    // ⑦ 不带 `--role` 重启：同一条 op 立刻能生效 ⇒ 权限来自**启动配置**。
+    drop(viewer_link2);
+    let mut server2 = server2;
+    server2.kill_now();
+    let server3 = Server::spawn(&dir, &[]);
+    assert_eq!(
+        server3.echo_line("roles="),
+        "roles=默认 剪辑师（无例外）",
+        "没配台账时自述必须如实说『无例外』"
+    );
+    let (mut viewer_link3, mut viewer3, _) = connect(server3.addr, "viewer-a");
+    let _ = insert(&mut viewer3, "c-allowed-after-reconfig");
+    assert!(
+        viewer3
+            .flush_to(&mut viewer_link3)
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}"))
+            > 0,
+        "去掉 --role 之后同一个 actor 的编辑必须被接受"
+    );
+    assert!(
+        viewer3.rejected.is_empty() && viewer3.stats().pending == 0,
+        "这一次不许有任何拒绝（权限来自配置：配置改了，判决就跟着改）"
+    );
+    // 权威侧**真的接受了它**：盘上出现这条，而且两条被拒的一条都没有。
+    let after = ops_on_disk(&dir);
+    assert!(
+        after.contains("c-allowed-after-reconfig"),
+        "去掉 --role 之后这条 op 必须落盘（否则『能生效』只是客户端的错觉）"
+    );
+    assert!(
+        !after.contains("c-refused-1") && !after.contains("c-refused-2"),
+        "两条被拒的 op 始终不许落盘：权限只来自配置，而拒绝不留下任何字节"
     );
 }

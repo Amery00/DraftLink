@@ -15,11 +15,29 @@
 //! 被暂缓的 op（目标还没到）**同样进日志**，并标注它当时的处置 ——
 //! 这样重放时能看到完整因果，而不是一条断掉的链。
 //!
-//! # 权限占位（WS2-05）
+//! # 权限（WS2-05）：**权威侧真的会拒绝**
 //!
-//! 阶段 0/B0 **不拦截任何写入**。但每一次"本可拦截而没拦"都要留痕：
-//! [`Member::role`] + [`Role::can_write`] 的判定结果进审计流。
-//! 这样"权限矩阵是空的"这件事在日志里是**显式**的，而不是看不出来。
+//! 早先这里写的是"阶段 0/B0 不拦截任何写入，但每一次『本可拦截而没拦』都要留痕"。
+//! 那句话有两个问题，都在第 67 轮被量出来：
+//!
+//! 1. **留痕不是门禁**：任何能连上端口的人都可以把结构编辑推进权威副本，
+//!    审计只记下"它发生了"；
+//! 2. 更糟的是**这一列本身是假的**：[`ClientRoom::join`] 给每个成员都发
+//!    [`Role::default`]（`Editor`），因此 `role` 恒为 `editor`、`write_allowed`
+//!    恒为 `true` —— 一条永远为真的记录比没有记录更危险（G-61 那一族）。
+//!
+//! 现在的语义：权威侧持有 [`RolePolicy`]（actor → [`Grant`]：产品角色 + 范围），
+//! 每次推送**逐条**走同一个 [`Grant::adjudicate`]（与客户端漏斗同一份矩阵），
+//! 被拒的 op **一次都不碰内核**（不应用、不进 `seen`/`applied`），
+//! 并且拒绝**可见**：带上可操作的理由进 `repairs`、opId 进 `refused`、
+//! 审计流里记一条 `Refused`。
+//!
+//! 三条边界（都有判据/文档，且不是"以后再说"）：
+//! - **演示模式权威侧不知道**：它是会话状态（见 [`Grant`] 的说明）；
+//! - **角色是配置给的，不是客户端自报的**（身份凭证见 G-52）；
+//! - **重放已生效历史不走裁决**（[`ClientRoom::replay_accepted`]）：
+//!   今天的政策不许改写昨天的历史 —— 否则收紧角色会让重启后的权威副本**丢掉**
+//!   那些当年合法生效的编辑（那是数据丢失，不是权限收紧）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +45,7 @@ use draftlink_model::{LogicalClock, Op, OpKey, OpStatus, Project, RepairNotice, 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SyncError, SyncResult};
+use crate::governance::{refusal_notice, Grant, RolePolicy};
 use crate::message::{
     JoinRoomRequest, JoinRoomResponse, PresenceUpdateRequest, PresenceUpdateResponse,
     PullOpsRequest, PullOpsResponse, PushOpsRequest, PushOpsResponse,
@@ -34,11 +53,17 @@ use crate::message::{
 use crate::presence::PresenceRelay;
 use crate::transport::Backend;
 
-/// 房间成员的角色（**权限占位**，WS2-05）。
+/// 房间成员的角色（**权威侧粗粒度门禁**，WS2-05）。
 ///
-/// 阶段 0/B0 的语义：**只记录、不拦截**。这不是"忘了拦"，而是刻意的顺序 ——
-/// 先把"谁做了什么"记准，再谈"谁不许做什么"。反过来的话，早期就会因为权限
-/// 配置不全而挡住合法编辑（用户看到的是"我改不了"，而不是"权限还没配"）。
+/// 它是**产品角色的投影**（[`GovernanceRole::membership`]：主持人/剪辑师/助理 →
+/// `Editor`，效果师/观众 → `Viewer`），在审计流里回答"这个人当时算不算能写"。
+///
+/// ⚠️ **它不是权限的真相源**：真正决定"能写什么"的是权威侧的角色台账
+/// [`RolePolicy`]（五角色矩阵 + 助理范围），而 `Role` 只是它的一列投影。
+/// 早先这里的文档写的是"只记录、不拦截"—— 那句话当时是实话，
+/// 但它描述的是一个**可以推任意结构编辑进权威副本**的服务端（见 G-86）：
+/// 留痕不是门禁，`write_allowed` 恒为 `true`（因为 [`ClientRoom::join`] 给每个人
+/// 都发默认角色）更是把这一列变成了摆设。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Role {
     /// 只读观察者。
@@ -101,7 +126,11 @@ pub struct AuditEntry {
     pub status: OpStatus,
     /// 该 actor 的角色。
     pub role: Role,
-    /// **权限判定结果**：为 `false` 时表示"本可拦截但因权限矩阵为空而未拦"（WS2-05 占位）。
+    /// **权限裁决的结果**：`false` = 这条 op 因权限被拒（它**没有**生效）。
+    ///
+    /// 早先这里的文档写的是"为 `false` 时表示『本可拦截但因权限矩阵为空而未拦』"。
+    /// 那是一个**永远不成立**的条件描述：成员角色由 `join` 硬编码为 `Editor`，
+    /// 所以这一列恒为 `true`。现在它逐条反映真实裁决（见模块文档）。
     pub write_allowed: bool,
     /// 服务端产生的修复项（原样透传给客户端，绝不静默）。
     pub repairs: Vec<RepairNotice>,
@@ -146,6 +175,11 @@ pub struct ClientRoom {
     /// 把它当权威状态会立刻产生一个荒谬结论：一份"谁在什么时候把光标放在哪"
     /// 的永久记录 —— 那既没有产品价值，又是隐私负担。
     presence: PresenceRelay,
+    /// 权威侧的角色台账（谁能在本房间做什么）。
+    ///
+    /// 见模块文档：**它是权限的真相源**，`Member::role` 只是它的投影。
+    /// 默认 = 所有人剪辑师 ⇒ 接上裁决不改变既有行为。
+    policy: RolePolicy,
 }
 
 /// 一次补发默认返回的最大条数（CHG-2026-001）。
@@ -185,7 +219,30 @@ impl ClientRoom {
             applied: BTreeSet::new(),
             backfill_limit: limit.clamp(1, MAX_BACKFILL_LIMIT),
             presence: PresenceRelay::new(),
+            // 默认台账 = 所有人剪辑师：**这一行是"接上权限不改变既有行为"的全部实现**。
+            policy: RolePolicy::default(),
         }
+    }
+
+    /// 换掉角色台账（builder；见 [`RolePolicy`] 为什么不可运行期变更）。
+    ///
+    /// 典型用法（服务端）：`ClientRoom::new(..).with_role_policy(policy)`。
+    #[must_use]
+    pub fn with_role_policy(mut self, policy: RolePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// 当前的角色台账（只读）。
+    #[must_use]
+    pub fn role_policy(&self) -> &RolePolicy {
+        &self.policy
+    }
+
+    /// 某个 actor 此刻的授权（诊断与审计用）。
+    #[must_use]
+    pub fn grant_of(&self, actor: &str) -> &Grant {
+        self.policy.grant_of(actor)
     }
 
     /// 当前的一次补发条数上界。
@@ -242,11 +299,15 @@ impl ClientRoom {
             });
         }
         let clock = self.store.clock.clone();
+        // 成员的身份来自**权威侧的台账**；`role` 是它的粗粒度投影。
+        // 早先这里硬编码 `Role::default()`，于是每个成员都是 Editor ——
+        // 审计流里的 `role`/`write_allowed` 两列因此恒为 `editor`/`true`。
+        let grant = self.policy.grant_of(&request.actor).clone();
         self.members.insert(
             request.actor.clone(),
             Member {
                 actor: request.actor.clone(),
-                role: Role::default(),
+                role: grant.role().membership(),
                 client_version: request.client_version.clone(),
                 protocol_version: request.protocol_version.clone(),
                 joined_at: clock,
@@ -284,10 +345,17 @@ impl ClientRoom {
             .collect()
     }
 
-    /// 推送 op：逐条应用、逐条记账，回复被接受的 opId 与修复项。
+    /// 推送 op：**逐条裁决**、逐条应用、逐条记账，回复被接受的 opId、被拒的 opId 与修复项。
     ///
     /// **同一批里的顺序就是权威顺序**：客户端推送的顺序会被原样记入审计流，
     /// 因此 `replay` 能精确重建。
+    ///
+    /// # 裁决跑在**动任何东西之前**（顺序是契约的一部分）
+    ///
+    /// 被权限拒绝的 op **一次都不碰内核**：不调 `TimelineStore::apply`，
+    /// 因此不进 `seen`、不进 `applied`、不改状态指纹、不进暂缓队列。
+    /// "拒绝了但改了一半"是最坏的一种拒绝 —— 它让"我有没有权限"这个问题
+    /// 变成"我改了一半，不知道哪一半生效了"。
     pub fn push(&mut self, request: &PushOpsRequest) -> SyncResult<PushOutcome> {
         if request.room_id != self.room_id {
             return Err(SyncError::RoomMismatch {
@@ -295,12 +363,10 @@ impl ClientRoom {
                 actual: request.room_id.clone(),
             });
         }
-        let role = self
-            .members
-            .get(&request.actor)
-            .map(|m| m.role)
-            .unwrap_or_default();
-        let write_allowed = role.can_write();
+        // 本批次的授权：按 actor 取一次（台账不可变，因此批内不会变）。
+        // `role` 是它的**粗粒度投影** —— 只是审计流里那一列，不是门禁本身。
+        let grant = self.policy.grant_of(&request.actor).clone();
+        let role = grant.role().membership();
 
         let mut accepted = Vec::new();
         let mut refused = Vec::new();
@@ -308,14 +374,35 @@ impl ClientRoom {
         let mut statuses = BTreeMap::new();
 
         for op in &request.ops {
-            self.server_seq = self.server_seq.saturating_add(1);
-            let outcome = self.store.apply(op);
-            let status = outcome.status;
+            // ① 先裁决。拒绝时不碰内核，只记审计 + 让拒绝可见。
+            let verdict = grant.adjudicate(&self.store.timeline, &op.kind);
+            if !verdict.is_allowed() {
+                let notice = refusal_notice(op.id.clone(), &verdict);
+                self.server_seq = self.server_seq.saturating_add(1);
+                self.audit.push(AuditEntry {
+                    room_id: self.room_id.clone(),
+                    pushed_by: request.actor.clone(),
+                    server_seq: self.server_seq,
+                    op: op.clone(),
+                    // `Refused` = "重试也不会成立"（在角色不变的前提下确实如此）。
+                    // 与内核自己的 `Refused` 用同一个状态，是因为**客户端侧的处置相同**
+                    //（移出待确认 + 记一条可见原因）；两者的区别在审计流里看得见：
+                    // 权限拒绝带 `write_allowed: false`，而且它的**理由规则名**是
+                    // `permission_refused`（内核的拒绝是别的规则名）。
+                    status: OpStatus::Refused,
+                    role,
+                    write_allowed: false,
+                    repairs: vec![notice.clone()],
+                });
+                repairs.push(notice);
+                refused.push(op.id.clone());
+                statuses.insert(op.key(), OpStatus::Refused);
+                continue;
+            }
+
+            let (status, produced) = self.record_pushed(&request.actor, op, role);
             match status {
-                OpStatus::Applied => {
-                    self.applied.insert(op.key());
-                    accepted.push(op.id.clone());
-                }
+                OpStatus::Applied => accepted.push(op.id.clone()),
                 // 幂等命中：仍然回复"已接受" —— 否则客户端会永远不敢把这条意图
                 // 标为已确认，于是"重连后 pending 归零"这条判据永远达不到。
                 //
@@ -352,18 +439,8 @@ impl ClientRoom {
                 // 而它连"为什么"都拿不到（B-51）。
                 OpStatus::Refused => refused.push(op.id.clone()),
             }
-            repairs.extend(outcome.repairs.iter().cloned());
+            repairs.extend(produced);
             statuses.insert(op.key(), status);
-            self.audit.push(AuditEntry {
-                room_id: self.room_id.clone(),
-                pushed_by: request.actor.clone(),
-                server_seq: self.server_seq,
-                op: op.clone(),
-                status,
-                role,
-                write_allowed,
-                repairs: outcome.repairs,
-            });
         }
         // 一批投递落定后重放暂缓队列（乱序到达的必需品）。
         let _ = self.store.drain_deferred();
@@ -376,6 +453,53 @@ impl ClientRoom {
             },
             statuses,
         })
+    }
+
+    /// 应用一条 op 并记账（审计 + 幂等 + 内核应用），返回内核状态与它产出的修复项。
+    ///
+    /// 它是**推送路径与重放路径共用的那一半** —— 两条路径的差别只有"要不要先裁决"，
+    /// 而"怎么应用、怎么记账"必须一模一样（抄两遍的话，重放出来的状态会在某个细节上
+    /// 与推送路径不同，而那种差异只在重启后出现）。
+    fn record_pushed(&mut self, actor: &str, op: &Op, role: Role) -> (OpStatus, Vec<RepairNotice>) {
+        self.server_seq = self.server_seq.saturating_add(1);
+        let outcome = self.store.apply(op);
+        let status = outcome.status;
+        if status == OpStatus::Applied {
+            self.applied.insert(op.key());
+        }
+        let produced = outcome.repairs;
+        self.audit.push(AuditEntry {
+            room_id: self.room_id.clone(),
+            pushed_by: actor.to_string(),
+            server_seq: self.server_seq,
+            op: op.clone(),
+            status,
+            role,
+            // 走到这里说明**权限裁决放行了**（被拒的 op 根本到不了这个函数）。
+            write_allowed: true,
+            repairs: produced.clone(),
+        });
+        (status, produced)
+    }
+
+    /// **重放一条已经生效过的 op**（从盘上的审计流重建权威状态）。
+    ///
+    /// # 为什么它**不走**权限裁决（这是一条数据安全纪律，不是省事）
+    ///
+    /// 审计流里的 op 是**当年合法生效过**的。今天的政策收紧（例如把某人降为观众）
+    /// 不许改写昨天的历史：如果重放也裁决，那么"降级 + 重启"会让权威副本**丢掉**
+    /// 那些编辑 —— 而客户端盘上、服务端盘上都还有它们，只有内存里的权威状态少了
+    /// 一段。那不是"权限变严格"，那是**数据丢失**（§5.2 的最高优先级）。
+    ///
+    /// 因此重放是一条**独立入口**，而不是"把 `push` 的 actor 换成别人"：
+    /// 后者的语义是"这个人现在推了这些 op"，而重放的语义是"这些 op 已经发生过了"。
+    pub fn replay_accepted(&mut self, op: &Op) {
+        let role = self
+            .members
+            .get(op.actor())
+            .map(|member| member.role)
+            .unwrap_or_default();
+        let _ = self.record_pushed(op.actor(), op, role);
     }
 
     /// 拉取缺失的 op（同样**至多 [`Self::backfill_limit`] 条**，CHG-2026-001）。

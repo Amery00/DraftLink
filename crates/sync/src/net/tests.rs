@@ -71,8 +71,13 @@ fn clip(clip_id: &str) -> Clip {
 ///
 /// 房间先用骨架的引导 op 建轨：空工程里插入会因为"目标轨道不存在"被暂缓。
 fn start_server() -> std::net::SocketAddr {
+    start_server_with_policy(crate::governance::RolePolicy::default())
+}
+
+/// 同上，但带一份**角色台账**（权限判据用：观众在真 socket 上必须被权威拒绝）。
+fn start_server_with_policy(policy: crate::governance::RolePolicy) -> std::net::SocketAddr {
     let project = Project::empty("proj-net", "网络测试");
-    let mut room = ClientRoom::new("room-net", project);
+    let mut room = ClientRoom::new("room-net", project).with_role_policy(policy);
     let bootstrap = draftlink_model::skeleton_timeline("bootstrap");
     for op in crate::confirmed_ops_of(&bootstrap, "room-net") {
         let _ = room.push(&PushOpsRequest {
@@ -177,6 +182,93 @@ fn an_op_travels_over_a_real_socket_and_comes_back() {
     // 帧计数证明字节真的在 socket 上走了。
     assert!(transport.frames_sent() >= 3, "至少 join + push + pull 三帧");
     assert_eq!(transport.frames_received(), transport.frames_sent());
+}
+
+/// **观众在真 socket 上被权威拒绝**：拒绝带理由、且权威侧一个字节都不变。
+///
+/// # 为什么这一层不能省（它和 L1 的差别是"边界"）
+///
+/// L1 里"房间拒绝观众"是同一个进程内的函数调用；而真实部署里这条判决要过
+/// **真实 TCP + 帧编码**才能回到发起端。判据逐条检查三件事：
+/// ① 权威侧拒绝（不是客户端自己档的 —— 客户端这边以为自己是剪辑师）；
+/// ② 拒绝的**理由**经线格式原样回到发起端（点名角色与能力）；
+/// ③ 权威状态不变：同一台服务端上另一个编辑照常生效，而被拒的那条谁也拉不到。
+#[test]
+fn a_viewer_is_refused_by_the_authority_over_a_real_socket() {
+    let policy = crate::governance::RolePolicy::default().assign(
+        "viewer-a",
+        crate::governance::Grant::parse_spec("viewer")
+            .unwrap_or_else(|e| unreachable!("配置串必须合法：{e}")),
+    );
+    let addr = start_server_with_policy(policy);
+    let (mut viewer, mut viewer_session, _) = connected_client(addr, "viewer-a");
+    let (mut editor, mut editor_session, _) = connected_client(addr, "editor-b");
+
+    // 观众：本地放行（他以为自己是剪辑师），权威侧必须拒绝。
+    //
+    // 注意 `insert_clip` 走的是 `local` —— **它自己就会入队**（见 `ClientSession::local`），
+    // 再调一次 `queue` 会把同一条 op 放进队列两次，于是服务端会回两条 accepted
+    // （第二条是幂等命中）——那会让"计数"看起来对不上，掩盖真正的断言。
+    let refused = viewer_session
+        .insert_clip(clip("clip-viewer"), Anchor::tail(), DeletePolicy::Recycle)
+        .unwrap_or_else(|e| unreachable!("插入失败：{e}"));
+    assert_eq!(
+        viewer_session.stats().pending,
+        1,
+        "本地漏斗应当放行 —— 否则这条判据测的是本地闸门，不是权威侧"
+    );
+    assert_eq!(
+        viewer_session
+            .flush_to(&mut viewer)
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}")),
+        0,
+        "观众的插入不许被权威侧接受"
+    );
+    assert_eq!(viewer_session.stats().pending, 0, "终局拒绝必须当场结清");
+    let reason = viewer_session
+        .rejected
+        .first()
+        .map(|(_, notice)| notice.message.clone())
+        .unwrap_or_else(|| unreachable!("拒绝必须留下可见明细"));
+    assert!(
+        reason.contains("观众") && reason.contains("结构编辑"),
+        "权威侧的理由必须过 socket 原样到达：{reason}"
+    );
+
+    // 编辑照常（拒绝不是"服务端坏了"）。
+    let allowed = editor_session
+        .insert_clip(clip("clip-editor"), Anchor::tail(), DeletePolicy::Recycle)
+        .unwrap_or_else(|e| unreachable!("插入失败：{e}"));
+    assert_eq!(
+        editor_session
+            .flush_to(&mut editor)
+            .unwrap_or_else(|e| unreachable!("推送不该失败：{e}")),
+        1,
+        "编辑必须照常被接受"
+    );
+
+    // 观众拉得到编辑的 op（只读没被破坏），但拉不到自己被拒的那条。
+    let pulled = viewer
+        .pull_ops(PullOpsRequest {
+            room_id: "room-net".to_string(),
+            actor: "viewer-a".to_string(),
+            have: Vec::new(),
+        })
+        .unwrap_or_else(|e| unreachable!("观众要能拉：{e}"));
+    assert!(
+        pulled
+            .ops
+            .iter()
+            .any(|candidate| candidate.id == allowed.id),
+        "编辑的改动必须能到达观众"
+    );
+    assert!(
+        !pulled
+            .ops
+            .iter()
+            .any(|candidate| candidate.id == refused.id),
+        "被拒的 op 不许随补发回来（否则会变成每轮重发同一条永不生效的 op）"
+    );
 }
 
 /// **两个客户端连同一个服务端**：alice 推的 op，bob 在**另一条连接**上拉到。
