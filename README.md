@@ -100,6 +100,7 @@ pnpm -r typecheck; pnpm -r test                               # TS
 node scripts/check-codegen-consistency.mjs                    # 生成物/版本一致性
 node scripts/check-doc-links.mjs                              # 文档相对引用全部存在（G-31）
 node scripts/check-version-adr.mjs                            # 改工具链真相源必须附 ADR（G-17）
+node scripts/check-ui-shell-contract.mjs                      # 前端 ↔ 外壳命令契约（G-88）
 ```
 
 ### 5. 提 PR

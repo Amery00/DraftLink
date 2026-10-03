@@ -436,3 +436,86 @@ body {
 .dl-app__hint {
   color: var(--dl-text-dim);
 }
+
+/* ---------------------------------------------------------------------------
+ * 效果意图面板（G-84 / G-88）：清单 + 标注表单 + 拒绝理由。
+ * 样式刻意朴素：这一屏要先"说清楚"，好看是后面的事。
+ * ------------------------------------------------------------------------- */
+
+.effect-intents {
+  border-top: 1px solid var(--dl-border);
+  background: var(--dl-bg-elevated);
+  padding: 8px 12px 12px;
+  font-size: 12px;
+  max-height: 32vh;
+  overflow: auto;
+}
+
+.effect-intents__header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.effect-intents__header h2 {
+  font-size: 13px;
+  margin: 0;
+}
+
+.effect-intents__hint {
+  color: var(--dl-text-dim);
+  margin: 4px 0 8px;
+}
+
+.effect-intents__error {
+  color: var(--dl-danger);
+  white-space: pre-wrap;
+  margin: 4px 0;
+}
+
+.effect-intents__notice {
+  color: var(--dl-soft-lock);
+  margin: 4px 0;
+}
+
+.effect-intents__form {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+
+.effect-intents__form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--dl-text-dim);
+}
+
+.effect-intents__form input {
+  background: var(--dl-bg-track);
+  border: 1px solid var(--dl-border);
+  color: var(--dl-text);
+  padding: 2px 4px;
+  font-size: 12px;
+  width: 12em;
+}
+
+.effect-intents__group h3 {
+  font-size: 12px;
+  margin: 8px 0 2px;
+  color: var(--dl-accent);
+}
+
+.effect-intents__group ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.effect-intents__group li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  line-height: 1.8;
+}

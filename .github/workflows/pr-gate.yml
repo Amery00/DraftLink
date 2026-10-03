@@ -21,6 +21,7 @@
 #   · scripts/check-codegen-consistency.mjs  ← codegen-consistency / pr-policy
 #   · scripts/check-pr-template.mjs          ← pr-policy
 #   · scripts/check-doc-links.mjs            ← docs-links
+#   · scripts/check-ui-shell-contract.mjs    ← ui-typecheck（G-88：前端 ↔ 外壳命令契约）
 #   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
 #     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
 #
@@ -155,6 +156,12 @@ jobs:
             echo "::error::缺少根 Cargo.toml"; exit 1
           fi
           cargo test --workspace --lib --bins
+
+      # G-88：前端与外壳之间的**真实 IPC 派发**判据住在 `tests/`（集成测试目标），
+      # 因此 `--lib --bins` 覆盖不到它 —— 不显式跑一次，它就成了"只在本地绿"的那种判据（G-73 的形态）。
+      # 它用 `tauri::test` 的假运行时，不需要窗口也不需要事件循环。
+      - name: 外壳 IPC 契约（真实派发；G-88）
+        run: cargo test -p draftlink-desktop --test ipc_invoke_contract -- --nocapture
 
   # --------------------------------------------------------------------------
   # 3) test-l2：L2 属性测试（限时 / 限例数）
@@ -327,6 +334,13 @@ jobs:
 
       - name: vitest
         run: pnpm -r --if-present test
+
+      - name: 前端 ↔ 外壳命令契约（G-88）
+        # 命令名在前端是字符串、在外壳是函数名；参数键在外壳是 snake_case 形参、
+        # 在前端必须是 Tauri v2 认的 camelCase。两边失配只会得到运行时的
+        # `not found` / `missing required key`（B-75 实测：声明 25 条、注册 23 条）。
+        # 纯文本解析、不依赖 node_modules ⇒ 没网也能跑，不会变成静默的假通过。
+        run: node scripts/check-ui-shell-contract.mjs
 
   # --------------------------------------------------------------------------
   # 6) build-three-targets：Windows / macOS / Linux 三端构建

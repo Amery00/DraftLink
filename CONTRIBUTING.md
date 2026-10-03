@@ -99,6 +99,7 @@ pnpm -r test
 node scripts/check-codegen-consistency.mjs                   # 版本 + 生成物 + 契约文档索引
 node scripts/check-doc-links.mjs                             # 文档相对引用全部存在（G-31）
 node scripts/check-version-adr.mjs                           # 改工具链真相源必须附 ADR（G-17）
+node scripts/check-ui-shell-contract.mjs                     # 前端 ↔ 外壳命令契约（G-88）
 node scripts/verify-provenance.mjs --selftest                # 投影记录格式校验（自检样例）
 
 # ---------- 工具链环境（换机器/首次开工） ----------

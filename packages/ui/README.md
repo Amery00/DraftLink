@@ -75,8 +75,11 @@ pnpm --filter @draftlink/ui exec vite        # 打开它打印的 http://localho
 | `src/timeline/Timeline.tsx` | 渲染轨道/片段/幽灵态；pointer events + 指针捕获 | 拖动只回调 `onMoveIntent`；`locked` 不阻止编辑 |
 | `src/timeline/RepairBanner.tsx` | 修复可见化提示条（中文说明 + 修复前/后对比） | 未知规则也照显示，绝不吞提示 |
 | `src/timeline/PresenceLayer.tsx` | 协作者光标 / 区间高亮 / 软占用徽标 | 整层 `pointer-events: none`；文案是「XX 正在调整」，不是「锁定」 |
-| `src/effects/effectIntents.ts` | 效果意图的**展示模型 + 外壳桥**（严格解析清单 JSON、秒→整数微秒、按种类分组、提交标注） | 缺字段 / 类型不对 / `count` 与条数不一致**一律报错**（不许猜默认值）；桥由宿主注入（本包**不依赖** `@tauri-apps/api`） |
+| `src/effects/effectIntents.ts` | 效果意图的**展示模型 + 外壳桥**（严格解析清单 JSON、秒→整数微秒、按种类分组、提交标注） | 缺字段 / 类型不对 / `count` 与条数不一致**一律报错**（不许猜默认值）；命令名与参数键取自 `src/shell/shellContract.ts`（两端一致由脚本判） |
 | `src/effects/EffectIntentPanel.tsx` | 效果意图面板：清单（含"投出去会写成什么名字"）+ 标注 + 删除 + **拒绝理由原样显示** | 不猜数据、不静默失败；`intentRowText` 是"这一行说了什么"的唯一实现 |
+| `src/shell/shellContract.ts` | 前端 ↔ 外壳的**命令契约表**（命令名 + 参数键，前端侧的**唯一**一份） | 参数键必须是外壳形参名的 camelCase（Tauri v2 默认）；与 `ipc.rs` 的一致性由 `scripts/check-ui-shell-contract.mjs` 判 |
+| `src/shell/tauriHost.ts` | 宿主接线（G-88）：探测 `window.__TAURI_INTERNALS__.invoke` → 真桥；探不到 ⇒ 一句**人话** | 探测的必须是**库真正读的那个全局**；拒绝理由归一化（空/`null`/`{}` 一律说成"外壳没给理由"） |
+| `src/shell/EffectIntentsSection.tsx` | 把面板挂进外壳：在外壳里给真桥，不在外壳里**显示原因** | 不在外壳里**不摆**能点的表单（空清单 ≠ 拿不到外壳） |
 | `src/App.tsx` | 演示外壳：只读快照 + 意图账本 + 提示条 + 缩放/滚动 | 不写模型；ack 模拟按钮只清本地意图 |
 | `src/App.css` | 深色剪映式最小样式 | 幽灵态 = 半透明 + 虚线；软占用不加遮罩 |
 
@@ -167,6 +170,7 @@ pnpm --filter @draftlink/ui run build
 | `vite` | `6.3.5` | 支持 Node 24；`vite.config.ts` 不使用 `import.meta.dirname`，因此不依赖 Node 类型 |
 | `@vitejs/plugin-react` | `4.3.4` | 与 Vite 6 配套 |
 | `vitest` | `3.2.4` | 与 Vite 6 配套；测试不需要 DOM 环境，故不引入 `jsdom` |
+| `@tauri-apps/api` | `2.11.1` | **唯一的运行期依赖新增**（G-88）：与外壳的 `tauri` crate `2.11.6` 同一个次版本族；只用它的 `core` 的 `invoke`（`src/shell/tauriHost.ts`）。**没有它，前端就得自己去读 `window.__TAURI_INTERNALS__`** —— 那是内部实现，不该由我们复制一份 |
 
 **没有引入任何第三方状态库**（无 Redux / Zustand / Jotai / MobX / immer）：状态只有
 「已确认快照（只读）+ 未确认意图账本（`UiIntentSet`）」，`useState`/`useMemo` 足够。
@@ -212,3 +216,12 @@ pnpm --filter @draftlink/ui run build
 - 兜底：缺 `derived` → `derived_missing` 且**跳过渲染**；`duration ≤ 0` → `duration_invalid`；
   锚点不存在 → `anchor_unresolved`；意图引用不存在的片段/轨道 → 诊断；
 - 缩放/滚动：`x = 微秒→像素 − 滚动偏移`、极短片段保底宽度、内容宽度留白、像素↔微秒截断。
+
+`src/effects/effectIntents.test.ts` / `EffectIntentPanel.test.tsx` / `src/shell/*.test.ts(x)`
+- 效果意图：严格解析的三条拒绝路径、秒→整数微秒、按种类分组、提交（成功 / 本地拦截 / 外壳原话）、
+  面板四种状态（有数据 / 空 / 未读取 / 一行说什么）；
+- **宿主接线（G-88）**：`probeHost`（有通道 / 通道坏 / 不给 `isTauri` 面子）、
+  `openShellBridge`（不在外壳里就说清原因）、**真库 `invoke` 落在那条假通道上**（命令名与参数键逐个对）、
+  拒绝理由归一化（字符串原样 / `Error` / 结构化对象 / 六种"没有理由"的值 ⇒ 点名它是缺陷）、
+  两条渲染分支（外壳里给面板、不在外壳里只给原因）。
+  这些判据在 `node` 环境里跑 —— 不需要 DOM、不需要窗口。

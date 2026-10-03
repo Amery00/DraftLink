@@ -22,6 +22,7 @@
 #
 # 📌 引用脚本（均已存在于 scripts/）：
 #   · scripts/check-codegen-consistency.mjs  · scripts/check-pr-template.mjs
+#   · scripts/check-ui-shell-contract.mjs    ← ui-typecheck（G-88：前端 ↔ 外壳命令契约）
 #   · scripts/compare-perf.mjs   ← L4 基线对比（用对比不用绝对值，§4.2 规则 2）
 # ============================================================================
 
@@ -99,6 +100,10 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - name: L1 单元测试
         run: cargo test --workspace --lib --bins
+
+      # G-88：集成测试目标不在 `--lib --bins` 里（说明见 pr-gate.yml 同一处）。
+      - name: 外壳 IPC 契约（真实派发；G-88）
+        run: cargo test -p draftlink-desktop --test ipc_invoke_contract -- --nocapture
 
   test-l2:
     name: test-l2（L2 属性，全量例数）
@@ -186,6 +191,13 @@ jobs:
         run: pnpm -r --if-present typecheck
       - name: vitest
         run: pnpm -r --if-present test
+
+      - name: 前端 ↔ 外壳命令契约（G-88）
+        # 与 pr-gate 的同一步是**同一条判据**（见 pr-gate.yml 的详细说明）：
+        # 命令名与参数键在两端各写一遍，失配只会在运行时炸（B-75）。
+        # nightly 也要有，理由与「服务端集成」那一步相同：它跑在主干合并之后
+        # （push main + 定时），能抓住"过了 PR 门禁之后才被改歪"的契约漂移。
+        run: node scripts/check-ui-shell-contract.mjs
 
   build-three-targets:
     name: build-three-targets（${{ matrix.os }}）

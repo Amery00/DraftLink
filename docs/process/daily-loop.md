@@ -99,6 +99,7 @@ pnpm -r test
 node scripts/check-codegen-consistency.mjs
 node scripts/check-doc-links.mjs
 node scripts/check-version-adr.mjs     # 改了工具链真相源就必须附 ADR（G-17）
+node scripts/check-ui-shell-contract.mjs  # 前端 ↔ 外壳命令契约（G-88）
 ```
 
 - L2 本地跑"快档"（限例数），CI 跑限时版本；两者用例集相同，只是 `PROPTEST_CASES` 不同。

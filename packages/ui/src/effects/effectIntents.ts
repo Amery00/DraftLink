@@ -7,10 +7,13 @@
  *    都**报错**，绝不"取个默认值凑合用"。理由与内核侧同一条纪律：猜一个默认值会让
  *    "界面显示得挺好、剪映里什么都没有"以最难查的方式发生。
  * 2. **把外壳的调用包成一个可注入的接口**（[`ShellBridge`]）：
- *    `packages/ui` **不依赖 `@tauri-apps/api`**（它有 0 处 `invoke`），
- *    因此真实调用由宿主注入 —— 这样面板可以在 vitest 里被完整判据覆盖，
- *    而宿主接线（真正的 `invoke`）是另一件明确的事（见 G-88）。
+ *    本文件自己**不** `import` 任何 Tauri 东西，真实调用由宿主注入 ——
+ *    这样面板可以在 `node` 测试环境里被完整判据覆盖。
+ *    宿主那一段接线住在 [`../shell/tauriHost.ts`](../shell/tauriHost.ts)（G-88），
+ *    命令名与参数键住在 [`../shell/shellContract.ts`](../shell/shellContract.ts)（两端一致由脚本判）。
  */
+
+import { SHELL_COMMANDS, removeEffectIntentArgs, setEffectIntentArgs } from '../shell/shellContract';
 
 /** 一条效果意图（外壳 `effect_intents` 命令的每一行）。 */
 export interface EffectIntentView {
@@ -60,29 +63,28 @@ export type InvokeFn = (
   args?: Record<string, unknown>,
 ) => Promise<unknown>;
 
-/** 把一条 `invoke` 包成 [`ShellBridge`]（宿主接线用；本包自己不引 Tauri 依赖）。 */
+/** 把一条 `invoke` 包成 [`ShellBridge`]（宿主接线用；本文件不引 Tauri 依赖）。 */
 export function createShellBridge(invoke: InvokeFn): ShellBridge {
   return {
     async list(): Promise<string> {
-      return asText(await invoke('effect_intents'), 'effect_intents');
+      return asText(await invoke(SHELL_COMMANDS.list.command), SHELL_COMMANDS.list.command);
     },
     async annotate(draft: EffectIntentDraft): Promise<string> {
-      return asText(
-        await invoke('build_set_effect_intent_op', {
-          intentId: draft.intentId,
-          kind: draft.kind,
-          label: draft.label,
-          atUs: secondsToMicros(draft.atSeconds),
-          durationUs: secondsToMicros(draft.durationSeconds),
-          trackId: draft.trackHint,
-        }),
-        'build_set_effect_intent_op',
-      );
+      const args = setEffectIntentArgs({
+        intentId: draft.intentId,
+        kind: draft.kind,
+        label: draft.label,
+        // 秒 → 微秒的换算**只在这一处**：界面上给人看的是秒，线路上是整数微秒。
+        atUs: secondsToMicros(draft.atSeconds),
+        durationUs: secondsToMicros(draft.durationSeconds),
+        trackHint: draft.trackHint,
+      });
+      return asText(await invoke(SHELL_COMMANDS.annotate.command, args), SHELL_COMMANDS.annotate.command);
     },
     async remove(intentId: string): Promise<string> {
       return asText(
-        await invoke('build_remove_effect_intent_op', { intentId }),
-        'build_remove_effect_intent_op',
+        await invoke(SHELL_COMMANDS.remove.command, removeEffectIntentArgs(intentId)),
+        SHELL_COMMANDS.remove.command,
       );
     },
   };

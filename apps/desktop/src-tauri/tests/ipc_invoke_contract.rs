@@ -1,0 +1,269 @@
+//! 前端 ↔ 外壳的**真实 IPC 派发**判据（G-88）。
+//!
+//! # 为什么需要这一层（它补的是哪一段）
+//!
+//! G-84 把效果意图的入口做完了，G-88 记的是"前端与外壳之间没有桥"。桥写出来之后，
+//! 还有一件事**只有这一层能证明**：前端那些**字符串**（命令名、参数键）在 Tauri 的
+//! 真实派发里到底认不认。
+//!
+//! 为什么不能靠面板的 vitest 判据：那边的 `invoke` 是我们自己写的假函数 ——
+//! 它当然接受任何键。而 Tauri v2 的规则是"Rust 形参 `at_us` 在 JS 里必须写成 `atUs`"
+//! （`tauri-macros` 默认 `ArgumentCase::Camel`，把标识符转成 lowerCamelCase 再作为
+//! payload 的键去 `v.get(key)`）。写成 `at_us` 的后果是运行时一句
+//! `invalid args ... missing required key atUs` —— 而那要**在真实窗口里点一下**才会出现。
+//!
+//! 本文件用 `tauri::test` 的假运行时把这条链路真的跑一遍：**没有窗口、没有事件循环**，
+//! 但走的是 `#[tauri::command]` + `generate_handler!` 的**同一份**生成代码
+//! （`draftlink_ipc_handler!()` 就是 `main.rs` 用的那个宏）。
+//!
+//! # 这里判的与不判的（诚实边界）
+//!
+//! - **判**：命令名可达、参数键的形状（camelCase）、`Option` 可省、返回值是那串 JSON 文本、
+//!   以及"标一条 → 立刻在清单里看得见"这条链路里**每条字段名**都是前端解析器要求的那几个。
+//! - **不判**：像素与真实 webview（那要真窗口，属 G-48 的人机验证）。
+//!   也就是说本文件把"真实窗口里点一下"缩到只剩"渲染与点击"两件事。
+//!
+//! 追踪条目：WS5、WS4-03、G-84、G-88。
+
+// 测试代码允许 unwrap/expect/panic —— 它们失败的方式就是"测试红"（与 `ipc.rs` 的测试模块同一条）。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Mutex;
+
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+use tauri::webview::InvokeRequest;
+use tauri::WebviewWindow;
+
+/// 造一个挂着**真实命令处理器**的假外壳。
+///
+/// 两个刻意的选择：
+/// - `manage(Mutex::new(ShellState::new(..)))`：`main.rs` 是在 `setup` 里 manage 的，
+///   而 `setup` 只在 `app.run` 时执行（这里不跑事件循环）⇒ 状态必须在这里显式挂上，
+///   否则会得到 "state not managed for field `state`" 而不是我们要判的东西。
+/// - `noop_assets()`：不加载任何前端产物 —— 这一层判的是 IPC，不是页面。
+fn shell_app() -> tauri::App<tauri::test::MockRuntime> {
+    mock_builder()
+        .manage(Mutex::new(draftlink_desktop::ShellState::new(
+            "local-actor",
+        )))
+        .invoke_handler(draftlink_desktop::draftlink_ipc_handler!())
+        .build(mock_context(noop_assets()))
+        .expect("假外壳应当能建起来（没有窗口、没有事件循环）")
+}
+
+fn webview(app: &tauri::App<tauri::test::MockRuntime>) -> WebviewWindow<tauri::test::MockRuntime> {
+    tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+        .build()
+        .expect("假窗口应当能建起来")
+}
+
+/// 构造一次 IPC 调用。
+///
+/// `url` 必须是**本地来源**：Tauri 会按平台判定"这次调用是不是来自本地页面"，
+/// 判成非本地就在命令到达之前挡掉（那看起来像命令不存在）。
+/// 平台约定与 tauri 自己的测试一致：Windows/Android 用 `http://tauri.localhost`，
+/// 其它平台用 `tauri://localhost` —— 写死一个平台的那种写法会在另一个平台的门禁上红。
+fn request(cmd: &str, body: serde_json::Value) -> InvokeRequest {
+    #[cfg(any(windows, target_os = "android"))]
+    const LOCAL_ORIGIN: &str = "http://tauri.localhost";
+    #[cfg(not(any(windows, target_os = "android")))]
+    const LOCAL_ORIGIN: &str = "tauri://localhost";
+    InvokeRequest {
+        cmd: cmd.to_string(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        url: LOCAL_ORIGIN.parse().expect("这个 URL 是常量，必须能解析"),
+        body: InvokeBody::Json(body),
+        headers: Default::default(),
+        invoke_key: INVOKE_KEY.to_string(),
+    }
+}
+
+/// 调一条命令并把它返回的 **JSON 文本**取出来（外壳的命令统一返回 `Result<String, String>`）。
+fn invoke_text(
+    webview: &WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<String, serde_json::Value> {
+    let response = get_ipc_response(webview, request(cmd, body))?;
+    response
+        .deserialize::<String>()
+        .map_err(|error| serde_json::Value::String(error.to_string()))
+}
+
+/// **前端实际发的那一份 payload**（与 `packages/ui/src/shell/shellContract.ts` 逐键一致）。
+///
+/// 刻意写成字面量而不是由某个函数推导：这份字面量就是"前端会发什么"的**声明**，
+/// 它变了就该有人来改这里 —— 而 `scripts/check-ui-shell-contract.mjs` 会比对两端的键名。
+fn annotate_payload() -> serde_json::Value {
+    serde_json::json!({
+        "intentId": "intent-1",
+        "kind": "transition",
+        "label": "淡入淡出",
+        "atUs": 1_250_000,
+        "durationUs": 500_000,
+        "trackId": "track-video-1",
+    })
+}
+
+#[test]
+fn the_front_end_payload_reaches_the_real_handler() {
+    let app = shell_app();
+    let window = webview(&app);
+    let op_text = invoke_text(&window, "build_set_effect_intent_op", annotate_payload())
+        .expect("前端那份 payload 必须被真实处理器接受");
+    // 返回的是 op 的 JSON 文本（前端把它交回 `apply_op`），内容里必须有我们标的那条。
+    assert!(
+        op_text.contains("intent-1"),
+        "op 文本里应当有意图 id：{op_text}"
+    );
+    assert!(
+        op_text.contains("transition"),
+        "op 文本里应当有效果种类：{op_text}"
+    );
+}
+
+#[test]
+fn annotating_then_listing_shows_exactly_the_fields_the_front_end_demands() {
+    let app = shell_app();
+    let window = webview(&app);
+    invoke_text(&window, "build_set_effect_intent_op", annotate_payload())
+        .expect("标注应当被接受（本机角色是主持人）");
+
+    let listing =
+        invoke_text(&window, "effect_intents", serde_json::json!({})).expect("清单命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&listing).expect("清单必须是 JSON");
+
+    // `packages/ui/src/effects/effectIntents.ts` 的解析器**要求**这 8 个字段全在，
+    // 少一个就在界面上抛错。这里逐条对：两端说的必须是同一件事。
+    let items = parsed
+        .get("intents")
+        .and_then(|value| value.as_array())
+        .expect("清单必须有 intents 数组");
+    assert_eq!(items.len(), 1, "刚标完就应当在清单里看得见：{listing}");
+    let first = items.first().expect("上面刚断言过有一条");
+    for key in [
+        "intent_id",
+        "kind",
+        "label",
+        "at_us",
+        "duration_us",
+        "track_hint",
+        "draft_segment_name",
+        "moment_extended",
+    ] {
+        assert!(
+            first.get(key).is_some(),
+            "清单每条必须有 `{key}`（前端解析器缺它就报错）：{listing}"
+        );
+    }
+    assert_eq!(
+        first.get("intent_id").and_then(|v| v.as_str()),
+        Some("intent-1")
+    );
+    assert_eq!(first.get("at_us").and_then(|v| v.as_i64()), Some(1_250_000));
+    assert_eq!(
+        first.get("duration_us").and_then(|v| v.as_i64()),
+        Some(500_000)
+    );
+    assert_eq!(
+        first.get("track_hint").and_then(|v| v.as_str()),
+        Some("track-video-1")
+    );
+    // "投到剪映里会写成什么名字"必须由外壳给出（前端自己拼就是第二份真相）。
+    assert!(
+        first
+            .get("draft_segment_name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|name| name.contains("【效果意图】transition")),
+        "占位片段名必须来自投影器：{listing}"
+    );
+    assert_eq!(parsed.get("count").and_then(|v| v.as_i64()), Some(1));
+}
+
+#[test]
+fn the_remove_command_takes_the_id_the_front_end_sends() {
+    let app = shell_app();
+    let window = webview(&app);
+    invoke_text(
+        &window,
+        "build_remove_effect_intent_op",
+        serde_json::json!({ "intentId": "intent-1" }),
+    )
+    .expect("删除命令必须接受前端的 intentId");
+}
+
+/// **这一条是"为什么键必须是 camelCase"的判据**（G-88 的核心风险）。
+///
+/// 它把 Tauri 的规则钉在门禁里：把前端改成 `at_us` / `intent_id` 会被真实派发拒掉，
+/// 而不是"看起来发了、其实没发"。错误文本是原样断言 —— 将来规则变了，这里会红，
+/// 而红的正好是"要有人去看一眼"的那一条。
+#[test]
+fn snake_case_keys_are_rejected_with_the_reason_that_proves_the_rule() {
+    let app = shell_app();
+    let window = webview(&app);
+    let error = invoke_text(
+        &window,
+        "build_set_effect_intent_op",
+        serde_json::json!({
+            "intent_id": "intent-1",
+            "kind": "transition",
+            "label": "淡入淡出",
+            "at_us": 1_250_000,
+            "duration_us": 500_000,
+            "track_id": "track-video-1",
+        }),
+    )
+    .expect_err("snake_case 的键必须被拒（Tauri v2 默认 camelCase）");
+    assert_eq!(
+        error,
+        serde_json::json!(
+            "invalid args `intentId` for command `build_set_effect_intent_op`: \
+             command build_set_effect_intent_op missing required key intentId"
+        ),
+        "拒绝理由要原样钉住（它是「键写错了」这件事唯一的可见证据）"
+    );
+}
+
+/// 命令名写错时的真实后果（**B-75** 的形态：声明了但没注册 / 名字写歪）。
+///
+/// `scripts/check-ui-shell-contract.mjs` 拦的就是这一条：让它在门禁里红，
+/// 而不是在真实窗口里变成一句 `not found`。
+#[test]
+fn an_unregistered_command_name_fails_at_runtime_not_at_compile_time() {
+    let app = shell_app();
+    let window = webview(&app);
+    let error = invoke_text(&window, "effect_intents_v2", serde_json::json!({}))
+        .expect_err("没注册的命令必须失败");
+    assert!(
+        error
+            .as_str()
+            .is_some_and(|text| text.contains("effect_intents_v2")),
+        "错误里必须点名那条命令：{error}"
+    );
+}
+
+/// `Option<String>` 的参数**可以整条省略**（前端传 `null` 也行）—— 两条都验一次。
+///
+/// 这条不是理论问题：`track_hint` 为 `None` 表示"由效果师定"，
+/// 而"省略"与"传 null"是两种前端写法，两种都得能用。
+#[test]
+fn the_optional_track_id_may_be_null_or_absent() {
+    let app = shell_app();
+    let window = webview(&app);
+    let mut without_track = annotate_payload();
+    without_track
+        .as_object_mut()
+        .expect("payload 是对象")
+        .remove("trackId");
+    invoke_text(&window, "build_set_effect_intent_op", without_track)
+        .expect("省略 trackId 也必须被接受（Option 可以缺省）");
+    let mut null_track = annotate_payload();
+    null_track
+        .as_object_mut()
+        .expect("payload 是对象")
+        .insert("trackId".to_string(), serde_json::Value::Null);
+    invoke_text(&window, "build_set_effect_intent_op", null_track)
+        .expect("trackId = null 也必须被接受");
+}

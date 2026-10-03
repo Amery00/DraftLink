@@ -34,6 +34,7 @@ import {
 import type { UiIntentSet } from './timeline/intent';
 import { layoutIssueToNotice, microsToPx } from './timeline/layout';
 import type { LayoutIssue } from './timeline/layout';
+import { EffectIntentsSection } from './shell/EffectIntentsSection';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
 const RULER_HEIGHT_PX = 28;
@@ -249,6 +250,13 @@ export function App(): JSX.Element {
           showIssueList={false}
         />
       </div>
+
+      {/*
+        效果意图面板（G-84 + G-88）：它自带宿主探测 —— 在外壳里是一条真桥，
+        不在外壳里显示的是一句"为什么没有桥"。挂在这里而不是嵌进演示数据里：
+        它的数据**只**来自外壳命令，与上面那份演示用只读状态无关。
+      */}
+      <EffectIntentsSection />
 
       <footer className="dl-app__status">
         <span>选中：{selectedClipId ?? '无'}</span>

@@ -1,0 +1,44 @@
+/**
+ * 效果意图的**外壳接线**（G-88 的最后一跳）。
+ *
+ * 这个组件是"面板 + 宿主探测"的唯一交汇处，它只做一个决定：
+ * **在外壳里就给面板一条能用的桥；不在外壳里就把"为什么没有桥"显示出来。**
+ *
+ * 为什么"不在外壳里"也要占一屏：面板本身在浏览器里也能渲染（清单可以是空的），
+ * 但**空清单**与**拿不到外壳**是两件完全不同的事 —— 前者是"还没有人标注"，
+ * 后者是"你现在看到的东西不来自工程"。把两者显示成同一个画面，
+ * 会让"浏览器预览里一切正常"变成一句不成立的话。
+ */
+
+import { useMemo } from 'react';
+import type { JSX } from 'react';
+import { EffectIntentPanel } from '../effects/EffectIntentPanel';
+import { openShellBridge } from './tauriHost';
+import type { BridgeOpening } from './tauriHost';
+
+export interface EffectIntentsSectionProps {
+  /**
+   * 打开结果（**判据注入**；生产里不传，由 [`openShellBridge`] 现场探测）。
+   *
+   * 有了这个入口，"在外壳里"与"不在外壳里"两条分支都能在 `node` 测试环境里被渲染出来 ——
+   * 否则后者只有"在真实浏览器里打开一次"才看得到，等于没有判据。
+   */
+  readonly opening?: BridgeOpening;
+}
+
+export function EffectIntentsSection(props: EffectIntentsSectionProps): JSX.Element {
+  const opening = useMemo(() => props.opening ?? openShellBridge(), [props.opening]);
+  if (!opening.ok) {
+    return (
+      <section className="effect-intents effect-intents--unavailable" aria-label="效果意图">
+        <header className="effect-intents__header">
+          <h2>效果意图</h2>
+        </header>
+        <p className="effect-intents__error" role="alert" data-testid="effect-intents-unavailable">
+          {opening.reason}
+        </p>
+      </section>
+    );
+  }
+  return <EffectIntentPanel bridge={opening.bridge} />;
+}

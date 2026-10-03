@@ -349,7 +349,7 @@ graph TB
   L1["<b>L1</b> 单元 + 集成（每个 crate 的 tests/）"]
   L1 --> L2 --> L3 --> L4 --> L5 --> L6
   G["<b>四道门禁</b>：cargo check --workspace --all-targets · clippy -D warnings · fmt --check · test --workspace"]
-  C["<b>文本/一致性门禁</b>：check-codegen-consistency.mjs（7 项）· check-doc-links.mjs<br/>check-version-adr.mjs · check-pr-template.mjs"]
+  C["<b>文本/一致性门禁</b>：check-codegen-consistency.mjs（7 项）· check-doc-links.mjs<br/>check-version-adr.mjs · check-pr-template.mjs · check-ui-shell-contract.mjs"]
   G --> L1
   C --> L3
 ```

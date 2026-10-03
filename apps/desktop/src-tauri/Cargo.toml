@@ -47,6 +47,11 @@ tauri-build = { version = "2", default-features = false }
 # 只出现在 dev-dependencies 里：客户端**运行路径**不依赖服务端 —— 依赖方向不能倒
 # （倒了就会出现"客户端把服务端逻辑编进去"这种不可部署的形态）。
 draftlink-server = { workspace = true }
+# 前端 ↔ 外壳的**真实 IPC 派发**判据（`tests/ipc_invoke_contract.rs`，G-88）需要
+# `tauri::test` 的假运行时。tauri 的 `test` 特性是**空特性**（`test = []`，不拉任何
+# 可选依赖），因此这里只为测试打开它：workspace 用的是 resolver 2，
+# 普通（release）构建里的 tauri 仍然只有 `wry` 这一个特性，`Cargo.lock` 也不会多出包。
+tauri = { version = "2", default-features = false, features = ["wry", "test"] }
 
 [lints]
 workspace = true
