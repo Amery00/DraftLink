@@ -22,12 +22,18 @@ function fakeBridge(): ShellBridge {
 }
 
 describe('EffectIntentsSection', () => {
-  it('在外壳里 ⇒ 渲染的就是那个面板（有清单区与标注表单）', () => {
-    const opening: BridgeOpening = { ok: true, bridge: fakeBridge() };
+  it('在外壳里 ⇒ 渲染的就是那个面板，并**明说**"凭什么认为在外壳里"', () => {
+    const opening: BridgeOpening = {
+      ok: true,
+      why: 'DraftLink 桌面外壳（IPC 通道可用）',
+      bridge: fakeBridge(),
+    };
     const html = renderToStaticMarkup(<EffectIntentsSection opening={opening} />);
     expect(html).toContain('效果意图');
     expect(html).toContain('标注');
     expect(html).toContain('尚未读取');
+    // 这一行是"真实窗口里点一下"时人眼能判的第一件事（G-88 的剩余那一跳）。
+    expect(html).toContain('外壳：DraftLink 桌面外壳（IPC 通道可用）');
     expect(html).not.toContain('拿不到外壳 IPC 通道');
   });
 
@@ -38,6 +44,8 @@ describe('EffectIntentsSection', () => {
     expect(html).toContain('role="alert"');
     // 不给"标注"按钮：在没有外壳的地方摆一个必然失败的按钮，比什么都不摆更糟。
     expect(html).not.toContain('标注');
+    // 更不许出现"外壳：…"那种"看起来接上了"的徽标。
+    expect(html).not.toContain('外壳：');
   });
 
   it('不注入时走**真实探测**：Node 里没有 window ⇒ 显示的是那句"需要桌面外壳"', () => {

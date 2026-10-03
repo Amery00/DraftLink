@@ -40,5 +40,17 @@ export function EffectIntentsSection(props: EffectIntentsSectionProps): JSX.Elem
       </section>
     );
   }
-  return <EffectIntentPanel bridge={opening.bridge} />;
+  return (
+    <>
+      {/*
+        "桥是活的"这件事必须**看得见**：G-88 剩下的那一跳是"真实窗口里点一下"，
+        而人眼能判的第一件事就是这一行 —— 没有它，用户只能靠"面板看起来正常"来推测，
+        而"面板看起来正常"在浏览器里同样成立（那正是本轮要消灭的混淆）。
+      */}
+      <p className="effect-intents__host" data-testid="effect-intents-host">
+        外壳：{opening.why}
+      </p>
+      <EffectIntentPanel bridge={opening.bridge} />
+    </>
+  );
 }

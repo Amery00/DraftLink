@@ -54,9 +54,9 @@ export function probeHost(scope: unknown): HostProbe {
   };
 }
 
-/** 打开外壳桥的结果：要么拿到桥，要么拿到**为什么拿不到**。 */
+/** 打开外壳桥的结果：要么拿到桥（并带上"凭什么认为在外壳里"），要么拿到**为什么拿不到**。 */
 export type BridgeOpening =
-  | { readonly ok: true; readonly bridge: ShellBridge }
+  | { readonly ok: true; readonly why: string; readonly bridge: ShellBridge }
   | { readonly ok: false; readonly reason: string };
 
 /**
@@ -70,7 +70,7 @@ export function openShellBridge(scope: unknown = currentScope()): BridgeOpening 
   if (probe.kind !== 'shell') {
     return { ok: false, reason: probe.why };
   }
-  return { ok: true, bridge: createShellBridge(guardedInvoke) };
+  return { ok: true, why: probe.why, bridge: createShellBridge(guardedInvoke) };
 }
 
 /**

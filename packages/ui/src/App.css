@@ -462,6 +462,13 @@ body {
   margin: 0;
 }
 
+/* "凭什么认为在外壳里"这一行（G-88）：人眼判"真实窗口里点一下"的第一件事。 */
+.effect-intents__host {
+  color: var(--dl-soft-lock);
+  margin: 6px 12px 0;
+  font-size: 11px;
+}
+
 .effect-intents__hint {
   color: var(--dl-text-dim);
   margin: 4px 0 8px;
