@@ -487,6 +487,119 @@ pub fn plan_migration(state: State<'_, SharedShell>, freeze_id: u64) -> IpcResul
     }
 }
 
+/// `build_set_effect_intent_op`：构造一条"标一条效果意图"的 op（WS4-03 / G-84）。
+///
+/// # 为什么必须走外壳来构造（而不是前端自己拼 JSON）
+///
+/// 两个理由，都是既有的纪律：
+/// ① **opId 由持有逻辑时钟的那一端分配**（前端不该自己拼 `id`，否则撞键会被幂等层
+///    静默丢弃 —— 用户看到的是"我标了没反应"）；
+/// ② **它必须经过唯一的入队漏斗**（`ClientSession::queue`）：效果意图是一种 op，
+///    因此它受权限矩阵管辖 —— 效果师与观众**只能批注**（矩阵里结构/属性两列都是 ⛔），
+///    这条命令因此会**明明白白地拒绝**他们，而不是悄悄写进本地状态。
+///
+/// `duration_us = 0` 表示"时刻型"意图（如"这里来一个转场"）；投影侧会把它补到 1 帧并
+/// **可见地**记录这件事（零长度片段在剪映里看不见）。
+#[tauri::command]
+pub fn build_set_effect_intent_op(
+    state: SharedShell<'_>,
+    intent_id: String,
+    kind: String,
+    label: String,
+    at_us: i64,
+    duration_us: i64,
+    track_id: Option<String>,
+) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    // 逻辑全部在 `ShellState::build_effect_intent_op` 里（时钟分配 + 权限漏斗）：
+    // 这一层只做"参数 → 调用 → JSON"，不重复它的任何一行（重复就是第二份真相）。
+    let op = shell
+        .build_effect_intent_op(intent_id, kind, label, at_us, duration_us, track_id)
+        .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+/// `build_remove_effect_intent_op`：构造一条"删掉某条效果意图"的 op（G-84）。
+///
+/// 与 `build_set_effect_intent_op` 同一条路（外壳分配 opId + 经过权限漏斗）。
+/// **没有回收区**（意图是标注、不是素材，见 `RemoveEffectIntentOp` 的文档）。
+#[tauri::command]
+pub fn build_remove_effect_intent_op(
+    state: SharedShell<'_>,
+    intent_id: String,
+) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let op = shell
+        .build_remove_effect_intent_op(intent_id)
+        .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+/// `effect_intents`：**当前图上的效果意图清单**（G-84 的"看得见"那一半）。
+///
+/// # 它为什么必须带上"投影出来是什么样"
+///
+/// 意图只在剪映里以**占位片段**的形式出现，而效果师看到的是**片段名**。
+/// 因此清单里每条都带 `draft_segment_name` —— 那个字符串由
+/// [`draftlink_jianying::placeholder_name`]**唯一**算出来（与投影器同一个函数）。
+/// 前端自己拼一遍就是第二份真相，而漂移的表现是"界面上写的和剪映里看到的不一样"。
+///
+/// 另外两列是"看不见的后果"，同样必须可见：
+/// - `moment_extended`：`duration = 0` 的时刻型意图会被投影器**补到 1 帧**
+///   （零长度片段在剪映里看不见），因此"你会看到一小段"这件事得先说；
+/// - `track_hint`：意图希望落在哪条轨（`null` = 由效果师定）。
+///
+/// 排序与投影器一致（先按位置、再按 id）：两处顺序不同会让"第几条"对不上。
+/// **本命令不改任何东西**（只读；读的是合成视图 —— 刚标完就能看到）。
+#[tauri::command]
+pub fn effect_intents(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let items: Vec<crate::json::Json> = shell
+        .effect_intents()
+        .iter()
+        .map(|view| {
+            crate::json::Json::object(vec![
+                (
+                    "intent_id",
+                    crate::json::Json::str(view.intent.intent_id.clone()),
+                ),
+                ("kind", crate::json::Json::str(view.intent.kind.clone())),
+                ("label", crate::json::Json::str(view.intent.label.clone())),
+                (
+                    "at_us",
+                    crate::json::Json::Int(view.intent.at.to_micros_floor()),
+                ),
+                (
+                    "duration_us",
+                    crate::json::Json::Int(view.intent.duration.to_micros_floor()),
+                ),
+                (
+                    "track_hint",
+                    match &view.intent.track_id {
+                        Some(track) => crate::json::Json::str(track.clone()),
+                        None => crate::json::Json::Null,
+                    },
+                ),
+                (
+                    "draft_segment_name",
+                    crate::json::Json::str(view.draft_segment_name.clone()),
+                ),
+                (
+                    "moment_extended",
+                    crate::json::Json::Bool(view.moment_extended),
+                ),
+            ])
+        })
+        .collect();
+    Ok(render(&crate::json::Json::object(vec![
+        (
+            "count",
+            crate::json::Json::Int(i64::try_from(items.len()).unwrap_or(i64::MAX)),
+        ),
+        ("intents", crate::json::Json::Array(items)),
+    ])))
+}
+
 /// `export_evidence_pack_text`：取证包 JSON 文本（§5.3）。
 ///
 /// ⚠️ 这是**会话视图**（单文件 JSON），不是规范交付物。
@@ -642,6 +755,10 @@ macro_rules! draftlink_ipc_handler {
             // "command not found"。补在这里，并让判据守住这份对应关系。
             $crate::ipc::build_insert_op,
             $crate::ipc::build_move_op,
+            // G-84：效果意图的标注入口与"看得见"清单（WS4-03 的最后一跳）。
+            $crate::ipc::build_set_effect_intent_op,
+            $crate::ipc::build_remove_effect_intent_op,
+            $crate::ipc::effect_intents,
         ]
     };
 }

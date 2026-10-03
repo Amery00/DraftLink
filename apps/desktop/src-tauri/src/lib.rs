@@ -148,6 +148,36 @@ impl From<SyncError> for ShellError {
     }
 }
 
+/// 一条效果意图的**可展示形态**（G-84）：图上是什么，投到剪映里会长什么样。
+///
+/// # 为什么"投出去的样子"要在这里算（而不是让前端拼）
+///
+/// 用户在剪映里看到的是一条**占位片段的素材名**，而那个名字由
+/// [`draftlink_jianying::placeholder_name`] **唯一**算出来 —— 前端自己拼一遍就是第二份真相，
+/// 漂移的表现是"界面上写的和剪映里看到的不一样"（两边都看起来对，最难查）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectIntentView {
+    /// 意图本体（图上这一条）。
+    pub intent: draftlink_model::EffectIntent,
+    /// **投出去会显示成什么名字**（占位片段的 `material_name`）。
+    pub draft_segment_name: String,
+    /// 时刻型意图（`duration = 0`）会被投影器**补到 1 帧** ⇒ 用户会看到一小段。
+    /// 这件事必须**先说**（零长度片段在剪映里看不见，而"补一帧"是投影侧的可见决定）。
+    pub moment_extended: bool,
+}
+
+impl EffectIntentView {
+    /// 由意图本体构造（两处"派生展示"都收在这里，避免调用点各算一遍）。
+    #[must_use]
+    pub fn of(intent: &draftlink_model::EffectIntent) -> Self {
+        Self {
+            intent: intent.clone(),
+            draft_segment_name: draftlink_jianying::placeholder_name(intent),
+            moment_extended: intent.duration.to_micros_floor() == 0,
+        }
+    }
+}
+
 /// 同步状态快照（`sync_status_changed` 事件与前端状态指示器的数据来源）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncStatus {
@@ -640,6 +670,70 @@ impl ShellState {
     /// 便于前端做"先预览再提交"。
     pub fn build_local(&mut self, kind: Operation) -> Result<Op, ShellError> {
         self.session.local(kind).map_err(ShellError::from)
+    }
+
+    /// **构造一条"标一条效果意图"的 op**（WS4-03 / G-84）。
+    ///
+    /// # 为什么 `last_write` 由外壳分配
+    ///
+    /// 意图的写入按 `(last_write, actor, seq)` 做 LWW 决胜（CHG-2026-006）。前端自己编一个
+    /// 时钟会让"两个人同时改同一条意图"的胜负变成碰运气 —— 时钟属于持有内核状态的那一端。
+    ///
+    /// # 它为什么必须走 [`Self::build_local`]
+    ///
+    /// 效果意图**是一种 op**（不是旁路状态）⇒ 它受权限矩阵管辖：
+    /// `adjudicate` 把 `SetEffectIntent` 归到 `Capability::EditStructure`，
+    /// 因此观众与效果师会被**明明白白地拒绝**（这一点与产品直觉有冲突，见 G-88）。
+    pub fn build_effect_intent_op(
+        &mut self,
+        intent_id: impl Into<String>,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        at_us: i64,
+        duration_us: i64,
+        track_id: Option<String>,
+    ) -> Result<Op, ShellError> {
+        let clock = self.session.next_op_id().clock;
+        let intent = draftlink_model::EffectIntent {
+            intent_id: intent_id.into(),
+            kind: kind.into(),
+            label: label.into(),
+            at: draftlink_model::Rational::micros(at_us),
+            duration: draftlink_model::Rational::micros(duration_us),
+            track_id,
+            last_write: Some(clock),
+        };
+        self.build_local(Operation::SetEffectIntent(Box::new(
+            draftlink_model::SetEffectIntentOp { intent },
+        )))
+    }
+
+    /// **构造一条"删掉某条效果意图"的 op**（G-84）。同一条路：外壳分配 opId + 权限漏斗。
+    pub fn build_remove_effect_intent_op(
+        &mut self,
+        intent_id: impl Into<String>,
+    ) -> Result<Op, ShellError> {
+        self.build_local(Operation::RemoveEffectIntent(
+            draftlink_model::RemoveEffectIntentOp {
+                intent_id: intent_id.into(),
+            },
+        ))
+    }
+
+    /// **当前图上的效果意图清单**（G-84 的"看得见"那一半）。
+    ///
+    /// 读的是**合成视图**（已确认 + 未确认意图）：用户刚标完一条就应当在清单里看到它 ——
+    /// 用已确认状态会让"我刚标的怎么不见了"发生在每一次标注之后（与导出用合成视图同理）。
+    ///
+    /// 排序与投影器**逐条一致**（先按位置、再按 id）：两处顺序不同会让"第几条"对不上，
+    /// 而"第几条"正是用户在清单与草稿之间建立对应关系的方式。
+    #[must_use]
+    pub fn effect_intents(&self) -> Vec<EffectIntentView> {
+        let timeline = self.store().timeline;
+        let mut ordered: Vec<&draftlink_model::EffectIntent> =
+            timeline.effect_intents.values().collect();
+        ordered.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.intent_id.cmp(&b.intent_id)));
+        ordered.into_iter().map(EffectIntentView::of).collect()
     }
 
     // --- 协同（全部转发给会话，外壳不加语义）----------------------------
@@ -1736,6 +1830,147 @@ mod tests {
             anchor: Anchor::tail(),
             on_anchor_deleted: DeletePolicy::Recycle,
         }))
+    }
+
+    // -----------------------------------------------------------------------
+    // 效果意图的标注入口与"看得见"清单（G-84）
+    // -----------------------------------------------------------------------
+
+    /// 标注 → 应用 → 清单里逐字段回得来；**投出去的名字**由投影器那**唯一**一个函数给。
+    #[test]
+    fn annotating_an_effect_intent_round_trips_and_shows_what_the_draft_will_say() {
+        let mut state = ShellState::new("alice");
+        let op = state
+            .build_effect_intent_op(
+                "intent-1",
+                "transition",
+                "这里来一个转场",
+                2_500_000,
+                0,
+                None,
+            )
+            .unwrap_or_else(|e| unreachable!("合法标注必须能构造：{e}"));
+        state
+            .apply_op(&op)
+            .unwrap_or_else(|e| unreachable!("合法标注必须被接受：{e}"));
+
+        let listed = state.effect_intents();
+        assert_eq!(listed.len(), 1, "清单里必须有这一条");
+        let first = listed
+            .first()
+            .cloned()
+            .unwrap_or_else(|| unreachable!("刚加过"));
+        assert_eq!(first.intent.intent_id, "intent-1");
+        assert_eq!(first.intent.kind, "transition");
+        assert_eq!(first.intent.label, "这里来一个转场");
+        assert_eq!(first.intent.at.to_micros_floor(), 2_500_000);
+        // **投出去的样子**：与投影器同一个函数算出来的名字（不是前端拼的第二种写法）。
+        assert_eq!(
+            first.draft_segment_name,
+            draftlink_jianying::placeholder_name(&first.intent)
+        );
+        assert!(
+            first.draft_segment_name.contains("transition")
+                && first.draft_segment_name.contains("这里来一个转场")
+                && first.draft_segment_name.contains("@2.500s"),
+            "片段名要能被效果师直接读懂：{}",
+            first.draft_segment_name
+        );
+        // 时刻型意图会被补到 1 帧 —— 这件事必须先说（零长度片段在剪映里看不见）。
+        assert!(first.moment_extended, "duration=0 必须标出「会补一帧」");
+
+        // 有跨度的意图不算时刻型。
+        let op = state
+            .build_effect_intent_op("intent-2", "blur", "", 3_000_000, 500_000, None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        state.apply_op(&op).unwrap_or_else(|e| unreachable!("{e}"));
+        let second = state
+            .effect_intents()
+            .into_iter()
+            .find(|view| view.intent.intent_id == "intent-2")
+            .unwrap_or_else(|| unreachable!("刚加过"));
+        assert!(!second.moment_extended);
+
+        // 删除：同一条路（op 是唯一修改入口）。
+        let remove = state
+            .build_remove_effect_intent_op("intent-1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        state
+            .apply_op(&remove)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            !state
+                .effect_intents()
+                .iter()
+                .any(|view| view.intent.intent_id == "intent-1"),
+            "删掉之后清单里不该还有它"
+        );
+    }
+
+    /// 清单的**顺序与投影器一致**（先按位置、再按 id）—— 否则"第几条"对不上。
+    #[test]
+    fn the_listing_is_ordered_exactly_like_the_projector() {
+        let mut state = ShellState::new("alice");
+        // 故意乱序添加：b（早）、a（早但 id 更小）、c（晚）。
+        for (id, at_us) in [("b", 1_000_000), ("c", 5_000_000), ("a", 1_000_000)] {
+            let op = state
+                .build_effect_intent_op(id, "transition", "", at_us, 0, None)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            state.apply_op(&op).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let ids: Vec<String> = state
+            .effect_intents()
+            .into_iter()
+            .map(|view| view.intent.intent_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "同一位置的两条按 id 定序（与投影器的排序逐条一致）"
+        );
+    }
+
+    /// **权限仍然管得住它**：效果意图是一种 op ⇒ 走进队漏斗 ⇒ 效果师/观众被拒且理由可操作。
+    ///
+    /// ⚠️ 这一条同时钉住一个**产品上的张力**：矩阵把效果意图算作"结构编辑"，
+    /// 于是"效果师"标不了效果意图 —— 那与"效果意图是效果师的产出"这个直觉相反。
+    /// 本轮的处置是**如实登记**（G-88），而不是在这里偷偷放行（那会让矩阵出现第二份真相）。
+    #[test]
+    fn only_roles_with_structure_rights_may_annotate_an_effect_intent() {
+        for (role, allowed) in [
+            (draftlink_sync::GovernanceRole::Host, true),
+            (draftlink_sync::GovernanceRole::Editor, true),
+            (draftlink_sync::GovernanceRole::EffectsArtist, false),
+            (draftlink_sync::GovernanceRole::Viewer, false),
+        ] {
+            let mut state = ShellState::new("alice");
+            state
+                .session_mut()
+                .set_access(draftlink_sync::governance::Access::for_role(role));
+            let built = state.build_effect_intent_op("intent-x", "transition", "试试", 0, 0, None);
+            match (allowed, built) {
+                (true, Ok(_)) => {}
+                (true, Err(e)) => unreachable!("{} 应当能标注，却被拒：{e}", role.label_zh()),
+                (false, Err(_)) => {
+                    // 拒绝必须是**可操作的**：点名角色、点名缺的能力、告诉他可以做什么。
+                    let err = state
+                        .build_effect_intent_op("intent-y", "transition", "试试", 0, 0, None)
+                        .err()
+                        .unwrap_or_else(|| unreachable!("第二次也必须被拒"));
+                    let text = err.to_string();
+                    assert!(
+                        text.contains(role.label_zh()) && text.contains("结构编辑"),
+                        "拒绝理由要点名角色与缺失的能力：{text}"
+                    );
+                    assert!(
+                        state.effect_intents().is_empty(),
+                        "{} 被拒之后图上不该多出一条意图",
+                        role.label_zh()
+                    );
+                }
+                (false, Ok(_)) => unreachable!("{} 不该能标注", role.label_zh()),
+            }
+        }
     }
 
     #[test]

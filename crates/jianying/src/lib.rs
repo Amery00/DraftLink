@@ -73,9 +73,9 @@ pub use pairing::{
     PAIRING_FORMAT_VERSION, PAIRING_LOG_SUFFIX,
 };
 pub use projector::{
-    deterministic_uuid, project, rational_decimal_string, rational_to_micros, AssetMaterialInfo,
-    DraftSchemaProfile, MicrosConversion, Projection, ProjectionError, ProjectionNotice,
-    ProjectionOptions, ProjectionStamp, PRODUCT_VERSION, PROTOCOL_VERSION,
+    deterministic_uuid, placeholder_name, project, rational_decimal_string, rational_to_micros,
+    AssetMaterialInfo, DraftSchemaProfile, MicrosConversion, Projection, ProjectionError,
+    ProjectionNotice, ProjectionOptions, ProjectionStamp, PRODUCT_VERSION, PROTOCOL_VERSION,
 };
 pub use schema::{
     decimal_number, empty_materials, integer_number, AudioMaterial, AxisPair, CanvasConfig,

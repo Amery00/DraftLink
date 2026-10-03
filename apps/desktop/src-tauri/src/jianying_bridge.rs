@@ -1008,6 +1008,55 @@ mod tests {
         Access::for_role(GovernanceRole::Host)
     }
 
+    /// **清单里显示的名字 = 草稿里那条占位片段的名字**（G-84 的"单一真相"判据）。
+    ///
+    /// 这条判据**必须住在桥里**（而不是 `lib.rs`）：桥是唯一允许提投影 API 的地方
+    /// （`delivery_seam_tests.rs` 的接缝判据守着这一点）。写这一轮时它当场抓住了我：
+    /// 我第一版把这个测试写在 `lib.rs` 里，判据红并点名 `lib.rs:1947 调用了
+    /// draftlink_jianying::project(` —— 那不是误报，而是"这处调用确实碰到了交付物生成能力"
+    /// 的正确提示：要碰它，就写到桥里来。
+    #[test]
+    fn the_intent_listing_name_matches_the_projected_segment_name() {
+        let mut state = crate::ShellState::new("alice");
+        let op = state
+            .build_effect_intent_op("intent-e2e", "transition", "淡入淡出", 1_250_000, 0, None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        state.apply_op(&op).unwrap_or_else(|e| unreachable!("{e}"));
+        let listed = state
+            .effect_intents()
+            .into_iter()
+            .find(|view| view.intent.intent_id == "intent-e2e")
+            .unwrap_or_else(|| unreachable!("刚加过"));
+
+        let timeline = state.store().timeline;
+        let mut options = draftlink_jianying::ProjectionOptions::new("e2e".to_string());
+        options.force_unsupported_version = true;
+        let projection = draftlink_jianying::project(&timeline, &options)
+            .unwrap_or_else(|e| unreachable!("投影必须成功：{e}"));
+        let names: Vec<String> = projection
+            .content
+            .tracks
+            .iter()
+            .flat_map(|track| track.segments.iter())
+            .filter(|segment| segment.is_placeholder)
+            .filter_map(|segment| {
+                projection
+                    .content
+                    .materials
+                    .videos
+                    .iter()
+                    .find(|material| material.id == segment.material_id)
+                    .map(|material| material.material_name.clone())
+            })
+            .collect();
+        assert!(
+            names.contains(&listed.draft_segment_name),
+            "清单里显示的名字必须**逐字**出现在草稿里（否则界面与剪映说的不是同一句话）：\
+             清单是 {}，草稿里是 {names:?}",
+            listed.draft_segment_name
+        );
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
         dir.push(format!(

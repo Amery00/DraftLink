@@ -75,6 +75,8 @@ pnpm --filter @draftlink/ui exec vite        # 打开它打印的 http://localho
 | `src/timeline/Timeline.tsx` | 渲染轨道/片段/幽灵态；pointer events + 指针捕获 | 拖动只回调 `onMoveIntent`；`locked` 不阻止编辑 |
 | `src/timeline/RepairBanner.tsx` | 修复可见化提示条（中文说明 + 修复前/后对比） | 未知规则也照显示，绝不吞提示 |
 | `src/timeline/PresenceLayer.tsx` | 协作者光标 / 区间高亮 / 软占用徽标 | 整层 `pointer-events: none`；文案是「XX 正在调整」，不是「锁定」 |
+| `src/effects/effectIntents.ts` | 效果意图的**展示模型 + 外壳桥**（严格解析清单 JSON、秒→整数微秒、按种类分组、提交标注） | 缺字段 / 类型不对 / `count` 与条数不一致**一律报错**（不许猜默认值）；桥由宿主注入（本包**不依赖** `@tauri-apps/api`） |
+| `src/effects/EffectIntentPanel.tsx` | 效果意图面板：清单（含"投出去会写成什么名字"）+ 标注 + 删除 + **拒绝理由原样显示** | 不猜数据、不静默失败；`intentRowText` 是"这一行说了什么"的唯一实现 |
 | `src/App.tsx` | 演示外壳：只读快照 + 意图账本 + 提示条 + 缩放/滚动 | 不写模型；ack 模拟按钮只清本地意图 |
 | `src/App.css` | 深色剪映式最小样式 | 幽灵态 = 半透明 + 虚线；软占用不加遮罩 |
 

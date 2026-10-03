@@ -939,7 +939,18 @@ pub fn project(
 /// 刻意**不**把 `intent_id` 放进名字：那是给机器溯源用的（冻结点/配对表都记着它），
 /// 摆在效果师眼前只会是噪声。
 #[must_use]
-fn placeholder_name(intent: &draftlink_model::EffectIntent) -> String {
+/// 一条效果意图在草稿里**会显示成什么名字**（占位片段的 `material_name`）。
+///
+/// # 为什么它是公开的（G-84：前端要显示"投影出来是什么样"）
+///
+/// 剪映在片段上显示的就是**素材名**，因此这个名字是"效果师看到的那句话"。
+/// UI 上要展示"这条意图投出去会长什么样"，就**必须**用同一个函数算 ——
+/// 前端自己拼一遍是第二份真相，而它漂移的表现是"界面上写的和剪映里看到的不一样"
+/// （最难查的一类不一致：两边都"看起来对"）。
+///
+/// 名字的组成：`【效果意图】<种类>` + （有说明时）` · <说明>` + `（@<秒>.<毫秒>s）`。
+/// 未知种类**原样写**（`kind` 是开放集合，见 `EffectIntent` 的文档）。
+pub fn placeholder_name(intent: &draftlink_model::EffectIntent) -> String {
     let label = intent.label.trim();
     let mut name = format!("【效果意图】{}", intent.kind.trim());
     if !label.is_empty() {
