@@ -278,9 +278,10 @@ impl ShellState {
         let actor = actor.into();
         let room_id = draftlink_model::SKELETON_ROOM.to_string();
         // 唯一与 `fresh_session` 的差别：**不** seed 骨架。
-        let session =
+        let mut session =
             ClientSession::new(room_id, actor, Project::empty("proj-skeleton", "纵切骨架"))
                 .with_access(local_access());
+        session.set_credential_from_env();
         Self {
             session,
             journal: None,
@@ -314,6 +315,7 @@ impl ShellState {
             Project::empty("proj-skeleton", "纵切骨架"),
         )
         .with_access(local_access());
+        session.set_credential_from_env();
         // 骨架的**唯一来源**是内核的 `skeleton_timeline`（两轨结构只定义一次）。
         // 这里把它的 **op 流**导出来，再用 `seed` 投进会话 —— 于是 `seen` 与状态一致。
         let bootstrap = draftlink_model::skeleton_timeline(&session.actor);

@@ -224,6 +224,12 @@ pub struct ClientSession {
     access: Access,
     /// 权限拒绝的**累计条数**（明细在 `rejected` 里，与"服务端拒绝"共用同一张表）。
     permission_refusal_count: u64,
+    /// **入室凭证摘要**（CHG-2026-007）。
+    ///
+    /// 存的是 `hex(sha256(…))`，**不是口令本身** —— 会话对象会被打印/被断言比较，
+    /// 让口令在其中流通等于把它散播到日志与失败信息里。缺省空串 = 不带凭证
+    /// （服务端**只在该 actor 配了口令**时才因此拒绝，见 `credentials` 模块）。
+    credential: String,
 }
 
 /// `queue` 的结果（**不许静默丢弃**）。
@@ -312,6 +318,7 @@ impl ClientSession {
             presence_supported: false,
             access: Access::default(),
             permission_refusal_count: 0,
+            credential: String::new(),
         }
     }
 
@@ -811,7 +818,49 @@ impl ClientSession {
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
             have: self.have(),
+            credential: self.credential.clone(),
         }
+    }
+
+    /// **配置入室口令**（CHG-2026-007）：把口令算成摘要存下来，原样口令不留在这个对象里。
+    ///
+    /// 口令的来源在本阶段是**部署侧**（外壳从 `DRAFTLINK_ACTOR_SECRET` 取，
+    /// 见 `apps/desktop` 与 `crates/server/README.md`）；"让用户手输口令"的界面
+    /// 属 G-84 同族的前端缺口。
+    pub fn set_credential_secret(&mut self, secret: &str) {
+        self.credential = if secret.trim().is_empty() {
+            String::new()
+        } else {
+            crate::credentials::credential_digest(&self.actor, secret)
+        };
+    }
+
+    /// 直接给摘要（驱动/判据用：`SimClient` 与 L3 场景构造成员时可以走这条路，
+    /// 免得它们各自再算一遍摘要 —— 摘要公式只应有一处）。
+    pub fn set_credential_digest(&mut self, digest: impl Into<String>) {
+        self.credential = digest.into();
+    }
+
+    /// 从环境变量 `DRAFTLINK_ACTOR_SECRET` 取口令（**本阶段唯一的生产入口**）。
+    ///
+    /// # 为什么是环境变量，而不是一个 IPC 命令
+    ///
+    /// "让用户在界面里输入口令"需要先决定一串产品问题（口令存在哪、怎么不落盘、
+    /// 怎么提示"口令错了"、多个房间要不要分别存）—— 那属 **G-84** 同族的前端缺口。
+    /// 而"没有入口"会让这一整条链在生产里**不可达**（那正是 G-86③ 的形态：
+    /// 机制齐了、没人能打开它）。环境变量是**可达且不承诺产品语义**的最小入口：
+    /// 部署方在启动客户端时给一个变量即可。
+    ///
+    /// 空值/缺失 = 不带凭证（服务端只在该 actor 配了口令时才因此拒绝）。
+    pub fn set_credential_from_env(&mut self) {
+        let secret = std::env::var("DRAFTLINK_ACTOR_SECRET").unwrap_or_default();
+        self.set_credential_secret(&secret);
+    }
+
+    /// 本端会出示的凭证摘要（诊断用；它**不是**口令）。
+    #[must_use]
+    pub fn credential_digest(&self) -> &str {
+        &self.credential
     }
 
     /// 本端**已确认**的 op 键集合。
@@ -849,6 +898,20 @@ impl ClientSession {
     /// [`CHG-2026-001`]: ../../docs/contracts/CHG-2026-001-backfill-pagination.md
     pub fn join_via<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
         let response = transport.join(self.join_request())?;
+        // **入室被拒 ⇒ 当场返回，一个字节都不采纳**（CHG-2026-007）。
+        //
+        // 顺序是刻意的：这一句必须在**任何**状态改动之前（`supports_presence`、
+        // 工程参数、op 流全都不动）。否则被拒之后本端会留下"半进门"的状态：
+        // 能力位被置上、工程参数被替换 —— 而调用方拿到的只是一个错误，
+        // 它没有任何理由去回滚这些东西。
+        //
+        // 错误类型是 `Unauthenticated`（而不是 `Backend`）：用户要看到的是
+        // "找主持人要口令/核对口令"，不是"网络出错了请重试"。
+        if !response.refused_reason.trim().is_empty() {
+            return Err(SyncError::Unauthenticated {
+                reason: response.refused_reason.clone(),
+            });
+        }
         // 能力位**只在这里**被记录：它是服务端对"我能不能发标签 4"的唯一权威答复。
         // 写在别处（例如让调用方自己 set）会多出一处真相，而它一旦漂移，
         // 后果是"对旧服务端发了新标签 ⇒ 连接被终止"。

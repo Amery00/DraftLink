@@ -902,3 +902,131 @@ fn a_real_server_refuses_a_viewer_and_says_why() {
         "两条被拒的 op 始终不许落盘：权限只来自配置，而拒绝不留下任何字节"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 4) 身份凭证：真进程上"没有口令进不来"，而且**不是关连接**（CHG-2026-007）
+// ---------------------------------------------------------------------------
+
+/// **真服务端上的身份凭证**：冒充者被拒、合法者照常、未配口令者不受影响。
+///
+/// # 这条判据要一次证明五件事
+///
+/// 1. **启动自述**里有台账，而且**没有口令/摘要**（那段文本会进日志与工单）；
+/// 2. 冒充者（自称 alice、不带口令）：① `join` 得到**可读的拒绝理由**；
+///    ② 没入室就推 op 得到**可见的拒绝** —— 而不是"服务端里已经有 alice 的成员记录"
+///    就放行（身份是**连接级**的，这正是本轮差点漏掉的那个洞）；③ 被拒的东西不落盘；
+/// 3. 合法的 alice 带上口令：入室、推送、落盘全部正常；
+/// 4. 没配口令的 bob：**行为与以前逐字相同**（既有判据、时序用例与长跑不受影响的依据）；
+/// 5. `--require-credentials` 打开时 bob 也被拒（"一律关门"是显式的部署选择）。
+#[test]
+fn a_real_server_requires_the_credential_and_says_why() {
+    let dir = temp_dir("credentials");
+    let server = Server::spawn(&dir, &["--actor-secret", "alice=s3cret"]);
+    let echo = server.echo_line("credentials=");
+    assert!(
+        echo.contains("alice") && echo.contains("按 actor 白名单"),
+        "启动自述必须回显凭证台账：{echo}"
+    );
+    assert!(
+        !echo.contains("s3cret")
+            && !echo.contains(&draftlink_sync::credential_digest("alice", "s3cret")),
+        "启动自述里**不许**出现口令或摘要：{echo}"
+    );
+
+    // ② **合法的 alice 先入室**（顺序是刻意的：冒充者必须在"alice 已经在房间里"之后试，
+    //    否则房间级的成员表就能挡住他 —— 那样这条判据证明不了"身份是连接级的"）。
+    let mut alice_link = TcpTransport::connect(server.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut alice = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    alice.set_credential_secret("s3cret");
+    alice
+        .join_via(&mut alice_link)
+        .unwrap_or_else(|e| unreachable!("带上正确口令必须能加入：{e}"));
+    // 骨架要先推上去（否则后面的插入会因"目标轨道不存在"被**暂缓** —— 那与凭证无关）。
+    for op in skeleton_ops() {
+        let _ = alice.queue(op);
+    }
+    assert!(
+        alice
+            .flush_to(&mut alice_link)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            > 0,
+        "带上口令的 alice 必须能推"
+    );
+    let _ = insert(&mut alice, "c-alice");
+    assert!(
+        alice
+            .flush_to(&mut alice_link)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            > 0,
+        "带上口令的 alice 必须能推 op"
+    );
+
+    // ③ 冒充者（另一条连接，自称 alice、不带口令）：
+    //    ① `join` 得到**可读的拒绝理由**；② 没入室就推 op 得到**可见的拒绝** ——
+    //    房间的成员表里此刻**已经有** alice 了，因此这一条只能是"连接级身份"挡住的。
+    let mut raw = TcpTransport::connect(server.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut claim = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    let reason = match claim.join_via(&mut raw) {
+        Err(draftlink_sync::SyncError::Unauthenticated { reason }) => reason,
+        other => unreachable!("不带口令必须得到可读的入室拒绝，实际 {other:?}"),
+    };
+    assert!(reason.contains("alice"), "{reason}");
+    let _ = insert(&mut claim, "c-impostor");
+    assert_eq!(
+        claim
+            .flush_to(&mut raw)
+            .unwrap_or_else(|e| unreachable!("冒充者的推送不该让连接崩掉：{e}")),
+        0,
+        "冒充者的 op 一条都不许被接受（此刻 alice 已经入室 ⇒ 只有连接级身份能挡住他）"
+    );
+    assert_eq!(claim.stats().pending, 0, "拒绝必须当场结清意图");
+    let pushed_reason = claim
+        .rejected
+        .first()
+        .map(|(_, notice)| notice.message.clone())
+        .unwrap_or_else(|| unreachable!("拒绝必须是可见的：没有明细"));
+    assert!(
+        pushed_reason.contains("入室"),
+        "理由必须说清「这条连接没有入室」：{pushed_reason}"
+    );
+
+    // ④ 没配口令的 bob：照常（`connect` 会断言 presence 能力位，因此这里也顺带验了它）。
+    let (mut bob_link, mut bob, _) = connect(server.addr, "bob");
+    let _ = insert(&mut bob, "c-bob");
+    assert!(
+        bob.flush_to(&mut bob_link)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            > 0,
+        "没配口令的 actor 不许被这条新规则拦住"
+    );
+
+    // ⑤ 盘上：合法者的 op 在，冒充者的**不在**。
+    let on_disk = ops_on_disk(&dir);
+    assert!(on_disk.contains("c-alice") && on_disk.contains("c-bob"));
+    assert!(
+        !on_disk.contains("c-impostor"),
+        "被拒的冒充者推送不许落盘（这是「拒绝」与「生效」的分界线）"
+    );
+    drop(raw);
+
+    // ⑥ 换成"一律要求凭证"重启：连没配口令的 bob 也进不来了。
+    drop(alice_link);
+    drop(bob_link);
+    let mut server = server;
+    server.kill_now();
+    let strict = Server::spawn(
+        &dir,
+        &["--actor-secret", "alice=s3cret", "--require-credentials"],
+    );
+    assert!(strict.echo_line("credentials=").contains("一律要求凭证"));
+    let mut link = TcpTransport::connect(strict.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut bob_again = ClientSession::new(ROOM, "bob", Project::empty("proj-proc", "进程测试"));
+    let reason = match bob_again.join_via(&mut link) {
+        Err(draftlink_sync::SyncError::Unauthenticated { reason }) => reason,
+        other => unreachable!("`--require-credentials` 下未配口令必须被拒，实际 {other:?}"),
+    };
+    assert!(
+        reason.contains("--actor-secret bob="),
+        "拒绝理由必须告诉部署方怎么给这个人配口令：{reason}"
+    );
+}

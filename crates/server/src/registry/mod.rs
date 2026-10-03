@@ -151,6 +151,11 @@ pub struct RoomDirectory {
     /// 是什么角色），一个服务端进程一份；房间是按需创建的，配置必须能自动带到
     /// 每个新房间 —— 否则"第二个房间忘了配权限"就会成为一个静默的越权入口。
     policy: draftlink_sync::RolePolicy,
+    /// **权威侧的凭证台账**（谁能以哪个 actor 的身份入室；CHG-2026-007）。
+    ///
+    /// 与角色台账同理放在目录上：它是**部署配置**，一个服务端进程一份，
+    /// 且必须自动带到每个新房间 —— 否则"第二个房间忘了配凭证"就是一个静默的越权入口。
+    credentials: draftlink_sync::CredentialStore,
     state: Mutex<DirectoryState>,
 }
 
@@ -205,6 +210,8 @@ impl RoomDirectory {
             eviction,
             // 默认 = 所有人剪辑师（与既有行为一致；见 `RolePolicy` 的文档）。
             policy: draftlink_sync::RolePolicy::default(),
+            // 默认 = 空凭证台账 + 不强制（与既有行为一致；见 `CredentialStore` 的文档）。
+            credentials: draftlink_sync::CredentialStore::open(),
             state: Mutex::new(DirectoryState {
                 index,
                 loaded: BTreeMap::new(),
@@ -220,6 +227,19 @@ impl RoomDirectory {
     pub fn with_role_policy(mut self, policy: draftlink_sync::RolePolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// 换掉凭证台账（builder；服务端启动参数用）。
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: draftlink_sync::CredentialStore) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// 当前的凭证台账（只读；启动自述与诊断用）。
+    #[must_use]
+    pub fn credentials(&self) -> &draftlink_sync::CredentialStore {
+        &self.credentials
     }
 
     /// 当前的角色台账（只读；启动自述与诊断用）。
@@ -311,11 +331,12 @@ impl RoomDirectory {
         };
 
         let storage = FileStorage::open(&dir)?;
-        let room = PersistentRoom::load_with_policy(
+        let room = PersistentRoom::load_with_authority(
             storage,
             self.template.clone(),
             room_id,
             self.policy.clone(),
+            self.credentials.clone(),
         )?;
         // ⚠️ **立刻把元数据落盘**（这里踩过一个坑）：`FileStorage::save_meta` 只在
         // `push` 之后由 `PersistentRoom` 写入，因此"创建了房间但一个 op 都没推"
@@ -427,6 +448,7 @@ fn lock_state(state: &Mutex<DirectoryState>) -> MutexGuard<'_, DirectoryState> {
 pub fn serve_directory_frame(
     stream: &mut std::net::TcpStream,
     directory: &RoomDirectory,
+    admission: &mut draftlink_sync::net::ConnectionAdmission,
     tag: MessageTag,
     payload: &[u8],
 ) -> ServerResult<()> {
@@ -450,8 +472,10 @@ pub fn serve_directory_frame(
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    handle_one_frame(stream, &mut guard.room, tag, payload).map_err(|e| ServerError::Sync {
-        message: e.to_string(),
+    handle_one_frame(stream, &mut guard.room, admission, tag, payload).map_err(|e| {
+        ServerError::Sync {
+            message: e.to_string(),
+        }
     })
 }
 
@@ -506,6 +530,8 @@ pub fn serve_connection_directory(
     // 本连接占用过的房间。**由 guard 拥有**（不是借用）：这样"谁负责释放"
     // 是类型上清楚的，而负责释放的那个值一定会被 Drop。
     let mut guard = ConnectionGuard::default();
+    // 这条连接的入室身份（CHG-2026-007）：**一条连接一份**，随连接结束而消失。
+    let mut admission = draftlink_sync::net::ConnectionAdmission::none();
 
     let mut served = 0usize;
     loop {
@@ -535,7 +561,7 @@ pub fn serve_connection_directory(
             guard.hold(handle);
         }
 
-        serve_directory_frame(stream, directory, tag, &payload)?;
+        serve_directory_frame(stream, directory, &mut admission, tag, &payload)?;
         served = served.saturating_add(1);
         // `guard` 在函数返回（正常或提前）时 Drop，把计数还回去。
         let _ = &guard;

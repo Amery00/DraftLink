@@ -18,6 +18,15 @@ draftlink-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# 身份凭证的摘要算法（CHG-2026-007）。
+#
+# 为什么用 `sha2` 而不是"自己写一个"：摘要算法**不该**由本仓实现 ——
+# 手写一个容易在填充与长度字段两处出错，而这两处错误的表现是"摘要看起来对、其实可碰撞"。
+# `sha2` 已在本仓的依赖图里（`crates/jianying` 用它算交付物哈希），
+# 因此这里**没有**引入新的供应链面，只是把已有的那条边接到本 crate。
+# `hex` 同理（线上传的是小写十六进制字符串）。
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 # 注：这里**不**依赖 `draftlink-server`（哪怕只是 dev-dependencies）：
 # 场景驱动放在 crates/server/tests/，避免出现 sync ↔ server 的依赖环。

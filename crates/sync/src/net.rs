@@ -511,6 +511,65 @@ pub fn frame_room_id(tag: MessageTag, payload: &[u8]) -> SyncResult<Option<Strin
     }
 }
 
+/// **一条连接上已入室的 actor**（CHG-2026-007）。
+///
+/// # 为什么身份属于**连接**，而不是"房间里的成员表"
+///
+/// 早先的形态是"检查 `join` 的凭证 + 房间里的成员表里有没有这个 actor"。那有一个
+/// 反例：**合法用户 alice 一旦入室，`members` 里就有了 alice** ——
+/// 于是另一个连接上的人只要自称 alice，就能推 op、能读整条 op 流（他连凭证都不需要）。
+/// 那只守住了"alice 从没进过这个房间"这一种情形，等于没守。
+///
+/// 现在：一条连接在**它的 Join 帧**上通过检查之后才被记为"alice 的入室"，
+/// 此后该连接上所有"受保护的 actor"的帧都必须与它一致。身份因此是
+/// **连接级**的事实，冒充者拿不到别人的连接。
+///
+/// 它**不是**传输层加密：链路上的摘要仍可被重放（G-52 的剩余部分）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionAdmission {
+    /// 这条连接已经以哪个 actor 入室（`None` = 还没入室）。
+    actor: Option<String>,
+}
+
+impl ConnectionAdmission {
+    /// 还没入室的连接。
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// 已经以谁入室。
+    #[must_use]
+    pub fn actor(&self) -> Option<&str> {
+        self.actor.as_deref()
+    }
+
+    /// 记下"这条连接是 alice"。
+    fn admit(&mut self, actor: &str) {
+        self.actor = Some(actor.to_string());
+    }
+
+    /// 撤掉入室身份（**被拒的加入会撤掉它**：你刚刚请求成为别人，而那没有成功）。
+    fn clear(&mut self) {
+        self.actor = None;
+    }
+
+    /// 这条连接是否是 `actor` 本人。
+    #[must_use]
+    pub fn is(&self, actor: &str) -> bool {
+        self.actor.as_deref() == Some(actor)
+    }
+}
+
+/// 受保护的 actor 没在这条连接上入室时的**可操作理由**（唯一一处，避免两处话术漂移）。
+#[must_use]
+pub fn not_admitted_reason(actor: &str) -> String {
+    format!(
+        "actor `{actor}` 受身份凭证保护：这条连接没有以它入室 —— \
+         请先发 Join 并带上凭证（同一连接上的后续帧才算数；重连后要重新加入）"
+    )
+}
+
 /// 处理**一帧**请求：解码 → 交给后端 → 编码响应 → 写回。
 ///
 /// 抽成独立函数是为了让**后端的借用范围恰好等于一次请求**。
@@ -523,9 +582,16 @@ pub fn frame_room_id(tag: MessageTag, payload: &[u8]) -> SyncResult<Option<Strin
 /// [`serve_connection_multi`]：它先按帧里的 `room_id`（[`frame_room_id`]）
 /// 找到房间，再把那个房间作为 `backend` 传进来 —— 也就是说
 /// **本函数完全不需要知道多房间的存在**。
+///
+/// # `admission` 是**一条连接**的状态
+///
+/// 调用方（accept 循环）为每条连接持有一份 [`ConnectionAdmission`]，
+/// 在本函数里被读写：Join 成功 ⇒ 记为入室；Join 被拒 ⇒ 撤掉；
+/// 受保护的 actor 的推/拉/光标帧 ⇒ 必须与它一致（见该类型的说明）。
 pub fn handle_one_frame<B: Backend>(
     stream: &mut TcpStream,
     backend: &mut B,
+    admission: &mut ConnectionAdmission,
     tag: MessageTag,
     payload: &[u8],
 ) -> SyncResult<()> {
@@ -556,7 +622,15 @@ pub fn handle_one_frame<B: Backend>(
                     message: format!("JoinRoomRequest 解码失败：{e}"),
                 })?;
             let request = crate::wire::join_request_from_wire(&decoded)?;
+            let actor = request.actor.clone();
             let response = backend.handle_join(request)?;
+            // CHG-2026-007：入室成功 ⇒ 这条连接从此是 `actor`；
+            // 被拒 ⇒ **撤掉**（你刚请求成为别人而没成功，那条旧身份不该继续有效）。
+            if response.refused_reason.trim().is_empty() {
+                admission.admit(&actor);
+            } else {
+                admission.clear();
+            }
             let bytes = crate::wire::encode(&crate::wire::join_response_to_wire(
                 &response,
                 crate::wire::snapshot_to_wire(&response.snapshot, &[], &[], &[]),
@@ -569,6 +643,32 @@ pub fn handle_one_frame<B: Backend>(
                     message: format!("PushOpsRequest 解码失败：{e}"),
                 })?;
             let request = crate::wire::push_request_from_wire(&decoded)?;
+            // 受保护的 actor 必须**在这条连接上**入过室（CHG-2026-007）。
+            //
+            // 拒绝方式是**可见的**：回一条"全部 refused + 带理由的 repairs"，
+            // 而不是关连接 —— 发起端的意图因此能当场结清并看到原因
+            // （关连接会表现成"网络断了，改了没反应"，那是本仓反复付代价的形态）。
+            if backend.requires_credential(&request.actor) && !admission.is(&request.actor) {
+                let verdict = crate::governance::Verdict::Refused {
+                    reason: not_admitted_reason(&request.actor),
+                };
+                let response = PushOpsResponse {
+                    accepted: Vec::new(),
+                    refused: request.ops.iter().map(|op| op.id.clone()).collect(),
+                    repairs: request
+                        .ops
+                        .iter()
+                        .map(|op| crate::governance::refusal_notice(op.id.clone(), &verdict))
+                        .collect(),
+                };
+                let bytes = crate::wire::encode(&crate::wire::push_response_to_wire(&response));
+                return write_frame_within(
+                    stream,
+                    MessageTag::Push,
+                    &bytes,
+                    Some(SERVER_WRITE_TIMEOUT),
+                );
+            }
             let response = backend.handle_push(request)?;
             let bytes = crate::wire::encode(&crate::wire::push_response_to_wire(&response));
             write_frame_within(stream, MessageTag::Push, &bytes, Some(SERVER_WRITE_TIMEOUT))
@@ -579,6 +679,14 @@ pub fn handle_one_frame<B: Backend>(
                     message: format!("PullOpsRequest 解码失败：{e}"),
                 })?;
             let request = crate::wire::pull_request_from_wire(&decoded)?;
+            // 读同样要入室。这里**只能**报错（`PullOpsResponse` 没有"被拒理由"那一列，
+            // 回空数据会被读成"服务端没有更多 op"—— 那正是最贵的那个形态），
+            // 代价是这条连接被终止。这条路径**只**会发生在客户端没按协议先入室时。
+            if backend.requires_credential(&request.actor) && !admission.is(&request.actor) {
+                return Err(SyncError::Unauthenticated {
+                    reason: not_admitted_reason(&request.actor),
+                });
+            }
             let response = backend.handle_pull(request)?;
             let bytes = crate::wire::encode(&crate::wire::pull_response_to_wire(&response));
             write_frame_within(stream, MessageTag::Pull, &bytes, Some(SERVER_WRITE_TIMEOUT))
@@ -589,6 +697,21 @@ pub fn handle_one_frame<B: Backend>(
                     message: format!("PresenceUpdateRequest 解码失败：{e}"),
                 })?;
             let request = crate::wire::presence_request_from_wire(&decoded)?;
+            // 未入室的受保护 actor：**什么都不回**（CHG-2026-007）。
+            //
+            // presence 是易失观测数据，不影响权威状态；这里刻意**不**报错，
+            // 因为报错会关掉整条连接（把"你还没入室"升级成"网络断了"）。
+            // 代价是这一次静默 —— 判据因此必须钉住"回的是**空**的"这一种结果。
+            if backend.requires_credential(&request.actor) && !admission.is(&request.actor) {
+                let empty = PresenceUpdateResponse { frames: Vec::new() };
+                let bytes = crate::wire::encode(&crate::wire::presence_response_to_wire(&empty));
+                return write_frame_within(
+                    stream,
+                    MessageTag::Presence,
+                    &bytes,
+                    Some(SERVER_WRITE_TIMEOUT),
+                );
+            }
             let response = backend.handle_presence(request)?;
             let bytes = crate::wire::encode(&crate::wire::presence_response_to_wire(&response));
             write_frame_within(
@@ -615,6 +738,8 @@ pub fn handle_one_frame<B: Backend>(
 /// 最终解出一些看似合法、实际错位的东西。终止连接是唯一诚实的处置。
 pub fn serve_connection<B: Backend>(stream: &mut TcpStream, backend: &mut B) -> SyncResult<usize> {
     let mut served = 0usize;
+    // 这条连接的入室身份（CHG-2026-007）：**一条连接一份**，随连接结束而消失。
+    let mut admission = ConnectionAdmission::none();
     loop {
         let frame = match read_frame(stream) {
             Ok(frame) => frame,
@@ -625,7 +750,7 @@ pub fn serve_connection<B: Backend>(stream: &mut TcpStream, backend: &mut B) -> 
             Err(e) => return Err(e),
         };
         let (tag, payload) = frame;
-        handle_one_frame(stream, backend, tag, &payload)?;
+        handle_one_frame(stream, backend, &mut admission, tag, &payload)?;
         served = served.saturating_add(1);
     }
 }
@@ -650,6 +775,8 @@ pub fn serve_connection_shared<B: Backend>(
     shared: &std::sync::Arc<std::sync::Mutex<B>>,
 ) -> SyncResult<usize> {
     let mut served = 0usize;
+    // 这条连接的入室身份（CHG-2026-007）：**一条连接一份**。
+    let mut admission = ConnectionAdmission::none();
     loop {
         // 1) 读帧：**不持锁**（这里可能阻塞很久，持锁就是死锁）。
         let frame = match read_frame(stream) {
@@ -669,7 +796,7 @@ pub fn serve_connection_shared<B: Backend>(
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            handle_one_frame(stream, &mut *backend, tag, &payload)?;
+            handle_one_frame(stream, &mut *backend, &mut admission, tag, &payload)?;
         }
 
         served = served.saturating_add(1);
@@ -700,6 +827,8 @@ pub fn serve_connection_multi(
     rooms: &crate::multi_room::MultiRoom,
 ) -> SyncResult<usize> {
     let mut served = 0usize;
+    // 这条连接的入室身份（CHG-2026-007）：**一条连接一份**。
+    let mut admission = ConnectionAdmission::none();
     loop {
         // 1) 读帧：不持任何锁。
         let frame = match read_frame(stream) {
@@ -722,7 +851,7 @@ pub fn serve_connection_multi(
         // 3) 拿**那个房间**的锁、处理这一帧、立刻放掉。
         {
             let mut backend = crate::multi_room::lock_room(&room);
-            handle_one_frame(stream, &mut *backend, tag, &payload)?;
+            handle_one_frame(stream, &mut *backend, &mut admission, tag, &payload)?;
         }
 
         served = served.saturating_add(1);

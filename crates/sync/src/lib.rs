@@ -44,7 +44,14 @@
 //! 台账 [`governance::RolePolicy`] 由**部署配置**给出（客户端无法给自己提权）；
 //! 被拒的 op **一次都不碰内核**，拒绝带理由回到发起端的拒绝明细里。
 //! ⚠️ **仍未做**：**批注没有载体**（协议里没有这种操作）、**UI**（演示模式横幅 / 段落徽章 / 只读态）
-//! —— 两者登记在 `known-gaps.md` 的 G-86；而**身份凭证**（台账按自报的 actor 查）属 **G-52**。
+//! —— 两者登记在 `known-gaps.md` 的 G-86；而**链路加密**（明文链路上的凭证摘要可被重放）
+//! 与**凭证轮换/分发**属 **G-52** 的剩余部分。
+//!
+//! ✅ **身份凭证与"入室前置"**（CHG-2026-007 / 协议 0.6.0）：[`credentials::CredentialStore`]
+//! 按 actor 存**口令摘要**（线上只传摘要，服务端从不打印），配了口令的 actor
+//! **必须带着凭证入室**；而身份是**连接级**的（[`net::ConnectionAdmission`]）——
+//! 受保护的 actor 的推/拉/光标帧必须来自以它入室的那条连接，因此"跳过入室直接推"
+//! 与"在另一条连接上冒充已入室的人"都不成立。默认（没配口令）行为**逐字不变**。
 //!
 //! ## 与 `draftlink-crdt` 的关系（裁决 C1 的落地）
 //!
@@ -53,6 +60,7 @@
 //! `draftlink-crdt`，由本 crate re-export。若最终确认那部分只服务本 crate，
 //! 正确做法是并入本 crate（需 ADR，见 known-gaps 的 G-34）。
 
+pub mod credentials;
 pub mod dedup;
 pub mod error;
 pub mod governance;
@@ -73,6 +81,7 @@ pub mod wire_link;
 #[cfg(test)]
 mod tests;
 
+pub use credentials::{credential_digest, CredentialStore};
 pub use dedup::DedupSet;
 pub use error::{SyncError, SyncResult};
 pub use governance::{

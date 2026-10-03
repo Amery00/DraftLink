@@ -346,15 +346,16 @@ impl<S: Storage> PersistentRoom<S> {
         fallback_project: Project,
         fallback_room_id: &str,
     ) -> ServerResult<Self> {
-        Self::load_with_policy(
+        Self::load_with_authority(
             storage,
             fallback_project,
             fallback_room_id,
             draftlink_sync::RolePolicy::default(),
+            draftlink_sync::CredentialStore::open(),
         )
     }
 
-    /// 同 [`Self::load`]，但带上**权威侧的角色台账**（见 [`draftlink_sync::RolePolicy`]）。
+    /// 同 [`Self::load`]，但带上**权威侧的两份台账**（角色 + 凭证；CHG-2026-007）。
     ///
     /// # 重放为什么**不走权限裁决**（这一行是数据安全的要害）
     ///
@@ -362,18 +363,25 @@ impl<S: Storage> PersistentRoom<S> {
     /// 会让权威副本**丢掉**那些编辑（客户端盘上有、服务端盘上也有，只有内存里少了），
     /// 也就是把"权限收紧"做成了数据丢失。因此重放走
     /// [`ClientRoom::replay_accepted`]：新推送才裁决。
-    pub fn load_with_policy(
+    ///
+    /// **凭证则完全不参与重放**：它不是 op 的属性，而是"谁有资格说话"这件事；
+    /// 一段历史一旦被接受过，就与"当事人当时有没有凭证"无关了 ——
+    /// 否则吊销一个凭证就会改写历史（同一个错误的另一种形态）。
+    pub fn load_with_authority(
         storage: S,
         fallback_project: Project,
         fallback_room_id: &str,
         policy: draftlink_sync::RolePolicy,
+        credentials: draftlink_sync::CredentialStore,
     ) -> ServerResult<Self> {
         let meta = storage.load_meta()?;
         let (room_id, project) = match meta {
             Some(pair) => pair,
             None => (fallback_room_id.to_string(), fallback_project),
         };
-        let mut room = ClientRoom::new(room_id, project).with_role_policy(policy);
+        let mut room = ClientRoom::new(room_id, project)
+            .with_role_policy(policy)
+            .with_credentials(credentials);
         for op in storage.load_ops()? {
             // **重放**（不是推送）：见上方说明。
             room.replay_accepted(&op);
@@ -476,6 +484,20 @@ impl<S: Storage> Backend for PersistentRoom<S> {
 
     fn room_id(&self) -> Option<String> {
         Some(self.room.room_id.clone())
+    }
+
+    /// 这个 actor 是否受身份凭证保护（CHG-2026-007）—— **转发给房间**。
+    ///
+    /// # 漏掉这一行的后果（由真进程判据当场抓出）
+    ///
+    /// `net::handle_one_frame` 靠这一位决定"受保护的 actor 必须在这条连接上入过室"。
+    /// 而真实服务端走的是 `PersistentRoom`（不是裸 `ClientRoom`）：如果这里不转发，
+    /// 那一层就**恒为 false** —— 网络层那道门等于**根本没关**，只剩房间级
+    /// （按 `members` 判断）那一层；而合法用户一旦入室，`members` 里就有他，
+    /// **另一个连接上自称他的人照样能推 op**。这正是本轮要消灭的形态：
+    /// 一层看起来在工作的保护，把另一层的缺口遮住了。
+    fn requires_credential(&self, actor: &str) -> bool {
+        self.room.requires_credential(actor)
     }
 }
 

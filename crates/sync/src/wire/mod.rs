@@ -824,6 +824,9 @@ pub fn join_request_to_wire(request: &crate::message::JoinRoomRequest) -> v1::Jo
                 seq: key.seq,
             })
             .collect(),
+        // CHG-2026-007：凭证摘要逐字节过去（**不做任何推断** ——
+        // 服务端拿它去比对一个摘要，少一个字符就是"凭证不对"）。
+        credential: request.credential.clone(),
     }
 }
 
@@ -837,6 +840,8 @@ pub fn join_request_from_wire(
         client_version: value.client_version.clone(),
         protocol_version: value.protocol_version.clone(),
         have: have_from_wire(&value.have, "JoinRoomRequest")?,
+        // 旧客户端不带这个字段 ⇒ prost 给缺省空串 ⇒ 等价于"不带凭证"（向后兼容）。
+        credential: value.credential.clone(),
     })
 }
 
@@ -899,6 +904,10 @@ pub fn join_response_to_wire(
         // 而旧服务端会**终止连接** —— 那是"连不上"，不是"光标不显示"。
         // 因此这里只做搬运，**不做任何推断**。
         supports_presence: response.supports_presence,
+        // CHG-2026-007：入室被拒的理由必须**逐字节**过去。
+        // 丢了它的后果是客户端把"没有凭证"看成"加入成功但工程是空的" ——
+        // 那比"进不去"更糟：用户会以为自己的工程没了。
+        refused_reason: response.refused_reason.clone(),
     }
 }
 
@@ -911,7 +920,33 @@ pub type JoinSnapshot = (
 );
 
 /// wire → 本地 [`JoinSnapshot`]。
+///
+/// # 被拒的加入（CHG-2026-007）**不走快照**
+///
+/// 入室被拒时服务端不带快照（`refused_reason` 非空、`snapshot` 缺省）。此时**不能**
+/// 用"快照缺失"去报错：那条错误会把"你没有凭证"说成"服务端响应不完整"，
+/// 用户拿到的诊断与真实原因无关。因此这里先看理由：非空 ⇒ 直接返回一个**占位**响应
+/// （空工程、空轨道/片段/意图），调用方（`ClientSession::join_via`）必须先看
+/// `refused_reason` 并**拒绝建立会话**。
 pub fn join_response_from_wire(value: &v1::JoinRoomResponse) -> SyncResult<JoinSnapshot> {
+    if !value.refused_reason.trim().is_empty() {
+        return Ok((
+            crate::message::JoinRoomResponse {
+                room_id: value.room_id.clone(),
+                protocol_version: value.protocol_version.clone(),
+                // 占位：调用方看到非空 `refused_reason` 就必须停下，
+                // **不许**把这个空工程当成房间状态（不然"被拒"会表现为"工程是空的"）。
+                snapshot: Project::empty(value.room_id.clone(), "（入室被拒，无快照）"),
+                recent_ops: Vec::new(),
+                has_more: false,
+                supports_presence: false,
+                refused_reason: value.refused_reason.clone(),
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
     let snapshot = value.snapshot.as_ref().ok_or_else(|| SyncError::Backend {
         message: "JoinRoomResponse.snapshot 缺失：新客户端拿不到起始状态".to_string(),
     })?;
@@ -930,6 +965,8 @@ pub fn join_response_from_wire(value: &v1::JoinRoomResponse) -> SyncResult<JoinS
             // 旧服务端不带这个字段 ⇒ prost 给缺省 `false` ⇒ 客户端不发布 presence。
             // **这正是兼容性论证的落点**：不需要比较版本号字符串。
             supports_presence: value.supports_presence,
+            // 走到这里说明理由为空（非空的那条在上面已经返回）。
+            refused_reason: String::new(),
         },
         tracks,
         clips,

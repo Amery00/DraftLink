@@ -44,7 +44,7 @@ use std::sync::Arc;
 use draftlink_model::Project;
 use draftlink_server::registry::serve_directory;
 use draftlink_server::{EvictionPolicy, RoomDirectory};
-use draftlink_sync::{Grant, RolePolicy};
+use draftlink_sync::{CredentialStore, Grant, RolePolicy};
 
 /// 参数/用法错误（**没有**动过任何东西）。
 const EXIT_USAGE: u8 = 2;
@@ -97,6 +97,11 @@ struct Config {
     /// 它是**启动配置**而不是运行期状态：见 [`draftlink_sync::RolePolicy`] ——
     /// 运行期可改的授权会在重启后悄悄回到配置值（"降级自己失效"）。
     roles: RolePolicy,
+    /// **权威侧的凭证台账**（CHG-2026-007）：谁能以哪个 actor 的身份入室。
+    ///
+    /// 与角色台账同一条纪律：它来自**启动配置**，刻意没有运行期接口 ——
+    /// 运行期能改的凭证会在重启后悄悄回到配置值（"我明明吊销了"）。
+    credentials: CredentialStore,
 }
 
 /// 用法文本（`--help` 与用法错误共用一份，避免两处漂移）。
@@ -114,7 +119,9 @@ draftlink-server —— DraftLink 协同服务端（真实进程形态）
   --heartbeat-seconds <N>   每 N 秒打印一行存活自述，默认 0（不打）
   --role <actor=角色>       给某个 actor 授权（可重复）；角色见下
   --role-default <角色>     未登记 actor 的授权，默认 editor
-  --allow-non-loopback      允许绑非回环地址（**本版本无认证授权**，见 known-gaps G-52）
+  --actor-secret <actor=口令>  给某个 actor 配身份凭证（可重复）；入室时要出示
+  --require-credentials     未配口令的 actor **也**拒绝入室（默认：只保护配了口令的那些人）
+  --allow-non-loopback      允许绑非回环地址（**本版本无链路加密**，见 known-gaps G-52）
   --help                    打印本说明
 
 角色（--role / --role-default 的取值）：
@@ -122,7 +129,9 @@ draftlink-server —— DraftLink 协同服务端（真实进程形态）
   assistant:<轨道 id,轨道 id>[;<属性键,属性键>]  助理**必须**显式给范围
 
 权限由**服务端配置**决定，不是客户端自报（客户端无法给自己提权）。
-真正的身份凭证尚未落地（G-52），因此本版本的台账是「可信度不高但方向正确」的中间形态。";
+凭证（CHG-2026-007）：客户端出示的是**口令摘要**（线上不传口令本身），
+服务端只保留摘要、从不打印；口令与摘要都不会出现在启动自述里。
+**它不加密链路**：明文链路上的摘要可以被重放 ⇒ 需要 TLS（G-52 的剩余部分）。";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -178,6 +187,8 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
     let mut allow_non_loopback = false;
     // 默认 = 所有人剪辑师（与既有行为一致；见 `RolePolicy`）。
     let mut roles = RolePolicy::default();
+    // 默认 = 空凭证台账 + 不按名单之外要求凭证（与既有行为一致）。
+    let mut credentials = CredentialStore::open();
 
     let mut index = 0usize;
     while index < args.len() {
@@ -238,6 +249,18 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
                 roles = roles.with_default(grant);
                 index += 2;
             }
+            "--actor-secret" => {
+                let spec = value_at(args, index, "--actor-secret")?;
+                let (actor, secret) = parse_actor_secret(&spec)?;
+                credentials.assign(&actor, &secret).map_err(|e| {
+                    CliError::usage(format!("--actor-secret 的取值有问题（{spec}）：{e}"))
+                })?;
+                index += 2;
+            }
+            "--require-credentials" => {
+                credentials = credentials.require_all();
+                index += 1;
+            }
             "--allow-non-loopback" => {
                 allow_non_loopback = true;
                 index += 1;
@@ -261,7 +284,31 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
         heartbeat_seconds,
         allow_non_loopback,
         roles,
+        credentials,
     }))
+}
+
+/// 解析 `--actor-secret` 的取值：`actor=口令`。
+///
+/// # 为什么口令原样交给 `CredentialStore`，而不是在这里先算摘要
+///
+/// 摘要公式只应有一处（[`draftlink_sync::credential_digest`]）：在这里再算一遍
+/// 就是第二份真相，而两份摘要在某天漂移的表现是"所有人都进不去"。
+/// 台账内部只保留摘要，`Config` 里也不留口令副本（它进不了启动自述）。
+///
+/// # 空 actor / 空口令必须报错
+///
+/// 空 actor 的条目永远匹配不到任何参与者（配置静默失效）；空口令等于没有凭证
+/// （想表达"不要求"就该**不配置**，而不是配一个空串）—— 两条都由
+/// `CredentialStore::assign` 给出可读理由，这里只负责把它变成**用法错误**。
+fn parse_actor_secret(spec: &str) -> Result<(String, String), CliError> {
+    let Some((actor, secret)) = spec.split_once('=') else {
+        return Err(CliError::usage(format!(
+            "--actor-secret 的格式是 `actor=口令`（收到 `{spec}`）——\
+             注意口令可能含 `=`，只有**第一个** `=` 是分隔符"
+        )));
+    };
+    Ok((actor.trim().to_string(), secret.to_string()))
 }
 
 /// 解析 `--role` 的取值：`actor=角色`。
@@ -345,7 +392,9 @@ fn run(config: &Config) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::io(format!("打开数据目录 {} 失败：{e}", config.dir.display())))?
     // 权限台账是**部署配置**：每个房间（含按需新建的）都继承它。
-    .with_role_policy(config.roles.clone());
+    .with_role_policy(config.roles.clone())
+    // 凭证台账同理是**部署配置**：每个房间（含按需新建的）都继承它。
+    .with_credentials(config.credentials.clone());
 
     // ③ 绑定端口（地址由调用方显式给出，绝不藏在默认值里 —— G-52 的同一条纪律）。
     let listener =
@@ -391,6 +440,9 @@ fn self_report(
         // 权限台账必须**在启动自述里看得见**：配置错了（例如把某个 actor 写成了
         // 不存在的角色）不该靠"用户投诉改不动"才发现。
         format!("roles={}", directory.role_policy().describe()),
+        // 凭证台账同样要**在启动自述里看得见**，但它只说"配了谁" ——
+        // 口令与摘要一个字都不许进日志（CredentialStore::describe 保证这一点）。
+        format!("credentials={}", directory.credentials().describe()),
         format!("known_rooms={}", directory.known_count()),
         format!("listening={bound}"),
     ];
@@ -525,6 +577,74 @@ mod tests {
             configured.roles.grant_of("carol").role(),
             draftlink_sync::GovernanceRole::Viewer
         );
+    }
+
+    #[test]
+    fn the_credential_flags_land_in_the_store_and_never_leak_the_secret() {
+        // 不配 = 空台账 + 不强制（与既有行为一致）。
+        let bare = config(&["--dir", "d"]);
+        assert!(!bare.credentials.requires_all());
+        assert!(!bare.credentials.is_configured("alice"));
+        assert!(bare.credentials.describe().contains("谁都没配口令"));
+
+        let configured = config(&[
+            "--dir",
+            "d",
+            "--actor-secret",
+            "alice=s3cret",
+            "--actor-secret",
+            "bob=b0b",
+            "--require-credentials",
+        ]);
+        assert!(configured.credentials.is_configured("alice"));
+        assert!(configured.credentials.requires_all());
+        // **启动自述里只出现"配了谁"**：口令与摘要一个字都不许有
+        // （这段文本会进日志、进 CI 输出、进工单）。
+        let described = configured.credentials.describe();
+        assert!(described.contains("alice") && described.contains("一律要求凭证"));
+        assert!(
+            !described.contains("s3cret") && !described.contains("b0b"),
+            "自述里不许有口令：{described}"
+        );
+        // 口令里可以含 `=`（只有第一个 `=` 是分隔符）。
+        let weird = config(&["--dir", "d", "--actor-secret", "carol=a=b=c"]);
+        assert!(weird.credentials.is_configured("carol"));
+        assert!(weird.credentials.check("carol", "").is_err());
+        assert!(weird
+            .credentials
+            .check(
+                "carol",
+                &draftlink_sync::credential_digest("carol", "a=b=c")
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn malformed_credential_flags_are_usage_errors() {
+        for raw in [
+            vec!["--dir", "d", "--actor-secret", "alice"],
+            vec!["--dir", "d", "--actor-secret", "=s3cret"],
+            vec!["--dir", "d", "--actor-secret", "alice="],
+            vec![
+                "--dir",
+                "d",
+                "--actor-secret",
+                "alice=s",
+                "--actor-secret",
+                "alice=s",
+            ],
+        ] {
+            let err = match parse_args(&args(&raw)) {
+                Err(err) => err,
+                Ok(other) => unreachable!("{raw:?} 必须是用法错误，而不是{other:?}"),
+            };
+            assert_eq!(err.code, EXIT_USAGE, "{raw:?}");
+            assert!(
+                err.message.contains("--actor-secret"),
+                "{raw:?} 的错误必须点名那个参数：{}",
+                err.message
+            );
+        }
     }
 
     #[test]

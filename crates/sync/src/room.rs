@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use draftlink_model::{LogicalClock, Op, OpKey, OpStatus, Project, RepairNotice, TimelineStore};
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::CredentialStore;
 use crate::error::{SyncError, SyncResult};
 use crate::governance::{refusal_notice, Grant, RolePolicy};
 use crate::message::{
@@ -180,6 +181,10 @@ pub struct ClientRoom {
     /// 见模块文档：**它是权限的真相源**，`Member::role` 只是它的投影。
     /// 默认 = 所有人剪辑师 ⇒ 接上裁决不改变既有行为。
     policy: RolePolicy,
+    /// 权威侧的**凭证台账**（谁能以哪个 actor 的身份入室；CHG-2026-007）。
+    ///
+    /// 默认 = 空台账 + 不强制 ⇒ 行为与协议 0.6.0 之前逐字相同。
+    credentials: CredentialStore,
 }
 
 /// 一次补发默认返回的最大条数（CHG-2026-001）。
@@ -221,7 +226,22 @@ impl ClientRoom {
             presence: PresenceRelay::new(),
             // 默认台账 = 所有人剪辑师：**这一行是"接上权限不改变既有行为"的全部实现**。
             policy: RolePolicy::default(),
+            // 默认凭证台账 = 空 + 不强制：**这一行是"接上凭证不改变既有行为"的全部实现**。
+            credentials: CredentialStore::open(),
         }
+    }
+
+    /// 换掉凭证台账（builder；服务端启动参数用）。
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: CredentialStore) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// 当前的凭证台账（只读；启动自述与诊断用）。它**不提供**任何读取口令/摘要的接口。
+    #[must_use]
+    pub fn credentials(&self) -> &CredentialStore {
+        &self.credentials
     }
 
     /// 换掉角色台账（builder；见 [`RolePolicy`] 为什么不可运行期变更）。
@@ -298,6 +318,24 @@ impl ClientRoom {
                 actual: request.room_id.clone(),
             });
         }
+        // ① 身份（CHG-2026-007）：**必须发生在登记成员之前**。
+        //
+        // 顺序不是风格问题：失败时若已经写了 `members`，就会留下一个"有角色、没凭证"
+        // 的成员项 —— 而那正是权限台账最怕的状态（下一次推送会按这个角色放行）。
+        // 被拒时返回一条**只带理由**的响应（不带快照、不带 op、不登记成员）。
+        if let Err(reason) = self.credentials.check(&request.actor, &request.credential) {
+            return Ok(JoinRoomResponse {
+                room_id: self.room_id.clone(),
+                protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
+                // 占位工程：客户端**必须**先看 `refused_reason` 再决定要不要用它
+                // （见 `wire::join_response_from_wire` 的说明）。
+                snapshot: Project::empty(self.room_id.clone(), "（入室被拒，无快照）"),
+                recent_ops: Vec::new(),
+                has_more: false,
+                supports_presence: false,
+                refused_reason: reason,
+            });
+        }
         let clock = self.store.clock.clone();
         // 成员的身份来自**权威侧的台账**；`role` 是它的粗粒度投影。
         // 早先这里硬编码 `Role::default()`，于是每个成员都是 Editor ——
@@ -332,6 +370,8 @@ impl ClientRoom {
             // 客户端只有看到 `true` 才允许发标签 4 —— 对旧服务端发标签 4 会被
             // 判为"不认识的帧"而**终止连接**（见 `net.rs` 的模块说明）。
             supports_presence: true,
+            // 走到这里说明入室检查通过了（CHG-2026-007）。
+            refused_reason: String::new(),
         })
     }
 
@@ -367,6 +407,55 @@ impl ClientRoom {
         // `role` 是它的**粗粒度投影** —— 只是审计流里那一列，不是门禁本身。
         let grant = self.policy.grant_of(&request.actor).clone();
         let role = grant.role().membership();
+
+        // ⓪ **入室前置**（CHG-2026-007）：受凭证保护的 actor 必须**已经加入过**。
+        //
+        // 为什么这一条不能省：协议里 push 自己带 `actor`，服务端并不要求先 join ——
+        // 于是"只在 join 检查凭证"等于只守住了一扇门，而围墙上有洞：
+        // 任何人可以跳过 join 直接推 op（甚至冒充一个配了口令的 actor）。
+        // 这里因此要求"要么不受保护，要么当初带着正确凭证进来过"。
+        //
+        // 拒绝的方式与权限拒绝**完全相同**（进 `refused` + 带理由的 `repairs`）：
+        // 发起端必须看到"为什么没生效"，而且不能挂在待确认队列里。
+        if self.credentials.requires_admission(&request.actor)
+            && !self.members.contains_key(&request.actor)
+        {
+            let verdict = crate::governance::Verdict::Refused {
+                reason: format!(
+                    "actor `{}` 配了身份凭证，必须先**带着凭证加入房间**才能推送 —— \
+                     这条请求没有对应的入室记录（`room_id` 必须一致；重连后要重新加入）",
+                    request.actor
+                ),
+            };
+            let mut repairs = Vec::new();
+            let mut refused = Vec::new();
+            let mut statuses = BTreeMap::new();
+            for op in &request.ops {
+                let notice = crate::governance::refusal_notice(op.id.clone(), &verdict);
+                self.server_seq = self.server_seq.saturating_add(1);
+                self.audit.push(AuditEntry {
+                    room_id: self.room_id.clone(),
+                    pushed_by: request.actor.clone(),
+                    server_seq: self.server_seq,
+                    op: op.clone(),
+                    status: OpStatus::Refused,
+                    role,
+                    write_allowed: false,
+                    repairs: vec![notice.clone()],
+                });
+                repairs.push(notice);
+                refused.push(op.id.clone());
+                statuses.insert(op.key(), OpStatus::Refused);
+            }
+            return Ok(PushOutcome {
+                response: PushOpsResponse {
+                    accepted: Vec::new(),
+                    refused,
+                    repairs,
+                },
+                statuses,
+            });
+        }
 
         let mut accepted = Vec::new();
         let mut refused = Vec::new();
@@ -503,11 +592,35 @@ impl ClientRoom {
     }
 
     /// 拉取缺失的 op（同样**至多 [`Self::backfill_limit`] 条**，CHG-2026-001）。
+    ///
+    /// # 读也要先入室（CHG-2026-007）
+    ///
+    /// 受凭证保护的 actor 若没有入室记录，这里返回 [`SyncError::Unauthenticated`] ——
+    /// 也就是**拒绝并且断开**，而不是回一份空数据。
+    ///
+    /// 为什么"断"比"空"好：`PullOpsResponse` 里没有"被拒理由"这一列（本次变更只给
+    /// `JoinRoomResponse` 加了它），回空数据会被客户端读成"服务端没有更多 op" ——
+    /// 那正是"重连之后项目看起来空了"这个最贵形态。宁可让连接明确地断掉，
+    /// 也不能给一份**看起来正常**的空历史。
+    ///
+    /// 为什么不给 `PullOpsResponse` 也加一个理由字段：本次变更的范围是"入室要凭证"，
+    /// 而读通道的拒绝有一条更简单的表达（先入室）。真要让读也带回理由，那是下一张单。
     pub fn pull(&self, request: &PullOpsRequest) -> SyncResult<PullOpsResponse> {
         if request.room_id != self.room_id {
             return Err(SyncError::RoomMismatch {
                 expected: self.room_id.clone(),
                 actual: request.room_id.clone(),
+            });
+        }
+        if self.credentials.requires_admission(&request.actor)
+            && !self.members.contains_key(&request.actor)
+        {
+            return Err(SyncError::Unauthenticated {
+                reason: format!(
+                    "actor `{}` 配了身份凭证，必须先**带着凭证加入房间**才能读取 —— \
+                     这条请求没有对应的入室记录（`room_id` 必须一致；重连后要重新加入）",
+                    request.actor
+                ),
             });
         }
         let have: BTreeSet<OpKey> = request.have.iter().cloned().collect();
@@ -543,6 +656,17 @@ impl ClientRoom {
     /// [`crate::net::frame_room_id`] 与服务端目录完成，在这里再判一次等于
     /// 第二处真相（而且两处的处置必然分叉）。
     pub fn presence_update(&mut self, request: &PresenceUpdateRequest) -> PresenceUpdateResponse {
+        // 未入室的受保护 actor：**什么都拿不到、什么都不广播**（CHG-2026-007）。
+        //
+        // 这里刻意**不**报错（与 `pull` 不同）：presence 是**易失观测数据**，
+        // 不影响任何权威状态；而报错会关掉整条连接，把"你还没入室"升级成
+        // "网络断了"。代价是这一次静默 —— 因此判据必须钉住"未入室者拿不到
+        // 任何别人的光标"，让"静默"被限定在"什么都没有"这一种结果上。
+        if self.credentials.requires_admission(&request.actor)
+            && !self.members.contains_key(&request.actor)
+        {
+            return PresenceUpdateResponse { frames: Vec::new() };
+        }
         PresenceUpdateResponse {
             frames: self.presence.update(&request.actor, &request.frames),
         }
@@ -615,6 +739,21 @@ impl Backend for ClientRoom {
     /// 而**永久丢失**（见 `Backend::room_id` 的说明）。
     fn room_id(&self) -> Option<String> {
         Some(self.room_id.clone())
+    }
+
+    /// 这个 actor 是否受身份凭证保护（CHG-2026-007）。
+    ///
+    /// 权威侧的两个入口都用它：
+    ///
+    /// - **网络层**（`net::handle_one_frame`）用它决定"受保护的 actor 必须在这条连接上入过室"。
+    ///   这才是**权威的门**：身份是**连接级**的事实，冒充者拿不到别人的连接。
+    /// - **房间层**（本类型的 `push` / `pull`）也判一次，但它的范围是**房间级**的
+    ///   （看 `members` 里有没有这个 actor，而不是"这条连接是不是他"）。它守的是
+    ///   **进程内调用者**（L3 驱动、`SimClient`、将来的本地 API），以及"网络层被绕过"的情形；
+    ///   它**不足以**单独作为网络侧的防线 —— 合法用户一旦入室，`members` 里就有了他，
+    ///   另一个连接上的人自称他就不会被这一层拦住。两条一起才是完整的（判据分别覆盖两者）。
+    fn requires_credential(&self, actor: &str) -> bool {
+        self.credentials.requires_admission(actor)
     }
 }
 

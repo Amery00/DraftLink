@@ -1007,6 +1007,7 @@ fn backfill_page_limits_stay_well_under_the_frame_cap() {
             // 如实体现在编码里（CHG-2026-002：它占 0 字节还是 2 字节由 prost 决定，
             // 不能靠"我觉得它很小"来推断）。
             supports_presence: true,
+            refused_reason: String::new(),
         };
         draftlink_sync::wire::encode(&draftlink_sync::wire::join_response_to_wire(
             &response,

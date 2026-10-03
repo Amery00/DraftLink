@@ -354,6 +354,25 @@ pub trait Backend {
     fn room_id(&self) -> Option<String> {
         None
     }
+
+    /// **这个 actor 是否受身份凭证保护**（CHG-2026-007）。
+    ///
+    /// # 它为什么在 `Backend` 上，而不是在 `net.rs` 里查表
+    ///
+    /// 凭证台账是**权威侧的**东西（安装在房间/目录上，默认空），而网络层（`net.rs`）
+    /// 不该自己去分辨"哪个后端把凭证放在哪"。让它**自报**这一位，网络层就只做一件事：
+    /// **受保护的 actor 必须在这条连接上入过室**（见 `net::serve_connection` 的
+    /// `admitted`）。默认实现返回 `false` = 本后端不要求凭证 ⇒ 所有既有后端与判据
+    /// 的行为逐字不变（这是"接上凭证不改变既有行为"的落点）。
+    ///
+    /// # 为什么这一条是安全要害
+    ///
+    /// 协议里 `push` / `pull` **各自带 `actor`**，客户端**不需要先 join**。
+    /// 如果只在 `handle_join` 里检查凭证，那么跳过 join 直接推 op 就能冒充任何 actor ——
+    /// 那道门就是"看起来在工作的保护"。
+    fn requires_credential(&self, _actor: &str) -> bool {
+        false
+    }
 }
 
 impl<T: Backend> Transport for T {

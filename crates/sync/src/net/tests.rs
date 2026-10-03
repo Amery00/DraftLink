@@ -71,13 +71,33 @@ fn clip(clip_id: &str) -> Clip {
 ///
 /// 房间先用骨架的引导 op 建轨：空工程里插入会因为"目标轨道不存在"被暂缓。
 fn start_server() -> std::net::SocketAddr {
-    start_server_with_policy(crate::governance::RolePolicy::default())
+    start_server_full(
+        crate::governance::RolePolicy::default(),
+        crate::credentials::CredentialStore::open(),
+    )
 }
 
 /// 同上，但带一份**角色台账**（权限判据用：观众在真 socket 上必须被权威拒绝）。
 fn start_server_with_policy(policy: crate::governance::RolePolicy) -> std::net::SocketAddr {
+    start_server_full(policy, crate::credentials::CredentialStore::open())
+}
+
+/// 同上，但带一份**凭证台账**（CHG-2026-007 的判据用）。
+fn start_server_with_credentials(
+    credentials: crate::credentials::CredentialStore,
+) -> std::net::SocketAddr {
+    start_server_full(crate::governance::RolePolicy::default(), credentials)
+}
+
+/// 起一个真实服务端（另一线程 + 真实端口 + 指定的权威侧台账），返回监听地址。
+fn start_server_full(
+    policy: crate::governance::RolePolicy,
+    credentials: crate::credentials::CredentialStore,
+) -> std::net::SocketAddr {
     let project = Project::empty("proj-net", "网络测试");
-    let mut room = ClientRoom::new("room-net", project).with_role_policy(policy);
+    let mut room = ClientRoom::new("room-net", project)
+        .with_role_policy(policy)
+        .with_credentials(credentials);
     let bootstrap = draftlink_model::skeleton_timeline("bootstrap");
     for op in crate::confirmed_ops_of(&bootstrap, "room-net") {
         let _ = room.push(&PushOpsRequest {
@@ -99,6 +119,7 @@ fn join_request(actor: &str) -> JoinRoomRequest {
         client_version: "0.1.0".to_string(),
         protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
         have: Vec::new(),
+        credential: String::new(),
     }
 }
 
@@ -182,6 +203,93 @@ fn an_op_travels_over_a_real_socket_and_comes_back() {
     // 帧计数证明字节真的在 socket 上走了。
     assert!(transport.frames_sent() >= 3, "至少 join + push + pull 三帧");
     assert_eq!(transport.frames_received(), transport.frames_sent());
+}
+
+/// **凭证不对是可读的拒绝，不是"连接坏了"**（CHG-2026-007）。
+///
+/// # 这条判据要证明的四件事
+///
+/// 1. 拒绝**经线格式**原样到达（理由里点名 actor 与下一步该做什么）——
+///    这正是"用响应字段而不是关连接"的全部意义：关连接在客户端看来与断网一样；
+/// 2. 被拒之后**同一条连接还能用**（服务端把话说完就继续服务，没有把连接扔掉）；
+/// 3. 拿**别人的摘要**冒充也不行（摘要绑 actor）；
+/// 4. **没入室就不能读**：受保护的 actor 直接 pull 会被断开（而不是拿到一份空历史）。
+#[test]
+fn a_wrong_credential_is_refused_over_a_real_socket_and_the_connection_stays_usable() {
+    let mut store = crate::credentials::CredentialStore::open();
+    store
+        .assign("alice", "s3cret")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let addr = start_server_with_credentials(store);
+
+    let mut transport = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut session =
+        ClientSession::new("room-net", "alice", Project::empty("proj-net", "网络测试"));
+
+    // ① 不带凭证：得到带理由的 Unauthenticated（不是挂死、也不是"连接被重置"）。
+    let refused = session.join_via(&mut transport);
+    let reason = match refused {
+        Err(crate::error::SyncError::Unauthenticated { reason }) => reason,
+        other => unreachable!("必须得到可读的入室拒绝，实际 {other:?}"),
+    };
+    assert!(reason.contains("alice"), "{reason}");
+
+    // ③ 拿别人的摘要冒充：同样被拒。
+    let mut impostor =
+        ClientSession::new("room-net", "alice", Project::empty("proj-net", "网络测试"));
+    impostor.set_credential_digest(crate::credentials::credential_digest("bob", "s3cret"));
+    assert!(
+        impostor.join_via(&mut transport).is_err(),
+        "一份为别人算的摘要不许通过（摘要必须绑 actor）"
+    );
+
+    // ② 同一条连接还能用：带上正确口令立刻加入成功。
+    session.set_credential_secret("s3cret");
+    let backfilled = session
+        .join_via(&mut transport)
+        .unwrap_or_else(|e| unreachable!("凭证正确必须能加入：{e}"));
+    assert!(backfilled > 0, "加入时要补回骨架 op");
+    assert!(session.presence_supported(), "正常加入时能力位照常置位");
+
+    // ④ **冒充者**（另一条连接，自称已入室的 alice）：推 op 得到**可见的拒绝**，
+    //    而不是"服务端里已经有 alice 的成员记录"就放行 —— 身份是连接级的。
+    let mut impostor_link = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut impostor_session =
+        ClientSession::new("room-net", "alice", Project::empty("proj-net", "网络测试"));
+    let _op = impostor_session
+        .insert_clip(clip("clip-impostor"), Anchor::tail(), DeletePolicy::Recycle)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        impostor_session.stats().pending,
+        1,
+        "`insert_clip` 走 `local`，它自己就会入队（本地身份是剪辑师 ⇒ 本地放行）"
+    );
+    let accepted = impostor_session
+        .flush_to(&mut impostor_link)
+        .unwrap_or_else(|e| unreachable!("冒充者的推送不该让连接崩掉：{e}"));
+    assert_eq!(accepted, 0, "冒充者的 op 一条都不许被接受");
+    assert_eq!(impostor_session.stats().pending, 0, "必须当场结清意图");
+    let reason = impostor_session
+        .rejected
+        .first()
+        .map(|(_, notice)| notice.message.clone())
+        .unwrap_or_else(|| unreachable!("拒绝必须是可见的：没有明细"));
+    assert!(
+        reason.contains("入室"),
+        "理由必须说清「这条连接没有入室」：{reason}"
+    );
+
+    // ⑤ 没入室也不能读：受保护的 actor 直接 pull 会被断开（而不是拿到一份空历史）。
+    let mut stranger = TcpTransport::connect(addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let pulled = stranger.pull_ops(PullOpsRequest {
+        room_id: "room-net".to_string(),
+        actor: "alice".to_string(),
+        have: Vec::new(),
+    });
+    assert!(
+        pulled.is_err(),
+        "没入室的受保护 actor 不许读到 op 流（宁可断开，也不能给一份看起来正常的空历史）"
+    );
 }
 
 /// **观众在真 socket 上被权威拒绝**：拒绝带理由、且权威侧一个字节都不变。

@@ -356,6 +356,8 @@ pub struct JoinRoomRequest {
     pub protocol_version: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "5")]
     pub have: ::prost::alloc::vec::Vec<LogicalClock>,
+    #[prost(string, tag = "6")]
+    pub credential: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JoinRoomResponse {
@@ -371,6 +373,8 @@ pub struct JoinRoomResponse {
     pub has_more: bool,
     #[prost(bool, tag = "6")]
     pub supports_presence: bool,
+    #[prost(string, tag = "7")]
+    pub refused_reason: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PushOpsRequest {

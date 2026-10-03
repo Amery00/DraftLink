@@ -15,7 +15,9 @@ use draftlink_model::{
     Anchor, Clip, DeletePolicy, LogicalClock, OpId, Project, Rational, Track, TrackKind,
 };
 
-use crate::message::{JoinRoomRequest, PullOpsRequest, PushOpsRequest};
+use crate::message::{
+    Cursor, JoinRoomRequest, PresenceFrame, PresenceUpdateRequest, PullOpsRequest, PushOpsRequest,
+};
 use crate::room::{ClientRoom, Role};
 use crate::session::ClientSession;
 use crate::transport::{Backend, FaultyLink, InMemoryTransport, Transport};
@@ -89,6 +91,7 @@ fn join(actor: &str) -> JoinRoomRequest {
         client_version: "test".to_string(),
         protocol_version: "0.1.0".to_string(),
         have: Vec::new(),
+        credential: String::new(),
     }
 }
 
@@ -1168,6 +1171,335 @@ mod authority_room_properties {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 身份凭证与"入室前置"（CHG-2026-007；G-52 的身份那一半）
+//
+// 这一组守的是"**身份先于权限**"：没有凭证就进不来、进不来就推不动也读不到，
+// 而"没配凭证"的部署行为**逐字不变**（否则全仓判据会一起红——那不是安全变严，
+// 是把默认值改坏）。
+// ---------------------------------------------------------------------------
+
+/// 一个房间：`actor` 配了口令，其余人不配（默认还是"白名单式保护"）。
+fn room_with_credential(actor: &str, secret: &str) -> ClientRoom {
+    let mut store = crate::credentials::CredentialStore::open();
+    store
+        .assign(actor, secret)
+        .unwrap_or_else(|e| unreachable!("配置必须合法：{e}"));
+    ClientRoom::new("room-1", project()).with_credentials(store)
+}
+
+/// 用**口令**加入（走"口令 → 摘要"的唯一那条公式）。
+fn join_with_secret(actor: &str, secret: &str) -> JoinRoomRequest {
+    let mut request = join(actor);
+    request.credential = if secret.is_empty() {
+        String::new()
+    } else {
+        crate::credentials::credential_digest(actor, secret)
+    };
+    request
+}
+
+/// **入室检查在登记成员之前**：被拒的加入不留下任何痕迹（尤其不留成员项）。
+#[test]
+fn a_join_without_the_configured_credential_is_refused_and_registers_nothing() {
+    let mut room = room_with_credential("alice", "s3cret");
+
+    for (label, request) in [
+        ("不带凭证", join_with_secret("alice", "")),
+        ("凭证不对", join_with_secret("alice", "wrong")),
+        (
+            "拿别人的摘要冒充",
+            JoinRoomRequest {
+                credential: crate::credentials::credential_digest("bob", "s3cret"),
+                ..join("alice")
+            },
+        ),
+    ] {
+        let response = room
+            .join(&request)
+            .unwrap_or_else(|e| unreachable!("被拒不是传输错误：{e}"));
+        assert!(
+            !response.refused_reason.trim().is_empty(),
+            "{label}：必须带上可操作的理由，而不是一句空响应"
+        );
+        assert!(
+            response.refused_reason.contains("alice"),
+            "{label}：理由要点名是哪个 actor：{}",
+            response.refused_reason
+        );
+        assert!(
+            response.recent_ops.is_empty() && !response.has_more,
+            "{label}：被拒就不许带回任何 op（更不许带回半份历史）"
+        );
+        assert!(
+            !response.supports_presence,
+            "{label}：被拒时能力位必须为假（不许「半进门」）"
+        );
+        assert!(
+            room.members().is_empty(),
+            "{label}：被拒的加入**不许留下成员项** —— 那会变成一个「有角色、没凭证」的成员，\
+             接着按角色放行推送"
+        );
+        assert_eq!(room.audit_len(), 0, "{label}：被拒的加入不进审计流");
+    }
+
+    // 带着正确凭证：放行，并且这时才有成员记录。
+    let response = room
+        .join(&join_with_secret("alice", "s3cret"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(
+        response.refused_reason.is_empty(),
+        "凭证正确必须放行：{}",
+        response.refused_reason
+    );
+    assert!(room.members().contains_key("alice"));
+    assert!(response.supports_presence, "放行时能力位照常置位");
+
+    // 没配口令的 actor 不受影响（白名单式保护：默认行为不变）。
+    assert!(
+        room.join(&join("bob"))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .refused_reason
+            .is_empty(),
+        "没配凭证的 actor 必须照常入室（否则既有判据、时序用例与长跑会一起红）"
+    );
+}
+
+/// **围墙不能有洞**：受保护的 actor 没入室就推不动、也读不到。
+///
+/// # 为什么这条比"入室被拒"更重要
+///
+/// 协议里 `push` / `pull` **各自带 `actor`**，服务端并不要求先 join。
+/// 因此只在 `join` 里检查凭证 = 只守住一扇门，而墙上有洞：跳过 join 直接推 op，
+/// 甚至冒充一个配了口令的 actor。那样这一整条链就是**看起来在工作的保护**。
+#[test]
+fn an_impostor_who_never_joined_cannot_push_or_read_as_a_protected_actor() {
+    let mut room = room_with_credential("alice", "s3cret");
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let op = ok(session.set_track(video_track()));
+    let before = room.store.state_fingerprint();
+
+    // ① 没入室就推：全部被拒，理由说清"要先加入房间"，且一个字节都不许生效。
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(
+        outcome.response.accepted.is_empty() && outcome.response.refused == vec![op.id.clone()],
+        "没入室的推送必须被拒：{:?}",
+        outcome.response
+    );
+    assert!(
+        outcome.response.repairs.iter().any(
+            |notice| notice.rule == "permission_refused" && notice.message.contains("加入房间")
+        ),
+        "拒绝理由必须告诉用户下一步做什么：{:?}",
+        outcome.response.repairs
+    );
+    assert_eq!(
+        room.store.state_fingerprint(),
+        before,
+        "没入室的推送不许改权威状态"
+    );
+    assert!(
+        !room.store.seen.contains(&op.key()),
+        "它没有被裁决过（连幂等记账都不许留）"
+    );
+
+    // ② 没入室就读：**拒绝并且断开**（回一份空历史会被读成"服务端没有更多 op"）。
+    let pulled = room.pull(&PullOpsRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        have: Vec::new(),
+    });
+    assert!(
+        matches!(pulled, Err(crate::error::SyncError::Unauthenticated { .. })),
+        "没入室不许读到任何 op：{pulled:?}"
+    );
+
+    // ③ 入室之后：同一条 op 立刻能生效，读也正常（拒绝不是把 actor 弄坏了）。
+    let _ = room
+        .join(&join_with_secret("alice", "s3cret"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            ops: vec![op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(outcome.response.accepted, vec![op.id.clone()]);
+    let pulled = room
+        .pull(&PullOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "alice".to_string(),
+            have: Vec::new(),
+        })
+        .unwrap_or_else(|e| unreachable!("入室之后必须读得到：{e}"));
+    assert_eq!(pulled.ops.len(), 1);
+
+    // ④ 没配凭证的 actor 保持今天的行为（"直接推也能生效"是既有判据的基础）。
+    let mut bob = ClientSession::new("room-1", "bob", project());
+    let bob_op = ok(bob.set_track(Track {
+        track_id: "v9".to_string(),
+        kind: TrackKind::Sequence,
+        index: 9,
+        locked: false,
+        owner_hint: None,
+    }));
+    let outcome = room
+        .push(&PushOpsRequest {
+            room_id: "room-1".to_string(),
+            actor: "bob".to_string(),
+            ops: vec![bob_op.clone()],
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        outcome.response.accepted,
+        vec![bob_op.id.clone()],
+        "没配凭证的 actor 不许被这条新规则拦住（默认行为不变）"
+    );
+}
+
+/// 未入室的受保护 actor：**一个别人的光标都拿不到，自己的也不广播出去**。
+///
+/// presence 这一条刻意"静默"（不报错、不回理由），因此判据必须把"静默"限定成
+/// **"什么都没有"**这一种结果 —— 否则静默就等于"悄悄降级"。
+#[test]
+fn the_presence_of_a_protected_actor_is_neither_relayed_nor_visible_before_admission() {
+    let mut room = room_with_credential("alice", "s3cret");
+    let _ = room
+        .join(&join_with_secret("alice", "s3cret"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let cursor = |actor: &str| Cursor {
+        actor: actor.to_string(),
+        focus_track_kind: None,
+        focus_track_id: None,
+        playhead: Rational::micros(1_000),
+        at: None,
+    };
+    // alice（已入室）先广播一次：她自己看不到别人，但她的光标进了扇出表。
+    let response = room.presence_update(&PresenceUpdateRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        frames: vec![PresenceFrame {
+            room_id: "room-1".to_string(),
+            cursor: cursor("alice"),
+            sent_at_unix_ms: 1,
+        }],
+    });
+    assert!(response.frames.is_empty());
+    assert_eq!(room.presence_len(), 1);
+
+    // carol 没配凭证（不受保护）——她能看到 alice 的光标：这条路径不受影响。
+    let response = room.presence_update(&PresenceUpdateRequest {
+        room_id: "room-1".to_string(),
+        actor: "carol".to_string(),
+        frames: Vec::new(),
+    });
+    assert_eq!(response.frames.len(), 1, "不受保护的 actor 照旧看得到光标");
+
+    // 另一个**受保护但没入室**的 actor：什么都拿不到，而且她的光标也没进去。
+    let mut store = crate::credentials::CredentialStore::open();
+    store.assign("alice", "s3cret").unwrap_or_default();
+    store.assign("dave", "d4ve").unwrap_or_default();
+    let mut room = ClientRoom::new("room-1", project()).with_credentials(store);
+    let _ = room
+        .join(&join_with_secret("alice", "s3cret"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let _ = room.presence_update(&PresenceUpdateRequest {
+        room_id: "room-1".to_string(),
+        actor: "alice".to_string(),
+        frames: vec![PresenceFrame {
+            room_id: "room-1".to_string(),
+            cursor: cursor("alice"),
+            sent_at_unix_ms: 1,
+        }],
+    });
+    let response = room.presence_update(&PresenceUpdateRequest {
+        room_id: "room-1".to_string(),
+        actor: "dave".to_string(),
+        frames: vec![PresenceFrame {
+            room_id: "room-1".to_string(),
+            cursor: cursor("dave"),
+            sent_at_unix_ms: 2,
+        }],
+    });
+    assert!(
+        response.frames.is_empty(),
+        "没入室的受保护 actor 不许看到任何人的光标（静默只能是「什么都没有」）"
+    );
+    assert!(
+        !room
+            .presence_update(&PresenceUpdateRequest {
+                room_id: "room-1".to_string(),
+                actor: "alice".to_string(),
+                frames: Vec::new(),
+            })
+            .frames
+            .iter()
+            .any(|frame| frame.cursor.actor == "dave"),
+        "没入室的人的光标也不许广播给别人（否则她的位置就成了「可信数据」）"
+    );
+}
+
+/// **口令不进会话对象**：`ClientSession` 只留摘要（它会被打印、被比较、进失败信息）。
+#[test]
+fn the_session_keeps_only_the_digest_never_the_secret() {
+    let mut session = ClientSession::new("room-1", "alice", project());
+    assert!(session.credential_digest().is_empty(), "默认不带凭证");
+    session.set_credential_secret("s3cret");
+    assert_eq!(
+        session.credential_digest(),
+        crate::credentials::credential_digest("alice", "s3cret")
+    );
+    let described = format!("{session:?}");
+    assert!(
+        !described.contains("s3cret"),
+        "会话的 Debug 输出里不许出现口令（它会被打进日志与失败信息）"
+    );
+    // 加入请求里带的是摘要。
+    assert_eq!(
+        session.join_request().credential,
+        crate::credentials::credential_digest("alice", "s3cret")
+    );
+    // 空口令 = 不带凭证（不是"一个空口令的摘要"）。
+    session.set_credential_secret("   ");
+    assert!(session.credential_digest().is_empty());
+    assert!(session.join_request().credential.is_empty());
+}
+
+/// **被拒的加入在客户端侧是一条可操作的错误，而且什么都没改**（不许"半进门"）。
+#[test]
+fn join_via_surfaces_a_refusal_as_an_actionable_error_without_changing_anything() {
+    let room = room_with_credential("alice", "s3cret");
+    let mut link = InMemoryTransport::connected_to(room.clone());
+    let mut session = ClientSession::new("room-1", "alice", project());
+    let before_fingerprint = session.confirmed_fingerprint();
+    let before_seen = session.have().len();
+
+    let refused = session.join_via(&mut link);
+    let reason = match refused {
+        Err(crate::error::SyncError::Unauthenticated { reason }) => reason,
+        other => unreachable!("没带凭证必须得到 Unauthenticated（而不是 {other:?}）"),
+    };
+    assert!(reason.contains("alice"), "{reason}");
+    assert!(
+        !session.presence_supported(),
+        "被拒之后能力位不许被置上（那就是「半进门」）"
+    );
+    assert_eq!(session.confirmed_fingerprint(), before_fingerprint);
+    assert_eq!(session.have().len(), before_seen);
+
+    // 带上正确口令：同一条会话、同一条连接，立刻加入成功。
+    session.set_credential_secret("s3cret");
+    assert!(session.join_via(&mut link).is_ok(), "凭证正确必须能加入");
+    assert!(session.presence_supported());
 }
 
 // ---------------------------------------------------------------------------

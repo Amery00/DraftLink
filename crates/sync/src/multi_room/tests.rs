@@ -68,6 +68,7 @@ fn join_request(room_id: &str, actor: &str) -> JoinRoomRequest {
         client_version: "0.1.0".to_string(),
         protocol_version: draftlink_proto::PROTOCOL_VERSION.trim().to_string(),
         have: Vec::new(),
+        credential: String::new(),
     }
 }
 

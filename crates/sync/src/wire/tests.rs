@@ -745,6 +745,7 @@ fn backfill_has_more_survives_the_wire_in_both_directions() {
             recent_ops: Vec::new(),
             has_more: flag,
             supports_presence: false,
+            refused_reason: String::new(),
         };
         let wire = join_response_to_wire(&local, project_to_wire(&local.snapshot));
         assert_eq!(wire.has_more, flag, "JoinRoomResponse.has_more 编码丢失");
@@ -969,6 +970,7 @@ fn join_supports_presence_survives_the_wire_in_both_directions() {
             recent_ops: Vec::new(),
             has_more: false,
             supports_presence: flag,
+            refused_reason: String::new(),
         };
         let wire = join_response_to_wire(&local, project_to_wire(&local.snapshot));
         assert_eq!(
@@ -1007,6 +1009,8 @@ fn a_join_response_without_the_capability_field_reads_as_unsupported() {
         has_more: false,
         // 旧服务端根本不知道这个字段，prost 解出来就是缺省值。
         supports_presence: false,
+        // 同理：0.6.0 才有的字段，旧服务端也不带 ⇒ 缺省空串（= 没有拒绝）。
+        refused_reason: String::new(),
     };
     let bytes = encode(&old);
     let decoded: v1::JoinRoomResponse = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
@@ -1016,6 +1020,66 @@ fn a_join_response_without_the_capability_field_reads_as_unsupported() {
         "旧服务端（不带字段 6）必须被读成「不支持 presence」——\
          客户端据此不发标签 4，这条连接因此不会被旧服务端终止"
     );
+    assert!(
+        back.refused_reason.is_empty(),
+        "旧服务端不带字段 7 ⇒ 必须读成「没有被拒」（否则新客户端会把正常的加入当成被拒）"
+    );
+}
+
+/// **入室被拒的理由过 bytes 逐字不变**，而且**不需要快照**（CHG-2026-007）。
+///
+/// # 两个方向都要钉
+///
+/// ① 理由非空时必须原样到达 —— 少一个字用户就少一条线索；
+/// ② 被拒的响应**没有快照**，而正常响应**必须有快照**：如果解码把"缺快照"一律
+/// 当成错误，被拒的用户会收到"服务端响应不完整"（与真实原因无关的诊断）；
+/// 如果反过来把"缺快照"一律当成被拒，正常的加入会被误判（那是灾难性的）。
+#[test]
+fn a_refused_join_carries_its_reason_over_the_wire_without_a_snapshot() {
+    let reason = "actor `alice` 的身份凭证不正确 —— 请与服务端部署方核对口令";
+    let local = crate::message::JoinRoomResponse {
+        room_id: "room-1".to_string(),
+        protocol_version: "0.6.0".to_string(),
+        // 占位工程（被拒时没有真实快照）。
+        snapshot: draftlink_model::Project::empty("room-1", "（入室被拒，无快照）"),
+        recent_ops: Vec::new(),
+        has_more: false,
+        supports_presence: false,
+        refused_reason: reason.to_string(),
+    };
+    let wire = join_response_to_wire(&local, project_to_wire(&local.snapshot));
+    assert_eq!(wire.refused_reason, reason);
+    let bytes = encode(&wire);
+    let decoded: v1::JoinRoomResponse = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+
+    // ② 服务端侧真的**不带快照**也必须解得出来（"被拒"不能表现成"响应不完整"）。
+    let mut stripped = decoded.clone();
+    stripped.snapshot = None;
+    let (back, tracks, clips, intents) =
+        join_response_from_wire(&stripped).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back.refused_reason, reason, "拒绝理由必须逐字到达");
+    assert!(tracks.is_empty() && clips.is_empty() && intents.is_empty());
+
+    // ① 正常响应（带快照、不带理由）仍然照常解出，且理由为空 ——
+    //    "缺快照一律当被拒"与"有快照一律当没事"两种写反都会在这里露出来。
+    let normal = crate::message::JoinRoomResponse {
+        room_id: "room-1".to_string(),
+        protocol_version: "0.6.0".to_string(),
+        snapshot: draftlink_model::Project::empty("room-1", "正常加入"),
+        recent_ops: Vec::new(),
+        has_more: false,
+        supports_presence: true,
+        refused_reason: String::new(),
+    };
+    let normal_wire = join_response_to_wire(&normal, project_to_wire(&normal.snapshot));
+    let normal_bytes = encode(&normal_wire);
+    let normal_decoded: v1::JoinRoomResponse =
+        decode(&normal_bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let (ok, _, _, _) =
+        join_response_from_wire(&normal_decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(ok.refused_reason.is_empty(), "正常响应不许被读成被拒");
+    assert_eq!(ok.room_id, "room-1");
+    assert!(ok.supports_presence, "正常响应里的能力位必须保留");
 }
 
 // ---------------------------------------------------------------------------

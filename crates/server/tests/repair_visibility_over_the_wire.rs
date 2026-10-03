@@ -85,6 +85,7 @@ fn join_request(actor: &str) -> JoinRoomRequest {
         client_version: "0.1.0".to_string(),
         protocol_version: draftlink_sync::PROTOCOL_VERSION.trim().to_string(),
         have: Vec::new(),
+        credential: String::new(),
     }
 }
 

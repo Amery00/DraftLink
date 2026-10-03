@@ -101,6 +101,16 @@ pub struct JoinRoomRequest {
     /// 避免在本地出现第二个"幂等键"定义。
     #[serde(default)]
     pub have: Vec<OpKey>,
+    /// **身份凭证摘要**（CHG-2026-007 / 协议 0.6.0）。
+    ///
+    /// 取值见 [`crate::credentials::credential_digest`]：
+    /// `hex(sha256("draftlink-v1:" + actor + ":" + 口令))`。
+    /// **线上传摘要而不是口令本身**；缺省（空串）= 不带凭证，
+    /// 服务端只在该 actor 配了口令（或显式 `--require-credentials`）时才因此拒绝。
+    ///
+    /// 它**不加密链路**：明文链路上的摘要可被重放 ⇒ 需要 TLS（G-52 的剩余部分）。
+    #[serde(default)]
+    pub credential: String,
 }
 
 /// 加入房间响应。
@@ -149,6 +159,16 @@ pub struct JoinRoomResponse {
     /// 而不是靠版本号字符串比较（版本号是给人看的，判据必须是行为）。
     #[serde(default)]
     pub supports_presence: bool,
+    /// **入室被拒的理由**（CHG-2026-007 / 协议 0.6.0）：非空 = 这次加入没有成功。
+    ///
+    /// 为什么用响应字段而不是"关掉连接"：本协议的帧是**一问一答**且没有错误帧，
+    /// 关连接在客户端看来与"网络断了"完全一样 —— 而"没有凭证/凭证不对"是用户
+    /// **能自己解决**的事，必须让他看见原因。
+    ///
+    /// 非空时其余字段一律为空/缺省，客户端**不得**据此建立会话（不许半进门）；
+    /// 缺省（空串）= 成功，与旧服务端行为一致（向后兼容）。
+    #[serde(default)]
+    pub refused_reason: String,
 }
 
 /// 推送 op 请求。

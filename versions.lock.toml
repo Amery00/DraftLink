@@ -35,6 +35,11 @@ artifact_registry = "internal://draftlink/third-party/ffmpeg"
 
 [protocol]
 # op 协议版本；与 proto/draftlink/VERSION 必须一致（CI 校验）
-protocol_version = "0.5.0"
+#
+# 0.6.0 的依据：CHG-2026-007（加入房间要出示身份凭证）—— 新增两个字段
+# （`JoinRoomRequest.credential` / `JoinRoomResponse.refused_reason`），向后兼容 ⇒ minor。
+# 按本文件开头的规定，改这里需要 ADR 或引用它的变更单：本行依据 **ADR-0008**
+# （"版本真相源的改动必须有 ADR 或引用它的变更单"），与 CHG-2026-001 同一条路径。
+protocol_version = "0.6.0"
 model_version = "0.1.0"
 projection_version = "0.1.0"
