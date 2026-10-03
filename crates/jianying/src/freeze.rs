@@ -530,6 +530,16 @@ impl FreezeLog {
         self.0.records()
     }
 
+    /// 底层的**链**（只读）。
+    ///
+    /// 存在的理由很具体：交付校验（[`crate::delivery::verify_delivered_anchors`]）按
+    /// `&ChainedLog<T>` 工作，它要能吃下冻结点日志 —— 而"锚"的机制是
+    /// [`crate::chain`] 里那一套**共用**实现，不该为冻结点再写一份。
+    #[must_use]
+    pub fn chain(&self) -> &ChainedLog<FreezeRecord> {
+        &self.0
+    }
+
     /// 条数。
     #[must_use]
     pub fn len(&self) -> usize {
