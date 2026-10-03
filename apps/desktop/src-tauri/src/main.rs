@@ -40,21 +40,38 @@ use tauri::{Emitter, Manager};
 const AUTO_SAVE_TICK: Duration = Duration::from_secs(5);
 
 fn main() {
-    tauri::Builder::default()
+    // ① **先装兜底**（G-90）：从这里开始，任何 panic 都会先给出"该做什么"、把现场写进日志、
+    //    并以固定退出码结束。它必须排在 `tauri::Builder` 之前 —— 因为 Tauri 的**内部** setup
+    //    失败时是它自己 panic（`tauri/src/app.rs`），我们没有任何别的地方能补一句人话。
+    draftlink_desktop::startup::install_panic_reporter();
+
+    let result = tauri::Builder::default()
         .setup(|app| {
-            // ① 状态。用 `Mutex` 而不是 `RwLock`：编辑本来就是写，
+            // ② 状态。用 `Mutex` 而不是 `RwLock`：编辑本来就是写，
             //    而读命令拿到的是克隆后的一致视图（见 `ipc.rs` 的并发模型说明）。
             app.manage(Mutex::new(ShellState::new("local-actor")));
 
-            // ② 空闲自动保存：一个后台线程，只做判定 + 触发。
+            // ③ 空闲自动保存：一个后台线程，只做判定 + 触发。
             let handle = app.handle().clone();
             std::thread::spawn(move || auto_save_loop(handle));
 
+            // ④ 标记"外壳起来了"：此后再崩，措辞该是"崩了、先另存一份"，而不是"起不来"。
+            draftlink_desktop::startup::mark_shell_started();
             Ok(())
         })
         .invoke_handler(draftlink_desktop::draftlink_ipc_handler!())
-        .run(tauri::generate_context!())
-        .expect("启动 Tauri 应用失败");
+        .run(tauri::generate_context!());
+
+    // ⑤ `run` 以 `Err` 收场（而不是 panic）时也不能只留给用户一个 `expect` 的默认文案：
+    //    同一条路 —— 归类、写日志、给可操作提示、固定退出码。
+    if let Err(error) = result {
+        let (text, _recorded) = draftlink_desktop::startup::report_failure(
+            draftlink_desktop::startup::FailurePhase::Startup,
+            &error.to_string(),
+        );
+        eprint!("{text}");
+        std::process::exit(draftlink_desktop::startup::EXIT_STARTUP_FAILED);
+    }
 }
 
 /// 空闲自动保存循环。

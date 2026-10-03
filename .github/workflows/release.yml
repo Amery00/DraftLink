@@ -164,10 +164,10 @@ jobs:
       - name: L1 单元测试（清单 1.1）
         run: cargo test --workspace --lib --bins
 
-      # G-88：发布清单里的 L1 必须包含外壳 IPC 契约（集成测试目标不在 `--lib --bins` 里，
+      # G-88 / G-90：发布清单里的 L1 必须包含外壳的真判据（集成测试目标不在 `--lib --bins` 里，
       # 与 G-73 同一形状：不显式跑一次，它就只在本地绿）。
-      - name: 外壳 IPC 契约（真实派发；G-88）
-        run: cargo test -p draftlink-desktop --test ipc_invoke_contract -- --nocapture
+      - name: 外壳的真判据（IPC 契约 + 启动失败兜底；G-88 / G-90）
+        run: cargo test -p draftlink-desktop --tests -- --nocapture
 
   l2-property:
     name: L2 属性（收敛性/幂等性/合法性）

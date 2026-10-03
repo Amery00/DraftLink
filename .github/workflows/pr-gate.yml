@@ -157,11 +157,13 @@ jobs:
           fi
           cargo test --workspace --lib --bins
 
-      # G-88：前端与外壳之间的**真实 IPC 派发**判据住在 `tests/`（集成测试目标），
-      # 因此 `--lib --bins` 覆盖不到它 —— 不显式跑一次，它就成了"只在本地绿"的那种判据（G-73 的形态）。
-      # 它用 `tauri::test` 的假运行时，不需要窗口也不需要事件循环。
-      - name: 外壳 IPC 契约（真实派发；G-88）
-        run: cargo test -p draftlink-desktop --test ipc_invoke_contract -- --nocapture
+      # G-88 / G-90：外壳的两条**真判据**住在 `tests/`（集成测试目标），
+      # 因此 `--lib --bins` 覆盖不到它们 —— 不显式跑一次，它们就成了"只在本地绿"那种判据（G-73 的形态）：
+      #   · `ipc_invoke_contract`：用 `tauri::test` 的假运行时跑**真的**命令处理器（无窗口、无事件循环）；
+      #   · `startup_failure_is_actionable`：起**真进程**，判"起不来时必须给可操作提示 + 日志 + 退出码 70"。
+      # 用 `--tests` 而不是逐个点名：以后再加一条集成判据时，**不需要**有人记得改工作流。
+      - name: 外壳的真判据（IPC 契约 + 启动失败兜底；G-88 / G-90）
+        run: cargo test -p draftlink-desktop --tests -- --nocapture
 
   # --------------------------------------------------------------------------
   # 3) test-l2：L2 属性测试（限时 / 限例数）

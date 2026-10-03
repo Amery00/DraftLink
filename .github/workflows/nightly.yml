@@ -101,9 +101,9 @@ jobs:
       - name: L1 单元测试
         run: cargo test --workspace --lib --bins
 
-      # G-88：集成测试目标不在 `--lib --bins` 里（说明见 pr-gate.yml 同一处）。
-      - name: 外壳 IPC 契约（真实派发；G-88）
-        run: cargo test -p draftlink-desktop --test ipc_invoke_contract -- --nocapture
+      # G-88 / G-90：集成测试目标不在 `--lib --bins` 里（说明见 pr-gate.yml 同一处）。
+      - name: 外壳的真判据（IPC 契约 + 启动失败兜底；G-88 / G-90）
+        run: cargo test -p draftlink-desktop --tests -- --nocapture
 
   test-l2:
     name: test-l2（L2 属性，全量例数）

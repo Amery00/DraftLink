@@ -39,6 +39,7 @@ pub mod jianying_bridge;
 pub mod journal;
 pub mod project_file;
 pub mod sha256;
+pub mod startup;
 
 // 图标资产的判据（**只在测试里编译**）。见 `icon_tests.rs` 的模块文档：
 // 它守两件事 ——「tauri.conf.json 声明的图标存在且结构合法」与
