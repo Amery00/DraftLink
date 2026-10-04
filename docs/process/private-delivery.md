@@ -28,15 +28,29 @@
 
 ---
 
-## 2. 环境评估（进客户机房之前先问清这五件事）
+## 2. 环境评估（进客户机房之前先跑一次自检，再问清剩下的）
+
+**先跑自检**（第 81 轮）：在**客户的那台机器**上执行
+
+```bash
+draftlink-desktop --self-check
+```
+
+它**不起窗口、不占端口**，直接打出"这台机器上看到了什么 + 该做什么"两节：WebView2 在不在、
+剪映是哪一版（**并且给出支持矩阵里的级别**：支持 / 降级 / 只读守护）、草稿目录在不在、**写不写得进去**
+（真的写一个探针文件再删掉）、ffmpeg/ffprobe 找不找得到、凭证设没设（**只看设没设，值一个字都不打印**）。
+退出码：**0 = 通过**，**71 = 这台机器还不满足交付条件**（与"启动失败"的 70 分开）。
+判据在 `apps/desktop/src-tauri/tests/client_self_check_over_a_real_process.rs`（真进程）。
+
+自检答不了的问题用下面这张表补：
 
 | 问题 | 为什么问 | 不合格时的处置 |
 |---|---|---|
 | 网络：几台机器协同？跨网段吗？ | 本版本**链路是明文**（G-52①）：摘要可被嗅探与重放 ⇒ 只允许在**可信内网**里用；跨公网/透传代理一律不满足 | 让客户把机器放在同一内网；或接受"上 TLS"作为交付前置（**阻断项**） |
 | 端口：能否只绑回环？ | 单机协同（服务端与外壳同机）最安全：`--bind 127.0.0.1:0` | 必须跨机时显式写 `--allow-non-loopback`，并在交付报告里写明"明文内网假设" |
-| 磁盘：数据目录与剪映草稿目录在哪？ | 房间状态（`ops.ndjson`/`room.json`）与草稿目录都要**可写**；两者通常不同盘 | 先用 `--self-check` 验（§3.2）——它会真的写一个探针文件 |
-| 运行时：ffmpeg/ffprobe 在哪？ | 波形、缩略图、代理、解码都要它们；可用 `DRAFTLINK_FFMPEG` / `DRAFTLINK_FFPROBE` 指定 | 缺了就**显式降级**（`FfmpegUnavailable`），不会静默给出一条零线波形 |
-| 剪映版本？ | 支持矩阵是**版本 × 状态**（G-23 未落地）：今天知道的是 9.5.0 草稿**不透明**（G-80），只能走"降级 + 只读守护"那条路 | 低于支持版本的场景必须在验收前说清（§5.4） |
+| 磁盘：数据目录在哪？ | 房间状态（`ops.ndjson`/`room.json`）必须**可写**；草稿目录由自检判 | 用服务端的 `--self-check` 验（§3.2）——它同样会真的写一个探针文件 |
+| 剪映版本？ | 支持矩阵是**版本 × 三态**（[`support-matrix.md`](support-matrix.md)）：今天真机实测过的是 9.5.0 ⇒ **只读守护**（G-80） | 验收前说清（§5.4）；要"支持"级别得先按 support-matrix.md §4 跑一次版本回归 |
+| ffmpeg/ffprobe？ | 波形、缩略图、代理、解码都要它们；可用 `DRAFTLINK_FFMPEG` / `DRAFTLINK_FFPROBE` 指定 | 缺了就**显式降级**，不会静默给出一条零线波形 |
 
 ---
 
@@ -189,7 +203,8 @@ draftlink-server --dir <数据目录> --bind 127.0.0.1:0 \
 
 | 事项 | 判据 / 命令 | 谁做 |
 |---|---|---|
-| 交付前自检 | `draftlink-server … --self-check`（退出码 5 = 不可交付） | 自动 |
+| 交付前自检（服务端配置） | `draftlink-server … --self-check`（退出码 5 = 不可交付） | 自动 |
+| **客户机环境自检** | `draftlink-desktop --self-check`（退出码 71 = 这台机器还不满足交付条件） | 自动 |
 | 服务端真的起来且如实自述 | `cargo test -p draftlink-server --test server_process` | 自动 |
 | 投影/冻结点/配对/锚 | `cargo test -p draftlink-jianying` | 自动 |
 | 交付件能被独立核 | `cargo test -p draftlink-jianying --test a_delivered_anchor_outlives_a_local_rewrite` | 自动 |

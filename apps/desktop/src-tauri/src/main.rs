@@ -40,6 +40,16 @@ use tauri::{Emitter, Manager};
 const AUTO_SAVE_TICK: Duration = Duration::from_secs(5);
 
 fn main() {
+    // ⓞ **客户机环境自检**（第 81 轮）：只打报告、不起窗口、不占端口。
+    //    它必须排在装兜底之前：自检**不是**失败报告，也不需要那个 panic hook
+    //    （而且交付现场常常在"还没决定什么时候让人开始用"的时候跑它）。
+    if std::env::args().any(|arg| arg == "--self-check") {
+        match draftlink_desktop::client_check::run() {
+            Ok(()) => std::process::exit(0),
+            Err(code) => std::process::exit(code),
+        }
+    }
+
     // ① **先装兜底**（G-90）：从这里开始，任何 panic 都会先给出"该做什么"、把现场写进日志、
     //    并以固定退出码结束。它必须排在 `tauri::Builder` 之前 —— 因为 Tauri 的**内部** setup
     //    失败时是它自己 panic（`tauri/src/app.rs`），我们没有任何别的地方能补一句人话。

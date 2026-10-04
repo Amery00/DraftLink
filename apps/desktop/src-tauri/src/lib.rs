@@ -33,6 +33,7 @@ use draftlink_sync::{
 };
 
 pub mod auto_save;
+pub mod client_check;
 pub mod evidence_bundle;
 pub mod ipc;
 pub mod jianying_bridge;
