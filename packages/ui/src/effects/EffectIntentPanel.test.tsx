@@ -49,6 +49,9 @@ function neverCalledBridge(): ShellBridge {
     remove: async () => {
       throw new Error('服务端渲染不跑 effect ⇒ 不该调用 remove');
     },
+    deliverAnchors: async () => {
+      throw new Error('服务端渲染不跑 effect ⇒ 不该调用 deliverAnchors');
+    },
   };
 }
 

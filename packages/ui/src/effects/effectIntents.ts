@@ -13,7 +13,7 @@
  *    命令名与参数键住在 [`../shell/shellContract.ts`](../shell/shellContract.ts)（两端一致由脚本判）。
  */
 
-import { SHELL_COMMANDS, removeEffectIntentArgs, setEffectIntentArgs } from '../shell/shellContract';
+import { SHELL_COMMANDS, deliverAnchorCopyArgs, removeEffectIntentArgs, setEffectIntentArgs } from '../shell/shellContract';
 
 /** 一条效果意图（外壳 `effect_intents` 命令的每一行）。 */
 export interface EffectIntentView {
@@ -47,7 +47,7 @@ export interface EffectIntentDraft {
   readonly trackHint: string | null;
 }
 
-/** 外壳桥：三个命令一一对应（标注 / 删除 / 列出）。 */
+/** 外壳桥：四个命令一一对应（标注 / 删除 / 列出 / 把锚另存到别处）。 */
 export interface ShellBridge {
   /** `effect_intents` → 清单 JSON 文本。 */
   list(): Promise<string>;
@@ -55,6 +55,12 @@ export interface ShellBridge {
   annotate(draft: EffectIntentDraft): Promise<string>;
   /** `build_remove_effect_intent_op` → op JSON 文本。 */
   remove(intentId: string): Promise<string>;
+  /**
+   * `deliver_anchor_copy` → 交付结果 JSON 文本（G-79）。
+   *
+   * `destDir` **必须由用户给出**：外壳没有默认值（默认放在工程旁边正是零保护的位置）。
+   */
+  deliverAnchors(destDir: string): Promise<string>;
 }
 
 /** 宿主注入的真实调用函数（`@tauri-apps/api` 的 `invoke`，或它的等价物）。 */
@@ -85,6 +91,12 @@ export function createShellBridge(invoke: InvokeFn): ShellBridge {
       return asText(
         await invoke(SHELL_COMMANDS.remove.command, removeEffectIntentArgs(intentId)),
         SHELL_COMMANDS.remove.command,
+      );
+    },
+    async deliverAnchors(destDir: string): Promise<string> {
+      return asText(
+        await invoke(SHELL_COMMANDS.deliverAnchors.command, deliverAnchorCopyArgs(destDir)),
+        SHELL_COMMANDS.deliverAnchors.command,
       );
     },
   };

@@ -453,6 +453,86 @@ pub fn export_draft(
     Ok(render(&jianying_bridge::outcome_to_json(&outcome)))
 }
 
+// ---------------------------------------------------------------------------
+// 外部锚的交付（G-79 的外壳入口）
+// ---------------------------------------------------------------------------
+
+/// 交付结果 → 前端 JSON（字段名与 `packages/ui/src/shell/anchorDelivery.ts` 逐字对应）。
+fn anchor_delivery_to_json(delivery: &jianying_bridge::AnchorDelivery) -> Json {
+    let delivered = &delivery.delivered;
+    Json::object(vec![
+        ("path", Json::str(delivered.path.display().to_string())),
+        (
+            "file_name",
+            Json::str(
+                delivered
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            ),
+        ),
+        (
+            "bytes",
+            Json::Int(i64::try_from(delivered.bytes).unwrap_or(i64::MAX)),
+        ),
+        ("sha256", Json::str(delivered.sha256.clone())),
+        (
+            "anchor_count",
+            Json::Int(i64::try_from(delivered.anchor_count).unwrap_or(i64::MAX)),
+        ),
+        (
+            "anchored_record_id",
+            Json::Int(i64::try_from(delivered.anchored_record_id).unwrap_or(i64::MAX)),
+        ),
+        (
+            "latest_anchor_hash",
+            Json::str(delivered.latest_anchor_hash.clone()),
+        ),
+        (
+            "placement",
+            Json::str(delivered.placement.key().to_string()),
+        ),
+        (
+            "protection",
+            Json::str(delivered.placement.protection().to_string()),
+        ),
+        (
+            "local_anchor_path",
+            Json::str(delivery.local_anchor_path.display().to_string()),
+        ),
+        ("note", Json::str(delivery.note.clone())),
+    ])
+}
+
+/// `deliver_anchor_copy`：把本机的外部锚**另存一份到别处**（G-79 的外壳入口）。
+///
+/// # 入参为什么只有"目标目录"，而且没有默认值
+///
+/// 这是用户点一下就能做的动作，而它唯一会做错的地方就是"存到了哪儿"：
+/// 默认成工程旁边正好是**零保护**的那个位置（改写者能把它和原件一起改掉），
+/// 而用户会以为"点过了 = 送出去了"。因此这里**不猜** —— 目标由用户给，
+/// 落在锚日志旁边会被 [`jianying_bridge::deliver_anchor_copy`] 直接拒绝。
+///
+/// 返回 JSON 文本：`{path, file_name, bytes, sha256, anchor_count, anchored_record_id,
+/// latest_anchor_hash, placement, protection, local_anchor_path, note}`。
+///
+/// `protection` 是**外壳说的那句话**（"这份副本防得住谁、防不住谁"）：界面必须原样显示它，
+/// 不许自己再组织一句 —— 那句话在 `delivery` 模块里只有一处（`Placement::protection`），
+/// 两份措辞漂移的表现会是"文档说防不住、界面说已保护"。
+#[tauri::command]
+pub fn deliver_anchor_copy(state: SharedShell<'_>, dest_dir: String) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    // 目标目录**原样**交给桥：空串 / 全是空格该不该算"没给"，是桥那条规则的判断，
+    // 不在这一层做第二遍（IPC 这一层只反序列化与转发，见本文件头）。
+    let delivery = jianying_bridge::deliver_anchor_copy(
+        shell.project_file(),
+        std::path::Path::new(&dest_dir),
+        shell.session().access(),
+    )?;
+    Ok(render(&anchor_delivery_to_json(&delivery)))
+}
+
 /// `probe_jianying_env`：探测本机剪映环境（WS4-07 / G-47）。
 /// 返回 JSON 文本：`{user_data, app_version, drafts_root{path,source,configured_missing},
 /// draft_count, drafts[], notes[], summary}`；探测不到时返回 `{"found": false}` ——
@@ -759,6 +839,8 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::build_set_effect_intent_op,
             $crate::ipc::build_remove_effect_intent_op,
             $crate::ipc::effect_intents,
+            // G-79（第 75 轮）：把外部锚另存一份到别处 —— 用户点得到的交付入口。
+            $crate::ipc::deliver_anchor_copy,
         ]
     };
 }

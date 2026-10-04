@@ -18,6 +18,7 @@ function fakeBridge(): ShellBridge {
     list: async () => '{"count":0,"intents":[]}',
     annotate: async () => '"op"',
     remove: async () => '"op"',
+    deliverAnchors: async () => '{}',
   };
 }
 

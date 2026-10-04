@@ -120,6 +120,10 @@ describe('submitAnnotation', () => {
         return '{"op":"ok"}';
       },
       remove: async () => '',
+      // 交付锚（G-79）的入口与这些用例无关：假装"不该被调用"最诚实。
+      deliverAnchors: async () => {
+        throw new Error('这些用例不判交付 ⇒ 不该调用 deliverAnchors');
+      },
     };
     const outcome = await submitAnnotation(bridge, draft);
     expect(outcome).toEqual({ ok: true, opJson: '{"op":"ok"}' });
@@ -132,6 +136,10 @@ describe('submitAnnotation', () => {
         throw new Error('不该被调用');
       },
       remove: async () => '',
+      // 交付锚（G-79）的入口与这些用例无关：假装"不该被调用"最诚实。
+      deliverAnchors: async () => {
+        throw new Error('这些用例不判交付 ⇒ 不该调用 deliverAnchors');
+      },
     };
     const outcome = await submitAnnotation(bridge, { ...draft, kind: '   ' });
     expect(outcome.ok).toBe(false);
@@ -147,6 +155,10 @@ describe('submitAnnotation', () => {
         throw new Error('效果师 没有「结构编辑」权限（设计文档 §7 的五角色矩阵）—— 你可以批注');
       },
       remove: async () => '',
+      // 交付锚（G-79）的入口与这些用例无关：假装"不该被调用"最诚实。
+      deliverAnchors: async () => {
+        throw new Error('这些用例不判交付 ⇒ 不该调用 deliverAnchors');
+      },
     };
     const outcome = await submitAnnotation(bridge, draft);
     expect(outcome.ok).toBe(false);

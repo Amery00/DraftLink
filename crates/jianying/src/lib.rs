@@ -53,8 +53,9 @@ pub use chain::{
     ANCHOR_FORMAT_VERSION,
 };
 pub use delivery::{
-    deliver_anchors, delivery_note, matches_expected, read_delivered_anchors,
-    verify_delivered_anchors, DeliveredAnchors, DeliveredVerification, DELIVERY_EXTENSION,
+    classify_placement, deliver_anchors, delivery_note, matches_expected, read_delivered_anchors,
+    verify_delivered_anchors, DeliveredAnchors, DeliveredVerification, DeliveryError, Placement,
+    DELIVERY_EXTENSION,
 };
 pub use env::{
     classify_draft_content, detect_env, detect_env_in, draft_dirs_in, looks_like_version,

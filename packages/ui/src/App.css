@@ -526,3 +526,97 @@ body {
   align-items: center;
   line-height: 1.8;
 }
+
+/* --- 外部锚交付（G-79 的入口，第 75 轮）---------------------------------- */
+
+.anchor-delivery {
+  border-top: 1px solid var(--dl-border);
+  background: var(--dl-bg-elevated);
+  padding: 8px 12px 12px;
+  font-size: 12px;
+}
+
+.anchor-delivery__header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.anchor-delivery__header h2 {
+  font-size: 13px;
+  margin: 0;
+}
+
+/* "这一份必须放在本机之外"写在按钮前面：这里最容易被误解成"再存一份就行"。 */
+.anchor-delivery__why {
+  color: var(--dl-soft-lock);
+  margin: 6px 0 8px;
+  max-width: 90ch;
+}
+
+.anchor-delivery__form {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+
+.anchor-delivery__form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--dl-text-dim);
+}
+
+.anchor-delivery__form input {
+  background: var(--dl-bg-track);
+  border: 1px solid var(--dl-border);
+  color: var(--dl-text);
+  padding: 2px 4px;
+  font-size: 12px;
+  width: 28em;
+}
+
+.anchor-delivery__hint {
+  color: var(--dl-text-dim);
+  margin: 4px 0;
+}
+
+.anchor-delivery__result {
+  margin: 6px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 身份（sha256）与"挡得住谁"必须显眼：它们就是这次交付的全部内容。 */
+.anchor-delivery__identity code {
+  color: var(--dl-accent);
+  user-select: all;
+}
+
+/* 这句来自外壳（唯一一处措辞），因此刻意用醒目颜色：不许被当成一句普通的提示。 */
+.anchor-delivery__protection {
+  color: var(--dl-soft-lock);
+  margin: 4px 0;
+  max-width: 90ch;
+}
+
+.anchor-delivery__note pre {
+  white-space: pre-wrap;
+  margin: 4px 0;
+  color: var(--dl-text-dim);
+  user-select: all;
+}
+
+.anchor-delivery__local {
+  color: var(--dl-text-dim);
+  margin: 2px 0;
+}
+
+.anchor-delivery__error {
+  color: var(--dl-danger);
+  white-space: pre-wrap;
+  margin: 4px 0;
+}

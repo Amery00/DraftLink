@@ -36,8 +36,11 @@ use std::path::{Path, PathBuf};
 ///   （在桥里它既能读也能写：迁移清单要**读**日志，而读也应当只发生在桥里 ——
 ///   日志路径的推导是桥的职责）；
 /// - `.publish_anchor(` / `.append_pairing(` —— 往日志里写；
-/// - `write_atomically(` —— 本 crate 里**唯一**的落盘原语。
-const WRITE_CALL_SITES: [&str; 8] = [
+/// - `write_atomically(` —— 本 crate 里**唯一**的落盘原语；
+/// - `deliver_anchors(` —— **交付件**的写出（第 75 轮补：它是"另存到别处"那一步，
+///   同样是一份交付物 ⇒ 同样只许从桥里出去；写这道的时候它已经在桥里了，
+///   加进来是为了**下一个人**不能从别处再开一个口子）。
+const WRITE_CALL_SITES: [&str; 9] = [
     "draftlink_jianying::project(",
     ".to_bytes()",
     "FreezeLog::open(",
@@ -46,6 +49,7 @@ const WRITE_CALL_SITES: [&str; 8] = [
     ".publish_anchor(",
     ".append_pairing(",
     "write_atomically(",
+    "deliver_anchors(",
 ];
 
 /// 允许提到那些 API 的文件（**只有桥，外加本判据自己的文件**）。`r`n///`r`n/// # 为什么本判据自己的文件也在名单里（这条豁免安全，而且有判据守着）`r`n///`r`n/// 它必须**以数据形式**列出那些调用形状（`WRITE_CALL_SITES`），自检里还要喂几行构造出来的`r`n/// 源码 —— 这两件事都会命中"含有那串文本"。安全性来自两件事：`r`n/// ① 它是 `#[cfg(test)]` 模块（**不编进任何产物**，`lib.rs` 里有判据守着这一点）；`r`n/// ② 它除了断言之外什么都不做（没有可执行的写入路径）。

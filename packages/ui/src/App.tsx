@@ -35,6 +35,7 @@ import type { UiIntentSet } from './timeline/intent';
 import { layoutIssueToNotice, microsToPx } from './timeline/layout';
 import type { LayoutIssue } from './timeline/layout';
 import { EffectIntentsSection } from './shell/EffectIntentsSection';
+import { AnchorDeliverySection } from './shell/AnchorDeliverySection';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
 const RULER_HEIGHT_PX = 28;
@@ -257,6 +258,13 @@ export function App(): JSX.Element {
         它的数据**只**来自外壳命令，与上面那份演示用只读状态无关。
       */}
       <EffectIntentsSection />
+
+      {/*
+        外部锚交付（G-79 的入口）：与上面那段同一个形态 —— 探不到外壳就显示
+        "为什么没有这个按钮"。它放在这里而不是藏在导出之后：交付这件事的时限
+        是"用户还记得这次交付是什么时候"，不是"下次打开工程时"。
+      */}
+      <AnchorDeliverySection />
 
       <footer className="dl-app__status">
         <span>选中：{selectedClipId ?? '无'}</span>

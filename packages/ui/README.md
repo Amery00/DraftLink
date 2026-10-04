@@ -80,6 +80,8 @@ pnpm --filter @draftlink/ui exec vite        # 打开它打印的 http://localho
 | `src/shell/shellContract.ts` | 前端 ↔ 外壳的**命令契约表**（命令名 + 参数键，前端侧的**唯一**一份） | 参数键必须是外壳形参名的 camelCase（Tauri v2 默认）；与 `ipc.rs` 的一致性由 `scripts/check-ui-shell-contract.mjs` 判 |
 | `src/shell/tauriHost.ts` | 宿主接线（G-88）：探测 `window.__TAURI_INTERNALS__.invoke` → 真桥；探不到 ⇒ 一句**人话** | 探测的必须是**库真正读的那个全局**；拒绝理由归一化（空/`null`/`{}` 一律说成"外壳没给理由"） |
 | `src/shell/EffectIntentsSection.tsx` | 把面板挂进外壳：在外壳里给真桥，不在外壳里**显示原因** | 不在外壳里**不摆**能点的表单（空清单 ≠ 拿不到外壳） |
+| `src/shell/anchorDelivery.ts` | 外部锚交付（G-79）的**展示模型 + 提交**：严格解析交付结果 JSON、空目标目录本地拦下 | `protection`（"这份副本挡得住谁"）缺失或为空**一律报错** —— 那句话是外壳的唯一措辞，界面不许自己编；收到 `placement = alongside_local` 直接报缺陷 |
+| `src/shell/AnchorDeliverySection.tsx` | 外部锚交付面板：目标目录输入 + 「另存一份到别处」 + 结果（路径/字节数/sha256/条数/**那句保护措辞原样显示**） | 不在外壳里**不摆**按钮；按钮之前先说清"必须放在本机之外"（"再存一份"与"存到别处"差着整个防护） |
 | `src/App.tsx` | 演示外壳：只读快照 + 意图账本 + 提示条 + 缩放/滚动 | 不写模型；ack 模拟按钮只清本地意图 |
 | `src/App.css` | 深色剪映式最小样式 | 幽灵态 = 半透明 + 虚线；软占用不加遮罩 |
 
@@ -225,3 +227,7 @@ pnpm --filter @draftlink/ui run build
   拒绝理由归一化（字符串原样 / `Error` / 结构化对象 / 六种"没有理由"的值 ⇒ 点名它是缺陷）、
   两条渲染分支（外壳里给面板、不在外壳里只给原因）。
   这些判据在 `node` 环境里跑 —— 不需要 DOM、不需要窗口。
+- **外部锚交付（G-79）**：交付结果 JSON 的严格解析（缺字段 / 空交付件 / 未知落点 /
+  `alongside_local` 报缺陷 / 不是 JSON）、空目标目录**不发出请求**、外壳原话原样带回、
+  面板两条渲染分支（在外壳里给按钮并先说清"必须放在本机之外" / 不在外壳里只给原因）、
+  以及交付成功之后**保护措辞原样来自外壳**（判据注入一句别处不会出现的话，界面自己编一句就会红）。

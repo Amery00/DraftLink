@@ -267,3 +267,44 @@ fn the_optional_track_id_may_be_null_or_absent() {
     invoke_text(&window, "build_set_effect_intent_op", null_track)
         .expect("trackId = null 也必须被接受");
 }
+
+/// G-79 的交付入口（第 75 轮）：**参数键**必须和前端发的那一个对上。
+///
+/// 这一条判的是"另存到别处"这个动作在**真实派发**里的第一个前提：键名。
+/// 前端 `packages/ui/src/shell/anchorDelivery.ts` 发的是 `destDir`。
+#[test]
+fn the_anchor_delivery_command_takes_the_key_the_front_end_sends() {
+    let app = shell_app();
+    let window = webview(&app);
+
+    // ① 键写错（snake_case）⇒ 原样的"缺键"错误，而不是一句"命令不存在"。
+    let error = invoke_text(
+        &window,
+        "deliver_anchor_copy",
+        serde_json::json!({ "dest_dir": "E:\\" }),
+    )
+    .expect_err("snake_case 的键必须被拒（Tauri v2 默认 camelCase）");
+    assert_eq!(
+        error,
+        serde_json::json!(
+            "invalid args `destDir` for command `deliver_anchor_copy`: \
+             command deliver_anchor_copy missing required key destDir"
+        ),
+        "拒绝理由要原样钉住"
+    );
+
+    // ② 键对了 ⇒ 命令**可达**（说明它真的注册进了 `draftlink_ipc_handler!`），
+    //    并且请求真的走到了外壳那一层（这里没有工程文件，于是得到那句可照做的拒绝）。
+    let error = invoke_text(
+        &window,
+        "deliver_anchor_copy",
+        serde_json::json!({ "destDir": "E:\\" }),
+    )
+    .expect_err("这个假外壳没有工程文件 ⇒ 必须拒绝，而不是交付一份空的保护");
+    assert!(
+        error
+            .as_str()
+            .is_some_and(|text| text.contains("工程还没落盘")),
+        "拒绝理由必须是那句可照做的中文（而不是 Command … not found）：{error}"
+    );
+}

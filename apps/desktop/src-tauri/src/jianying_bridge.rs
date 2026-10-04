@@ -572,6 +572,87 @@ fn append_pairing_link(
     })
 }
 
+/// **「把锚另存一份到别处」的结果**（G-79 的外壳入口，B4 第 75 轮）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchorDelivery {
+    /// 交付件（对方该拿到的那一份）的位置与身份。
+    pub delivered: draftlink_jianying::DeliveredAnchors,
+    /// 本机锚日志的路径（**它不跟着走**：交出去的是副本，原件留在工程旁边）。
+    pub local_anchor_path: PathBuf,
+    /// 交付说明（可以整段粘进交付记录；措辞来自 `delivery` 模块的唯一一处）。
+    pub note: String,
+}
+
+/// 把本机的外部锚**另存一份到 `dest_dir`**（用户点一下就能做的事）。
+///
+/// # 为什么这一步必须存在（G-79 的原话）
+///
+/// 锚留在工程旁边挡不住本机改写者：他能把冻结点日志与锚**一起**重做成自洽的一套。
+/// 因此"送出去"不是锦上添花，而是这层保护的**成立条件**。
+///
+/// # 四条刻意的取舍
+///
+/// 1. **目标目录必须由调用方给出**：这里**不猜**默认值 —— 默认成"工程旁边"正好是
+///    零保护的那个位置（[`draftlink_jianying::delivery::Placement::AlongsideLocal`]），
+///    而用户会以为"点过了就等于送出去了"。
+/// 2. **落在本机锚日志旁边直接拒绝**：拒绝在 `deliver_anchors` 里（那一层的规则），
+///    这里只把理由如实带上去。
+/// 3. **没有工程文件就拒绝**：日志路径由工程文件推出（[`freeze_log_path_for`]），
+///    没有工程就没有可交付的位置 —— 与 G-78 的"工程没落盘 ⇒ 不猜路径"同一条纪律。
+/// 4. **权限与导出同一个闸门**（[`Capability::FreezeAndProject`]）：交付锚是交付动作，
+///    助手/观众不该能把交付物带出去。
+///
+/// # Errors
+/// 返回**可照做的中文**（这是给用户看的那一层）：工程没落盘 / 目标目录没给 /
+/// 还没有锚（没导出过）/ 目标在锚日志旁边 / 写不出去 / 权限被拒。
+pub fn deliver_anchor_copy(
+    project_path: Option<&Path>,
+    dest_dir: &Path,
+    access: &Access,
+) -> Result<AnchorDelivery, String> {
+    // ⚠️ `DeliveryPermit` 没法交给 `deliver_anchors`（它在 `crates/jianying` 里，
+    // 拿不到 `Access` —— 那是有意的分层），因此这条闸门的**落实**靠两件事：
+    // 这里调用 `authorize`，以及 `delivery_seam_tests.rs` 里"只有本文件可以提到
+    // 交付物写入 API"那条结构性判据。
+    let _permit = authorize(access).map_err(|error| error.to_string())?;
+
+    // 目标目录是**文本输入框**来的：空串与"全是空格"是同一件事（用户把内容删掉了）。
+    // 这条归一化放在这里而不是 IPC 层：它是"目标必须由用户给出"这条**规则**的一部分，
+    // 而规则只该住在一处（两处归一化迟早会分家）。
+    let given = dest_dir.to_string_lossy();
+    let dest_dir = Path::new(given.trim());
+    if dest_dir.as_os_str().is_empty() {
+        return Err(
+            "没有给目标目录：这份副本要放到哪儿必须由你来定 —— 默认放在工程旁边等于没送出去\
+             （那个位置会被直接拒绝）"
+                .to_string(),
+        );
+    }
+    let project_path = project_path.ok_or_else(|| {
+        "工程还没落盘：锚日志跟着工程文件走（film.dlproj → film.dlproj.freeze.anchors.ndjson），\
+         先「保存工程」并导出一次草稿，才有锚可以交付"
+            .to_string()
+    })?;
+
+    let local_anchor_path = anchor_log_path_for(&freeze_log_path_for(project_path));
+    if !local_anchor_path.is_file() {
+        return Err(format!(
+            "这份工程还没有锚：锚是在每次导出草稿时逐条发布的 —— 先导出一次草稿\
+             （锚日志应当出现在 {}）",
+            local_anchor_path.display()
+        ));
+    }
+
+    let delivered = draftlink_jianying::deliver_anchors(&local_anchor_path, dest_dir)
+        .map_err(|error| error.to_string())?;
+    let note = draftlink_jianying::delivery_note(&delivered);
+    Ok(AnchorDelivery {
+        delivered,
+        local_anchor_path,
+        note,
+    })
+}
+
 /// 冻结点日志路径 → 配对表路径（同目录、同命名，只换后缀）。
 #[must_use]
 pub fn pairing_log_path_for(freeze_log_path: &Path) -> PathBuf {

@@ -12,7 +12,12 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { SHELL_COMMANDS, removeEffectIntentArgs, setEffectIntentArgs } from './shellContract';
+import {
+  SHELL_COMMANDS,
+  deliverAnchorCopyArgs,
+  removeEffectIntentArgs,
+  setEffectIntentArgs,
+} from './shellContract';
 import { createShellBridge } from '../effects/effectIntents';
 
 /** 记录调用的假 `invoke`（与 `tauriHost.test.ts` 里那个同形，刻意不共用：
@@ -41,10 +46,13 @@ describe('SHELL_COMMANDS', () => {
     });
     expect(Object.keys(annotateArgs)).toStrictEqual([...SHELL_COMMANDS.annotate.args]);
     expect(Object.keys(removeEffectIntentArgs('i1'))).toStrictEqual([...SHELL_COMMANDS.remove.args]);
+    expect(Object.keys(deliverAnchorCopyArgs('E:\\交付'))).toStrictEqual([
+      ...SHELL_COMMANDS.deliverAnchors.args,
+    ]);
     expect(SHELL_COMMANDS.list.args).toHaveLength(0);
   });
 
-  it('三条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
+  it('四条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
     const { calls, invoke } = recordingInvoke();
     const bridge = createShellBridge(invoke);
     await bridge.list();
@@ -57,11 +65,15 @@ describe('SHELL_COMMANDS', () => {
       trackHint: null,
     });
     await bridge.remove('i1');
+    await bridge.deliverAnchors('E:\\交付');
     expect(calls.map((call) => call.command)).toStrictEqual([
       SHELL_COMMANDS.list.command,
       SHELL_COMMANDS.annotate.command,
       SHELL_COMMANDS.remove.command,
+      SHELL_COMMANDS.deliverAnchors.command,
     ]);
+    // 而且发出去的键就是表里写的那个（`destDir`，不是 `dest_dir`）。
+    expect(calls.at(-1)?.args).toStrictEqual(deliverAnchorCopyArgs('E:\\交付'));
   });
 
   it('键名必须是 camelCase（Tauri v2 只认形参名的 lowerCamelCase：`at_us` 会被拒）', () => {
@@ -69,6 +81,7 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.list.args,
       ...SHELL_COMMANDS.annotate.args,
       ...SHELL_COMMANDS.remove.args,
+      ...SHELL_COMMANDS.deliverAnchors.args,
     ];
     for (const key of allKeys) {
       expect(key, `参数键 \`${key}\` 含下划线 —— Tauri 只认 camelCase`).not.toContain('_');
@@ -80,6 +93,7 @@ describe('SHELL_COMMANDS', () => {
       SHELL_COMMANDS.list.command,
       SHELL_COMMANDS.annotate.command,
       SHELL_COMMANDS.remove.command,
+      SHELL_COMMANDS.deliverAnchors.command,
     ];
     for (const name of names) {
       expect(name.length).toBeGreaterThan(0);

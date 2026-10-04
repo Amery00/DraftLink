@@ -40,6 +40,13 @@ export const SHELL_COMMANDS = {
     args: ['intentId', 'kind', 'label', 'atUs', 'durationUs', 'trackId'],
   },
   remove: { command: 'build_remove_effect_intent_op', args: ['intentId'] },
+  /**
+   * 把外部锚另存一份到别处（G-79 的外壳入口，第 75 轮）。
+   *
+   * **只有一个参数**：目标目录。这不是省事 —— 目标目录**没有默认值**是刻意的
+   * （默认放在工程旁边正好是零保护的那个位置），因此界面必须让用户给出它。
+   */
+  deliverAnchors: { command: 'deliver_anchor_copy', args: ['destDir'] },
 } as const;
 
 /** 标注一条意图时实际发出去的参数（微秒已在调用方换算好）。 */
@@ -73,4 +80,14 @@ export function setEffectIntentArgs(input: SetEffectIntentArgsInput): Record<str
 /** 构造 `build_remove_effect_intent_op` 的参数对象。 */
 export function removeEffectIntentArgs(intentId: string): Record<string, unknown> {
   return { intentId };
+}
+
+/**
+ * 构造 `deliver_anchor_copy` 的参数对象（**唯一一处**：判据要能问出实际的键）。
+ *
+ * 这里**不 trim**：空串与"全是空格"该不该算"没给"，是外壳那条规则的判断
+ * （`jianying_bridge::deliver_anchor_copy` 里归一化，规则只住一处）。
+ */
+export function deliverAnchorCopyArgs(destDir: string): Record<string, unknown> {
+  return { destDir };
 }
