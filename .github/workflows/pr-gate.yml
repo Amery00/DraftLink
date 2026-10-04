@@ -24,6 +24,8 @@
 #   · scripts/check-ui-shell-contract.mjs    ← ui-typecheck（G-88：前端 ↔ 外壳命令契约）
 #   · scripts/check-delivery-handbook.mjs    ← docs-links（G-22：交付手册的阻断项 ↔ 缺口登记表一致）
 #   · scripts/check-support-matrix.mjs       ← docs-links（G-23：支持矩阵 ↔ 代码白名单 ↔ 交付阻断项）
+#   · scripts/check-workflows.mjs            ← docs-links（工作流结构：超时 / action 版本 / 引用 / needs）
+#   · scripts/check-support-matrix.mjs       ← docs-links（G-23：支持矩阵 ↔ 代码白名单 ↔ 交付阻断项）
 #   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
 #     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
 #
@@ -511,3 +513,10 @@ jobs:
         # 以及矩阵里有"支持"行却没写 `真机运行：YYYY-MM-DD` —— 后者还联判
         # "G-23 必须留在交付手册的阻断项里"（否则现场会拿一份看起来已确认的矩阵去承诺）。
         run: node scripts/check-support-matrix.mjs
+
+      - name: 工作流结构一致（超时 / 版本 / 引用 / needs）
+        # G-10 写着工作流"仅经人工逐文件自查"。这一条把最容易漏的四类变成机器判：
+        # 每个 job 必须有 timeout-minutes（挂住的 job 会让整个 run 永不结束 —— G-11 吃过一次）、
+        # 每个 uses 必须钉版本（本地 action 除外）、引用的脚本与本地 action 必须存在、
+        # needs 不许悬空（悬空依赖会让流水线**永不触发**，而"没触发"与"没问题"长得一样）。
+        run: node scripts/check-workflows.mjs
