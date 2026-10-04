@@ -767,6 +767,17 @@ impl RolePolicy {
         self.grants.len()
     }
 
+    /// 例外名单里的 actor（**排序**）。
+    ///
+    /// 为什么需要它（而不是只用 [`Self::describe`] 给人看）：部署前自检要把
+    /// "**配了角色但没配凭证**"的 actor 逐个点出来 —— 那种配置下任何人自称这个名字
+    /// 就继承他的角色（`--require-credentials` 没开时是**提权可被冒充**），
+    /// 而这是"两份台账各说各话"的形态，靠人眼看两行自述是看不出来的。
+    #[must_use]
+    pub fn exception_actors(&self) -> Vec<&str> {
+        self.grants.keys().map(String::as_str).collect()
+    }
+
     /// 一段可直接打印的自我描述（**启动自述**用它：配置错了要当场看得见）。
     #[must_use]
     pub fn describe(&self) -> String {

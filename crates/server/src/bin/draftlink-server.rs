@@ -52,6 +52,9 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_REFUSED_NON_LOOPBACK: u8 = 3;
 /// 打开目录/绑定端口/启动失败。
 const EXIT_IO: u8 = 4;
+/// 交付前自检发现了**必须改**的问题（`--self-check`；与"启动失败"分开，
+/// 因为自检根本没试过启动，而调用方要能区分"配置不可交付"与"启动挂了"）。
+const EXIT_SELF_CHECK_FAILED: u8 = 5;
 
 /// 启动失败或用法错误的统一形状。
 ///
@@ -102,6 +105,12 @@ struct Config {
     /// 与角色台账同一条纪律：它来自**启动配置**，刻意没有运行期接口 ——
     /// 运行期能改的凭证会在重启后悄悄回到配置值（"我明明吊销了"）。
     credentials: CredentialStore,
+    /// `true` = 只做**交付前自检**然后退出（不起服务）。
+    ///
+    /// 为什么它必须是一个**独立的模式**而不是"启动时顺便打几行"：交付前的自检要在
+    /// **不占端口、不建数据目录、不写任何状态**的前提下把这份配置的问题说清楚 ——
+    /// 交付现场常常是在客户机上、在"还没决定什么时候真正开服"的时候跑它。
+    self_check: bool,
 }
 
 /// 用法文本（`--help` 与用法错误共用一份，避免两处漂移）。
@@ -122,6 +131,7 @@ draftlink-server —— DraftLink 协同服务端（真实进程形态）
   --actor-secret <actor=口令>  给某个 actor 配身份凭证（可重复；**同一个 actor 多把 = 轮换窗口**）
   --require-credentials     未配口令的 actor **也**拒绝入室（默认：只保护配了口令的那些人）
   --allow-non-loopback      允许绑非回环地址（**本版本无链路加密**，见 known-gaps G-52）
+  --self-check              只做**交付前自检**：打印这份配置有什么问题，然后退出（不起服务）
   --help                    打印本说明
 
 角色（--role / --role-default 的取值）：
@@ -154,6 +164,18 @@ fn main() -> ExitCode {
             return ExitCode::from(err.code);
         }
     };
+
+    // `--self-check`：只做交付前自检，**不占端口、不起服务**（交付现场常要在
+    // "还没决定什么时候真正开服"的时候跑它）。
+    if config.self_check {
+        return match run_self_check(&config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("draftlink-server: {}", err.message);
+                ExitCode::from(err.code)
+            }
+        };
+    }
 
     match run(&config) {
         Ok(()) => ExitCode::SUCCESS,
@@ -190,6 +212,7 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
     let mut idle_steps = Some(32u64);
     let mut heartbeat_seconds = 0u64;
     let mut allow_non_loopback = false;
+    let mut self_check = false;
     // 默认 = 所有人剪辑师（与既有行为一致；见 `RolePolicy`）。
     let mut roles = RolePolicy::default();
     // 默认 = 空凭证台账 + 不按名单之外要求凭证（与既有行为一致）。
@@ -270,6 +293,10 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
                 allow_non_loopback = true;
                 index += 1;
             }
+            "--self-check" => {
+                self_check = true;
+                index += 1;
+            }
             other => {
                 return Err(CliError::usage(format!("不认识的参数 `{other}`")));
             }
@@ -290,6 +317,7 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, CliError> {
         allow_non_loopback,
         roles,
         credentials,
+        self_check,
     }))
 }
 
@@ -461,6 +489,240 @@ fn self_report(
     Ok(())
 }
 
+/// 自检结论的严重度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    /// **必须改**：这份配置按下去就是个错的（自检退出码非 0）。
+    Error,
+    /// **要人确认**：不是必然错，但有一个具体的后果要人点头。
+    Warning,
+}
+
+/// 一条自检结论：说清"是什么"与"该怎么办"。
+///
+/// 两者分开是刻意的：本仓的硬规矩是"拒绝必须可操作"（§1.2），而自检的价值全在
+/// 第二列 —— 只说"有问题"的报告会让人关掉它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Finding {
+    severity: Severity,
+    /// 事实（配置里到底写了什么）。
+    what: String,
+    /// **该怎么做**（一条可执行的建议）。
+    action: String,
+}
+
+impl Finding {
+    fn error(what: impl Into<String>, action: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            what: what.into(),
+            action: action.into(),
+        }
+    }
+
+    fn warning(what: impl Into<String>, action: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            what: what.into(),
+            action: action.into(),
+        }
+    }
+}
+
+/// **交付前自检**（`--self-check`）：把这份配置的问题一次说清（纯函数，好判）。
+///
+/// # 它为什么值得存在（私有化交付的现场）
+///
+/// 部署期最容易出的事不是"服务端起不来"，而是**它起来了、而且看起来一切正常**：
+/// 角色配了但凭证没配（任何人自称那个名字就继承他的角色）、轮换窗口忘了关、
+/// 绑了非回环却没有任何凭证……这些形态在启动自述里**都是合法文本**，
+/// 要靠人把两行自述对着看才发现。自检把它们变成"一条有着落的结论"。
+///
+/// # 判据边界
+///
+/// 这里**不碰盘**（数据目录可写性由 [`data_dir_finding`] 单独判，因为它要动文件系统）；
+/// 也不起服务、不占端口 —— 交付现场可以在决定开服之前先跑它。
+fn deployment_findings(config: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    // ⓪ 地址本身能不能通过回环纪律 —— **调 `resolve_bind` 那一个实现**，不在这里重写一遍
+    //    规则（两份规则必然漂移，而漂移的表现是"自检说没问题、启动却被拒"）。
+    if let Err(error) = resolve_bind(config) {
+        findings.push(Finding::error(
+            format!("监听地址过不了回环纪律：{}", error.message),
+            "改成回环地址（127.0.0.1:0），或显式接受风险加上 --allow-non-loopback",
+        ));
+    }
+
+    // ① 绑非回环 + 没有任何凭证 = 谁能连上谁就能编辑（本版本链路还是明文）。
+    if config.allow_non_loopback {
+        if !config.credentials.requires_all() && config.credentials.configured_actors().is_empty() {
+            findings.push(Finding::error(
+                "允许绑非回环地址（--allow-non-loopback），而**一个凭证都没配**",
+                "先给要进来的人配 --actor-secret（或加 --require-credentials 一律关门）；\
+                 否则任何能连上这个端口的人都能改这份工程，而且链路是明文",
+            ));
+        } else {
+            // 配了凭证也要说清"明文链路"这件事：摘要可被嗅探、可被重放（G-52 的①）。
+            findings.push(Finding::warning(
+                "允许绑非回环地址（--allow-non-loopback）：**本版本无链路加密**",
+                "确认这是可信内网（或先上 TLS）；链路加密的取舍见 known-gaps G-52 的①，\
+                 它是 B4 交付前必须做的决定",
+            ));
+        }
+    }
+
+    // ② 角色配了、凭证没配 —— 两份台账各说各话（**本仓最想要的那种"看起来在工作的保护"**）。
+    let mut unauthenticated: Vec<&str> = Vec::new();
+    let mut locked_out: Vec<&str> = Vec::new();
+    for actor in config.roles.exception_actors() {
+        if config.credentials.is_configured(actor) {
+            continue;
+        }
+        if config.credentials.requires_all() {
+            locked_out.push(actor);
+        } else {
+            unauthenticated.push(actor);
+        }
+    }
+    if !unauthenticated.is_empty() {
+        findings.push(Finding::warning(
+            format!(
+                "这些 actor 配了角色、却**没有配凭证**：{} —— 任何人都可以自称他们，\
+                 直接继承他们的角色（提权可被冒充）",
+                unauthenticated.join("、")
+            ),
+            "给这些人各配一条 --actor-secret；或者加 --require-credentials 一律关门\
+             （那样他们必须出示口令才能进，代价是没配口令的人谁也进不来）",
+        ));
+    }
+    if !locked_out.is_empty() {
+        findings.push(Finding::warning(
+            format!(
+                "这些 actor 配了角色、却没有配凭证，而 `--require-credentials` 开着 ⇒ \
+                 他们**根本进不来**：{}",
+                locked_out.join("、")
+            ),
+            "补上 --actor-secret，或者把 --require-credentials 关掉（那会让没配口令的人也能进）",
+        ));
+    }
+
+    // ③ 轮换窗口还开着（第 77 轮）：旧口令**一直**有效，而关窗口要人去做。
+    let rotating = config.credentials.rotating_actors();
+    if !rotating.is_empty() {
+        findings.push(Finding::warning(
+            format!(
+                "凭证轮换窗口还开着（新旧口令同时有效）：{}",
+                rotating
+                    .iter()
+                    .map(|(actor, count)| format!("{actor}（{count} 把）"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            "新口令分发完之后，删掉旧口令并重启 —— 否则旧口令一直有效\
+             （离职的人、泄漏过的那一份都能一直进来）",
+        ));
+    }
+
+    findings
+}
+
+/// 数据目录可写性（**唯一**要动盘的一项检查）。
+///
+/// 它必须真的写一个探针文件再删掉：只判 `is_dir()` 会漏掉"目录在、但只读/被策略挡住"
+/// 这一类（本仓在沙箱里就撞过 `os error 5`）。探针文件名固定且短，失败时会把
+/// 系统给的原话带上（"写不进去"四个字对排查没有价值）。
+fn data_dir_finding(dir: &std::path::Path) -> Option<Finding> {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return Some(Finding::error(
+            format!("数据目录建不出来：{}（{error}）", dir.display()),
+            "换一个本进程能写的目录（交付现场常见原因是权限或只读盘），或者先把目录建好",
+        ));
+    }
+    let probe = dir.join(".draftlink-self-check-probe");
+    match std::fs::write(&probe, b"draftlink self check") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            None
+        }
+        Err(error) => Some(Finding::error(
+            format!("数据目录写不进去：{}（{error}）", dir.display()),
+            "这个目录必须可写（房间的 ops.ndjson 与 room.json 都写在这里）；\
+             换目录或改权限后再跑一次自检",
+        )),
+    }
+}
+
+/// 自检报告的全文（**屏幕与日志同一份文本**：B-81 的教训）。
+fn render_self_check(config: &Config, findings: &[Finding]) -> String {
+    let errors = findings
+        .iter()
+        .filter(|finding| finding.severity == Severity::Error)
+        .count();
+    let warnings = findings.len().saturating_sub(errors);
+    let verdict = if errors == 0 {
+        format!("自检结论：通过（{warnings} 条要人确认）")
+    } else {
+        format!("自检结论：**不可交付**（{errors} 个错误、{warnings} 条要人确认）")
+    };
+    let mut text = String::new();
+    text.push_str("DraftLink 服务端 · 交付前自检\n");
+    text.push_str(&format!("{verdict}\n"));
+    text.push_str("\n-- 这份配置是什么 --\n");
+    text.push_str(&format!("数据目录：{}\n", config.dir.display()));
+    text.push_str(&format!("监听地址：{}\n", config.bind));
+    text.push_str(&format!(
+        "空闲回收：{}\n",
+        match config.idle_steps {
+            Some(steps) => format!("{steps} 个逻辑步之后放掉房间"),
+            None => "关（房间全部常驻）".to_string(),
+        }
+    ));
+    text.push_str(&format!("房间上限：{}\n", config.max_rooms));
+    text.push_str(&format!("角色台账：{}\n", config.roles.describe()));
+    text.push_str(&format!("凭证台账：{}\n", config.credentials.describe()));
+    text.push_str("\n-- 该做什么 --\n");
+    if findings.is_empty() {
+        text.push_str("没有发现问题：这份配置可以交付。\n");
+    } else {
+        for (index, finding) in findings.iter().enumerate() {
+            let label = match finding.severity {
+                Severity::Error => "错误",
+                Severity::Warning => "要人确认",
+            };
+            text.push_str(&format!(
+                "{}. 【{label}】{}\n   → {}\n",
+                index.saturating_add(1),
+                finding.what,
+                finding.action
+            ));
+        }
+    }
+    text
+}
+
+/// 自检模式：打印报告，**不起服务**；有错误就返回可区分的退出码。
+fn run_self_check(config: &Config) -> Result<(), CliError> {
+    let mut findings = deployment_findings(config);
+    if let Some(finding) = data_dir_finding(&config.dir) {
+        findings.push(finding);
+    }
+    let text = render_self_check(config, &findings);
+    print!("{text}");
+    let _ = std::io::stdout().flush();
+    let errors = findings
+        .iter()
+        .filter(|finding| finding.severity == Severity::Error)
+        .count();
+    if errors > 0 {
+        return Err(CliError {
+            message: format!("自检发现 {errors} 个必须改的问题（详见上面的报告）"),
+            code: EXIT_SELF_CHECK_FAILED,
+        });
+    }
+    Ok(())
+}
+
 /// 存活自述：每 `seconds` 秒打印一行房间计数（`0` = 不打）。
 ///
 /// 为什么值得有：服务端的失效形态是"**什么都没发生**"（进程还在、端口还开着、
@@ -495,7 +757,11 @@ mod tests {
     //! 而进程级测试只能覆盖其中几条路径（起进程贵、组合多）。
     //! 与 `server_process.rs` 的分工：这里判**决定**，那里判**真的落到了进程边界上**。
 
-    use super::{parse_args, resolve_bind, Config, EXIT_REFUSED_NON_LOOPBACK, EXIT_USAGE};
+    use super::{
+        data_dir_finding, deployment_findings, parse_args, render_self_check, resolve_bind,
+        run_self_check, Config, Severity, EXIT_IO, EXIT_REFUSED_NON_LOOPBACK,
+        EXIT_SELF_CHECK_FAILED, EXIT_USAGE,
+    };
     use std::path::PathBuf;
 
     fn args(raw: &[&str]) -> Vec<String> {
@@ -691,6 +957,199 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    // --- 交付前自检（`--self-check`；第 78 轮）---------------------------------
+
+    /// **默认配置不许被自检挑毛病**（没有假阳性，否则现场的人会学会忽略它）。
+    #[test]
+    fn the_default_configuration_passes_the_self_check() {
+        let bare = config(&["--dir", "d"]);
+        assert!(
+            deployment_findings(&bare).is_empty(),
+            "默认配置（回环、无角色、无凭证）不许有任何结论：{:?}",
+            deployment_findings(&bare)
+        );
+        let report = render_self_check(&bare, &deployment_findings(&bare));
+        assert!(report.contains("自检结论：通过"), "{report}");
+        assert!(report.contains("没有发现问题"), "{report}");
+    }
+
+    /// **配了角色却没配凭证**：两份台账各说各话 ⇒ 任何人自称他就继承他的角色。
+    ///
+    /// 这是本轮最值钱的一条：这种配置在启动自述里**两行都是合法文本**，
+    /// 靠人眼对着看根本发现不了。
+    #[test]
+    fn a_role_without_a_credential_is_called_out_as_impersonatable() {
+        let exposed = config(&["--dir", "d", "--role", "alice=host"]);
+        let findings = deployment_findings(&exposed);
+        let text = render_self_check(&exposed, &findings);
+        assert!(
+            text.contains("alice") && text.contains("提权可被冒充"),
+            "必须点名 actor 并说清后果：{text}"
+        );
+        assert!(
+            text.contains("--actor-secret") && text.contains("--require-credentials"),
+            "必须给出两条可执行的做法：{text}"
+        );
+
+        // 同一份配置打开 `--require-credentials`：不再是"可被冒充"，而是**他进不来**。
+        let locked = config(&[
+            "--dir",
+            "d",
+            "--role",
+            "alice=host",
+            "--require-credentials",
+        ]);
+        let text = render_self_check(&locked, &deployment_findings(&locked));
+        assert!(
+            text.contains("根本进不来"),
+            "开了 `--require-credentials` 之后是另一个后果（配了角色的人进不来）：{text}"
+        );
+        assert!(!text.contains("提权可被冒充"), "{text}");
+
+        // 补上凭证 ⇒ 这条结论消失（自检不是"永远报同一句话"）。
+        let fixed = config(&[
+            "--dir",
+            "d",
+            "--role",
+            "alice=host",
+            "--actor-secret",
+            "alice=rot-a1",
+        ]);
+        let text = render_self_check(&fixed, &deployment_findings(&fixed));
+        assert!(!text.contains("没有配凭证"), "{text}");
+    }
+
+    /// **绑非回环**：没有任何凭证是**错误**（谁能连上谁就能改），配了凭证是**警告**
+    /// （链路仍是明文：摘要可被嗅探与重放，G-52 的①）。
+    #[test]
+    fn binding_a_non_loopback_address_is_an_error_without_credentials() {
+        let naked = config(&["--dir", "d", "--bind", "0.0.0.0:0", "--allow-non-loopback"]);
+        let findings = deployment_findings(&naked);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.severity == Severity::Error)
+                .count(),
+            1,
+            "一个错误（无凭证暴露）：{findings:?}"
+        );
+        let text = render_self_check(&naked, &findings);
+        assert!(text.contains("不可交付"), "{text}");
+        assert!(text.contains("明文"), "{text}");
+
+        // 配上凭证 + 关门 ⇒ 只剩"链路是明文"这条要人确认的警告。
+        let protected = config(&[
+            "--dir",
+            "d",
+            "--bind",
+            "0.0.0.0:0",
+            "--allow-non-loopback",
+            "--actor-secret",
+            "alice=rot-a1",
+            "--require-credentials",
+        ]);
+        let findings = deployment_findings(&protected);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let only = findings
+            .first()
+            .unwrap_or_else(|| unreachable!("上面刚断言过一条"));
+        assert_eq!(only.severity, Severity::Warning);
+        assert!(only.what.contains("无链路加密"), "{findings:?}");
+    }
+
+    /// **回环纪律不在自检里重写一遍**：地址本身过不了就报错，而且理由来自同一个实现。
+    #[test]
+    fn a_non_loopback_bind_without_the_flag_is_reported_by_the_self_check() {
+        let unguarded = config(&["--dir", "d", "--bind", "0.0.0.0:0"]);
+        let findings = deployment_findings(&unguarded);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.what.contains("回环纪律")),
+            "自检必须预报「启动会被拒」这件事：{findings:?}"
+        );
+    }
+
+    /// 轮换窗口还开着 ⇒ 自检要点出来（关窗口是人要做的事）。
+    #[test]
+    fn an_open_rotation_window_is_reported_by_the_self_check() {
+        let rotating = config(&[
+            "--dir",
+            "d",
+            "--actor-secret",
+            "alice=rot-new-9f1",
+            "--actor-secret",
+            "alice=rot-old-2c7",
+        ]);
+        let text = render_self_check(&rotating, &deployment_findings(&rotating));
+        assert!(text.contains("轮换窗口还开着"), "{text}");
+        assert!(text.contains("删掉旧口令并重启"), "{text}");
+    }
+
+    /// 数据目录检查**真的动盘**（只判 `is_dir()` 会漏掉"目录在、但写不进去"），
+    /// 而且**不许留下东西**。
+    #[test]
+    fn the_data_dir_check_writes_a_probe_and_cleans_up_after_itself() {
+        let dir = std::env::temp_dir().join(format!("draftlink-self-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            data_dir_finding(&dir).is_none(),
+            "新建目录这条路必须通过（而且它顺带把目录建出来了）"
+        );
+        assert!(
+            std::fs::read_dir(&dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false),
+            "自检**不许**在数据目录里留下探针文件"
+        );
+
+        // 拿一个**已存在的文件**当数据目录：建不出来 ⇒ 一条错误（可判定、不依赖权限技巧）。
+        let file = dir.join("这是一个文件");
+        std::fs::write(&file, b"x").unwrap_or_else(|e| unreachable!("{e}"));
+        let finding = data_dir_finding(&file).unwrap_or_else(|| unreachable!("必须报错"));
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.what.contains("建不出来"), "{finding:?}");
+        assert!(!finding.action.trim().is_empty(), "拒绝必须可操作");
+
+        // **这一条是"探针必须真的写"的判据**：目录在、`is_dir()` 也真，但探针那个路径
+        // 被一个**同名目录**占着 ⇒ 只有真的去写才会发现写不进去。
+        // （拿掉探针只留 `create_dir_all` + `is_dir()` 的实现，会在这一条上红。）
+        let blocked = std::env::temp_dir().join(format!(
+            "draftlink-self-check-blocked-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&blocked);
+        std::fs::create_dir_all(blocked.join(".draftlink-self-check-probe"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let finding = data_dir_finding(&blocked).unwrap_or_else(|| {
+            unreachable!("探针路径写不进去必须被发现（只判 is_dir 是发现不了的）")
+        });
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.what.contains("写不进去"), "{finding:?}");
+        let _ = std::fs::remove_dir_all(&blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--self-check` 的退出码：有错误 ⇒ 可区分的一个码（与"用法错"和"启动失败"都不同）。
+    #[test]
+    fn the_self_check_exit_code_separates_bad_configuration_from_startup_failure() {
+        let bad = config(&["--dir", "d", "--bind", "0.0.0.0:0", "--allow-non-loopback"]);
+        let err = match run_self_check(&bad) {
+            Err(err) => err,
+            Ok(()) => unreachable!("非回环 + 无凭证必须被判成不可交付"),
+        };
+        assert_eq!(err.code, EXIT_SELF_CHECK_FAILED);
+        assert_ne!(err.code, EXIT_USAGE);
+        assert_ne!(err.code, EXIT_IO);
+
+        let ok_dir =
+            std::env::temp_dir().join(format!("draftlink-self-check-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ok_dir);
+        let good = config(&["--dir", &ok_dir.to_string_lossy()]);
+        assert_eq!(run_self_check(&good), Ok(()));
+        let _ = std::fs::remove_dir_all(&ok_dir);
     }
 
     #[test]

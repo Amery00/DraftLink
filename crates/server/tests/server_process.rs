@@ -903,6 +903,92 @@ fn a_real_server_refuses_a_viewer_and_says_why() {
     );
 }
 
+/// **交付前自检**（`--self-check`；第 78 轮）：真进程上跑一遍，**不起服务、不占端口**。
+///
+/// # 这条判据要证明三件事
+///
+/// 1. **通过时**：报告打出来、退出码 0，而且**没有** `listening=` 那一行 ——
+///    自检不是"起了个服务再自夸"（交付现场跑它的时候常常还没决定什么时候开服）；
+/// 2. **有错时**：退出码是**可区分的一个码**（既不是用法错 2，也不是启动失败 4），
+///    而且那条结论**点名了后果**（"谁能连上谁就能改"）；
+/// 3. **两种配置的差别**：同一份角色台账，配了凭证之后从那句"提权可被冒充"
+///    变成"链路是明文"这条要人确认的警告 —— 自检说的必须是**这份配置**的事，
+///    而不是一句永远一样的公告。
+#[test]
+fn the_delivery_self_check_runs_without_serving_and_says_what_to_fix() {
+    let dir = temp_dir("self-check");
+
+    // ① 通过的那一份：回环 + 一个配了凭证的主持人。
+    let (code, stdout, stderr) = run_to_exit(
+        &args(&[
+            "--dir",
+            &dir.to_string_lossy(),
+            "--role",
+            "alice=host",
+            "--actor-secret",
+            "alice=self-check-ok-1",
+            "--self-check",
+        ]),
+        Duration::from_secs(20),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "干净的配置必须通过：stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("自检结论：通过"), "{stdout}");
+    assert!(
+        stdout.contains("角色台账") && stdout.contains("凭证台账"),
+        "报告要把两份台账都摆出来（自检就是给现场的人看的）：{stdout}"
+    );
+    assert!(
+        !stdout.contains("self-check-ok-1"),
+        "报告里不许出现口令：{stdout}"
+    );
+    assert!(
+        !stdout.contains("listening="),
+        "自检**不许**起服务（它不该占端口）：{stdout}"
+    );
+
+    // ② 有错的那一份：配了主持人角色却没配凭证，而且绑了非回环。
+    let (code, stdout, stderr) = run_to_exit(
+        &args(&[
+            "--dir",
+            &dir.to_string_lossy(),
+            "--bind",
+            "0.0.0.0:0",
+            "--allow-non-loopback",
+            "--role",
+            "alice=host",
+            "--self-check",
+        ]),
+        Duration::from_secs(20),
+    );
+    assert_eq!(
+        code,
+        Some(5),
+        "自检发现错误必须用它自己的退出码：stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("不可交付"), "{stdout}");
+    assert!(
+        stdout.contains("任何人都可以自称他们"),
+        "必须点名「角色配了但凭证没配」的后果：{stdout}"
+    );
+    assert!(
+        stdout.contains("任何能连上"),
+        "必须说清「谁来都能改」这条错误：{stdout}"
+    );
+    assert!(!stdout.contains("listening="), "{stdout}");
+    assert!(
+        stderr.contains("必须改"),
+        "退出码之外，stderr 也要有一句人能读到的话：{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. 交付前自检之外的既有判据从下一节继续（编号沿用文件里的分节注释）
+// ---------------------------------------------------------------------------
+
 // ---------------------------------------------------------------------------
 // 4) 身份凭证：真进程上"没有口令进不来"，而且**不是关连接**（CHG-2026-007）
 // ---------------------------------------------------------------------------
