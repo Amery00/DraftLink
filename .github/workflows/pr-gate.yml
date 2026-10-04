@@ -22,6 +22,7 @@
 #   · scripts/check-pr-template.mjs          ← pr-policy
 #   · scripts/check-doc-links.mjs            ← docs-links
 #   · scripts/check-ui-shell-contract.mjs    ← ui-typecheck（G-88：前端 ↔ 外壳命令契约）
+#   · scripts/check-delivery-handbook.mjs    ← docs-links（G-22：交付手册的阻断项 ↔ 缺口登记表一致）
 #   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
 #     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
 #
@@ -497,3 +498,9 @@ jobs:
         # 而 G-31 说的那两处恰好全在反引号里：查了个寂寞。现在两类都查。
         # 只判"目标是否存在"；不查 #锚点、不查 http 可达性（理由见脚本头部注释）。
         run: node scripts/check-doc-links.mjs
+
+      - name: 交付手册的阻断项与缺口登记一致
+        # 防的是"清单变旧"：缺口关了而手册还写着"交付前必须解决"（现场的人去做一件
+        # 已经做完的事），或者引用一个不存在的编号。第 79 轮第一次跑就抓到我自己
+        # 写错的一条状态（G-52 写 open、登记表里是 in-progress）。
+        run: node scripts/check-delivery-handbook.mjs
