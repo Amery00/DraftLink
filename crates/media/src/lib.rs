@@ -58,6 +58,7 @@ pub mod remote;
 pub mod resident;
 pub mod subtitle;
 pub mod thumbnail;
+pub mod units;
 pub mod waveform;
 
 pub use compose::{
@@ -107,6 +108,7 @@ pub use thumbnail::{
     ThumbnailRenderer, ThumbnailRequest, PNG_SIGNATURE, THUMBNAIL_CACHE_DIR,
     THUMBNAIL_CACHE_SUFFIX, THUMBNAIL_FORMAT_VERSION,
 };
+pub use units::Seconds;
 pub use waveform::{
     bucket_of_sample, bucket_span_us, extract_audio_peaks, pcm_argv, peaks_cache_key,
     peaks_cache_relative_path, peaks_from_pcm, AudioPeaks, FfmpegPeakExtractor, PeakBucket,

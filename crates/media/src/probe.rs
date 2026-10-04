@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::MediaError;
+use crate::units::Seconds;
 
 /// 用于覆盖 ffprobe 路径的环境变量（部署时 ffprobe 常常不在 PATH 里）。
 pub const FFPROBE_ENV: &str = "DRAFTLINK_FFPROBE";
@@ -52,8 +53,11 @@ pub struct VideoStreamInfo {
     pub color_primaries: Option<String>,
     /// 像素格式（如 `"yuv420p"`）。
     pub pixel_format: Option<String>,
-    /// 该流时长。
-    pub duration: Option<Rational>,
+    /// 该流时长（**秒**，见 [`Seconds`]）。
+    ///
+    /// 单位写在类型里而不是注释里：`Rational` 在本仓的其余地方表示**微秒**，
+    /// 而 ffprobe 给的是秒 —— 混用一次就是 B-57（波形成了一条零线，且不报错）。
+    pub duration: Option<Seconds>,
     /// 旋转角度（取自 `tags.rotate` 或 `side_data_list.rotation`）。
     pub rotation_degrees: Option<i32>,
 }
@@ -69,8 +73,8 @@ pub struct AudioStreamInfo {
     pub sample_rate: Option<u32>,
     /// 声道数。
     pub channels: Option<u32>,
-    /// 该流时长。
-    pub duration: Option<Rational>,
+    /// 该流时长（**秒**，见 [`Seconds`]）。
+    pub duration: Option<Seconds>,
 }
 
 /// 一次素材探测的完整结果。
@@ -85,8 +89,11 @@ pub struct MediaProbe {
     pub ffprobe: PathBuf,
     /// 容器格式名（`format.format_name`），如 `"mov,mp4,m4a,3gp,3g2,mj2"`。
     pub format_name: Option<String>,
-    /// 整体时长（优先 `format.duration`）。
-    pub duration: Option<Rational>,
+    /// 整体时长（优先 `format.duration`），**单位是秒**（见 [`Seconds`]）。
+    ///
+    /// 类型上的单位是刻意的：全仓其余地方的时间量是微秒，而这里来自 ffprobe 的
+    /// 十进制秒。要微秒必须显式换算（`Seconds::to_micros`）—— B-57 的错法编译不过。
+    pub duration: Option<Seconds>,
     /// 整体码率。
     pub bit_rate: Option<u64>,
     /// 首条可用视频流（跳过封面图流）。
@@ -232,8 +239,10 @@ pub fn parse_probe_json(asset_path: &Path, json: &str) -> Result<MediaProbe, Med
     }
 
     let format = root.get("format");
+    // 时长字段一律走 `get_seconds`：把"ffprobe 的十进制秒"这一步**封在一处**，
+    // 于是探测结果里再也不会出现"单位不明的 Rational"（B-57 / G-75）。
     let duration = format
-        .and_then(|f| get_rational(f, "duration"))
+        .and_then(|f| get_seconds(f, "duration"))
         .or_else(|| video.as_ref().and_then(|v| v.duration))
         .or_else(|| audio.as_ref().and_then(|a| a.duration));
 
@@ -328,7 +337,7 @@ fn video_stream_info(stream: &Value) -> VideoStreamInfo {
         color_transfer: get_str(stream, "color_transfer"),
         color_primaries: get_str(stream, "color_primaries"),
         pixel_format: get_str(stream, "pix_fmt"),
-        duration: get_rational(stream, "duration"),
+        duration: get_seconds(stream, "duration"),
         rotation_degrees: rotation_degrees(stream),
     }
 }
@@ -339,7 +348,7 @@ fn audio_stream_info(stream: &Value) -> AudioStreamInfo {
         codec_name: get_str(stream, "codec_name"),
         sample_rate: get_u32(stream, "sample_rate"),
         channels: get_u32(stream, "channels"),
-        duration: get_rational(stream, "duration"),
+        duration: get_seconds(stream, "duration"),
     }
 }
 
@@ -393,6 +402,14 @@ fn get_rational(node: &Value, key: &str) -> Option<Rational> {
     node.get(key)
         .and_then(Value::as_str)
         .and_then(parse_rational)
+}
+
+/// 取一个**秒**为单位的字段（ffprobe 的 `duration` 都是十进制秒）。
+///
+/// 只在这一处把 `Rational` 包成 [`Seconds`]：包的那一下就是"这个数是秒"的声明，
+/// 而消费方要微秒必须调 `Seconds::to_micros`（见 B-57 / G-75）。
+fn get_seconds(node: &Value, key: &str) -> Option<Seconds> {
+    get_rational(node, key).map(Seconds::seconds_value)
 }
 
 /// ffprobe 大多数时候给数字，少数字段给字符串，这里两种都认。
@@ -463,7 +480,16 @@ mod tests {
         // 测试代码允许 unwrap（crate 根部对 `cfg(test)` 放开了 unwrap_used/expect_used）。
         let probed =
             parse_probe_json(Path::new("D:/media/a.mp4"), SAMPLE).expect("样例 JSON 必须能解析");
-        assert_eq!(probed.duration, Rational::new(12345, 1000));
+        assert_eq!(
+            probed.duration,
+            Rational::new(12345, 1000).map(Seconds::seconds_value),
+            "ffprobe 的 `\"12.345000\"` 是**秒** ⇒ 探测结果里必须原样带着这个单位（不是微秒）"
+        );
+        assert_eq!(
+            probed.duration.and_then(Seconds::to_micros),
+            Some(12_345_000),
+            "而换成微秒是**显式**的一步（唯一一处：`Seconds::to_micros`）"
+        );
         assert_eq!(probed.bit_rate, Some(48_000_000));
         let video = probed.video.as_ref();
         assert_eq!(video.and_then(|v| v.width), Some(3840));

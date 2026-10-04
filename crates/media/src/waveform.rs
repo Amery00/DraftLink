@@ -42,7 +42,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use draftlink_model::Rational;
 use serde::{Deserialize, Serialize};
 
 use crate::content_hash::sha256_hex;
@@ -723,20 +722,28 @@ pub fn extract_audio_peaks(
 
 /// 素材时长（微秒）：整体时长优先，退化到音频流时长。
 ///
-/// **单位边界就在这里**（B-57）：探测结果里的 `duration` 是**秒**（`probe.rs` 的
-/// `parse_decimal_rational` 解析的是 ffprobe 的十进制秒，如 `"2.000000"` ⇒ `2/1`），
-/// 而本模块与模型其余部分的时间量是**微秒**（`Rational::micros` / `to_micros_floor`）。
-/// 少了这一步换算，2 秒会变成 2 微秒 —— 桶宽 1 微秒，几乎所有采样都被夹进最后一个桶，
-/// 前 7 个桶画出来是一条**零线**（看起来正好是"这段没声音"）。
+/// **单位边界就在这里**（B-57）：探测结果里的时长是 [`crate::units::Seconds`]（ffprobe 的十进制秒，
+/// 如 `"2.000000"`），而本模块与模型其余部分的时间量是**微秒**
+/// （`Rational::micros` / `to_micros_floor`）。少了那一步换算，2 秒会变成 2 微秒 ——
+/// 桶宽 1 微秒，几乎所有采样都被夹进最后一个桶，前 7 个桶画出来是一条**零线**
+/// （看起来正好是"这段没声音"）。
 ///
-/// 返回 `None` 表示"探测没给出来" —— 调用方必须按未知处理（不猜）。
+/// 第 76 轮起，那一步换算由**类型**强制：`Seconds` 没有 `to_micros_floor`，
+/// 所以"把秒当微秒"这种写法**编译不过**（原文见 `known-gaps.md` 第 76 轮的证伪实验）。
+///
+/// 返回 `None` 表示"探测没给出来"或"给的不是有效时长"（≤ 0）——
+/// 调用方必须按未知处理（不猜）。
 #[must_use]
 pub fn duration_us_of(probed: &crate::probe::MediaProbe) -> Option<u64> {
     let seconds = probed
         .duration
         .or_else(|| probed.audio.as_ref().and_then(|audio| audio.duration))?;
-    // 秒 → 微秒：**显式**乘，而不是直接 `to_micros_floor()`（那是"把秒当微秒"）。
-    let micros = seconds.checked_mul(Rational::secs(1))?.to_micros_floor();
+    // 秒 → 微秒：`Seconds::to_micros` 是**唯一**的换算处（它内部才乘 `Rational::secs(1)`）。
+    // 写成 `seconds.to_micros_floor()`（B-57 的原样）会得到
+    // `error[E0599]: no method named to_micros_floor found for struct Seconds` ——
+    // 编译器还会提示 `to_micros`。**这就是第 76 轮要的东西：那种错写不出来。**
+    let micros = seconds.to_micros()?;
+    // "0 秒"与"不知道"是两件事：0 不是有效时长（桶宽会是 0），因此按未知处理。
     if micros <= 0 {
         return None;
     }
@@ -975,20 +982,26 @@ mod tests {
         );
     }
 
-    /// **单位边界判据**（B-57）：探测结果的时长是**秒**，桶边界要的是**微秒**。
+    /// **单位边界判据**（B-57 / G-75）：探测结果的时长是**秒**，桶边界要的是**微秒**。
     ///
     /// 少了那一步换算，2 秒会变成 2 微秒 ⇒ 桶宽 1 微秒 ⇒ 前 7 个桶全是零线
-    /// （看起来正好是"这段没声音"）。因此这里把两个单位各钉一遍。
+    /// （看起来正好是"这段没声音"）。第 76 轮起这一步由**类型**保证：
+    /// `Seconds` 没有 `to_micros_floor`，因此"把秒当微秒"**编译不过** ——
+    /// 而这条判据守住的是**能写出来的那一半**：换算结果必须对。
     #[test]
     fn the_probed_duration_is_converted_from_seconds_to_micros() {
         use crate::probe::{AudioStreamInfo, MediaProbe};
+        use crate::units::Seconds;
+        use draftlink_model::Rational;
 
         let mut probed = MediaProbe {
             asset_path: PathBuf::from("D:/media/a.wav"),
             ffprobe: PathBuf::from("ffprobe"),
             format_name: Some("wav".to_string()),
             // ffprobe 给的是十进制**秒**：`12.345000` ⇒ `12345/1000`。
-            duration: Some(Rational::new(12_345, 1_000).unwrap()),
+            duration: Some(Seconds::seconds_value(
+                Rational::new(12_345, 1_000).unwrap(),
+            )),
             bit_rate: None,
             video: None,
             audio: None,
@@ -1006,25 +1019,28 @@ mod tests {
             codec_name: Some("pcm_s16le".to_string()),
             sample_rate: Some(48_000),
             channels: Some(1),
-            duration: Some(Rational::new(2, 1).unwrap()),
+            duration: Some(Seconds::seconds_value(Rational::new(2, 1).unwrap())),
         });
         assert_eq!(duration_us_of(&probed), Some(2_000_000));
 
-        // **陷阱本身也要钉住**（G-75）：`Rational` 不带单位，同一个类型在这里表示"秒"
-        // （数值 2），而 `Rational::secs(2)` 的数值是 2000000（微秒）。
-        // 两者只差一次换算，而算错的结果是"波形看起来没声音"。
+        // **陷阱本身仍然要钉住**（G-75）：`Rational::secs(2)` 与"2 秒"是**两个不相等的数**
+        // （前者是"2 秒在微秒单位下的数值"，2000000）。因此才有了 `Seconds` 这个类型：
+        // 单位不明的 `Rational` 一旦流进这里，两个数之间只差一次乘除，而且**不报错**。
         assert_eq!(Rational::secs(2).to_micros_floor(), 2_000_000);
         assert_ne!(
             Rational::secs(2),
             Rational::new(2, 1).unwrap(),
-            "秒的两种表示**不相等**，因此这里必须显式换算，不能靠类型自己说清楚"
+            "秒的两种表示**不相等** —— 这正是必须把单位写进类型（而不是注释）的理由"
         );
 
         // 时长真的不知道时返回 None（调用方必须按未知处理，不许猜一个默认值）。
         probed.audio = None;
         assert_eq!(duration_us_of(&probed), None);
-        probed.duration = Some(Rational::ZERO);
+        probed.duration = Some(Seconds::ZERO);
         assert_eq!(duration_us_of(&probed), None, "0 秒不是有效时长");
+        // 负时长（损坏的元数据）也不是有效时长。
+        probed.duration = Some(Seconds::seconds_value(Rational::new(-1, 1).unwrap()));
+        assert_eq!(duration_us_of(&probed), None, "负时长不是有效时长");
     }
 
     /// 缓存键：四个分量都在里面，路径不含绝对路径、不含目录穿越。
