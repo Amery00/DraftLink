@@ -23,6 +23,7 @@
 #   · scripts/check-doc-links.mjs            ← docs-links
 #   · scripts/check-ui-shell-contract.mjs    ← ui-typecheck（G-88：前端 ↔ 外壳命令契约）
 #   · scripts/check-delivery-handbook.mjs    ← docs-links（G-22：交付手册的阻断项 ↔ 缺口登记表一致）
+#   · scripts/check-support-matrix.mjs       ← docs-links（G-23：支持矩阵 ↔ 代码白名单 ↔ 交付阻断项）
 #   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
 #     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
 #
@@ -504,3 +505,9 @@ jobs:
         # 已经做完的事），或者引用一个不存在的编号。第 79 轮第一次跑就抓到我自己
         # 写错的一条状态（G-52 写 open、登记表里是 in-progress）。
         run: node scripts/check-delivery-handbook.mjs
+
+      - name: 剪映支持矩阵与代码白名单一致
+        # 防的是"两份白名单漂移"与"支持行没有依据"：文档说支持、代码却删了（或反过来），
+        # 以及矩阵里有"支持"行却没写 `真机运行：YYYY-MM-DD` —— 后者还联判
+        # "G-23 必须留在交付手册的阻断项里"（否则现场会拿一份看起来已确认的矩阵去承诺）。
+        run: node scripts/check-support-matrix.mjs

@@ -206,7 +206,7 @@ draftlink-server --dir <数据目录> --bind 127.0.0.1:0 \
 <!-- delivery-blockers
 G-52 in-progress 链路加密：明文链路上的摘要可被嗅探与重放（TLS 或明确内网假设，二选一）
 G-12 open        签名材料：Windows EV 证书 + Apple 公证凭据 ⇒ 产物签名与公证
-G-23 open        剪映支持矩阵与版本回归报告模板（"哪一版能开"必须有结论）
+G-23 in-progress 剪映支持矩阵与版本回归报告模板（结构与模板已落地，**真机依据仍缺**；见 support-matrix.md）
 G-80 open        剪映 9.5.0 草稿不透明 ⇒ 支持矩阵内的可用版本尚无结论
 -->
 ```
