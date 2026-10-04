@@ -1030,3 +1030,134 @@ fn a_real_server_requires_the_credential_and_says_why() {
         "拒绝理由必须告诉部署方怎么给这个人配口令：{reason}"
     );
 }
+
+/// **在真服务端上走一遍凭证轮换**（G-52 的②；第 77 轮）。
+///
+/// # 为什么这条判据必须在**进程**上走
+///
+/// 轮换的全部内容是**配置与重启**：`--actor-secret` 同一个 actor 给两把 ⇒ 窗口开着；
+/// 去掉一把并重启 ⇒ 窗口关了。也就是说这件事的正确性分布在"命令行 → 台账 → 入室检查 →
+/// 重启之后还在不在"这条链上，而 L1 只能判到台账那一层。这条判据按运维要做的**三步**走，
+/// 每一步都断言"谁能进、谁不能进"，并顺带钉住两件容易做错的事：
+///
+/// 1. **自述必须说"正在轮换"**（关窗口是人要记得做的事；不写出来就等于没做）；
+/// 2. **自述里不许出现口令与摘要**（那段文本会进日志、CI 输出与工单）。
+#[test]
+fn a_real_server_rotates_a_credential_without_a_hard_cutover() {
+    let dir = temp_dir("rotation");
+    const OLD: &str = "rot-old-2c7";
+    const NEW: &str = "rot-new-9f1";
+
+    // ---- ① 轮换窗口开着：新旧两把同时有效 ----
+    let server = Server::spawn(
+        &dir,
+        &[
+            "--actor-secret",
+            "alice=rot-new-9f1",
+            "--actor-secret",
+            "alice=rot-old-2c7",
+        ],
+    );
+    let echo = server.echo_line("credentials=");
+    assert!(
+        echo.contains("正在轮换的 actor") && echo.contains("alice（2 把）"),
+        "自述必须点出「正在轮换」（否则没人会去关这个窗口）：{echo}"
+    );
+    assert!(
+        !echo.contains(OLD)
+            && !echo.contains(NEW)
+            && !echo.contains(&draftlink_sync::credential_digest("alice", OLD)),
+        "自述里不许出现口令或摘要：{echo}"
+    );
+
+    // 旧口令（还没换的那群人）**照常能进** —— 这就是"不是硬切换"的判据。
+    let mut old_link = TcpTransport::connect(server.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut old_client = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    old_client.set_credential_secret(OLD);
+    old_client
+        .join_via(&mut old_link)
+        .unwrap_or_else(|e| unreachable!("轮换窗口开着时旧口令必须能进：{e}"));
+    // 骨架要先推上去（否则后面的插入会因"目标轨道不存在"被**暂缓** —— 那与凭证无关）。
+    for op in skeleton_ops() {
+        let _ = old_client.queue(op);
+    }
+    let _ = insert(&mut old_client, "c-old-secret");
+    assert!(
+        old_client
+            .flush_to(&mut old_link)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            > 0,
+        "拿旧口令的人必须照常干活（否则轮换就是一次停工）"
+    );
+
+    // 新口令（已经换好的那群人）也能进。
+    let mut new_link = TcpTransport::connect(server.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut new_client = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    new_client.set_credential_secret(NEW);
+    new_client
+        .join_via(&mut new_link)
+        .unwrap_or_else(|e| unreachable!("轮换窗口开着时新口令必须能进：{e}"));
+
+    // 两把都不是的凭证：拒绝，而且理由**不透露**有几把有效口令。
+    let mut wrong_link = TcpTransport::connect(server.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut wrong = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    wrong.set_credential_secret("rot-nope-000");
+    let reason = match wrong.join_via(&mut wrong_link) {
+        Err(draftlink_sync::SyncError::Unauthenticated { reason }) => reason,
+        other => unreachable!("错的凭证必须被拒，实际 {other:?}"),
+    };
+    assert!(
+        !reason.contains("2 把") && !reason.contains("两把"),
+        "拒绝理由不该让攻击者数出当前的轮换状态：{reason}"
+    );
+
+    // ---- ② 关窗口：删掉旧口令并重启（运维的第三步；这就是"分发完成"的意思）----
+    drop(old_link);
+    drop(new_link);
+    drop(wrong_link);
+    let mut server = server;
+    server.kill_now();
+    let closed = Server::spawn(&dir, &["--actor-secret", "alice=rot-new-9f1"]);
+    let echo = closed.echo_line("credentials=");
+    assert!(
+        !echo.contains("正在轮换"),
+        "只剩一把口令时不许再声称在轮换：{echo}"
+    );
+
+    // 新口令照常；**旧口令立刻失效** —— 这一步正是"轮换能把重放的窗口压小"的落点。
+    let mut still_link = TcpTransport::connect(closed.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut still = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    still.set_credential_secret(NEW);
+    still
+        .join_via(&mut still_link)
+        .unwrap_or_else(|e| unreachable!("关窗口之后新口令必须照常：{e}"));
+
+    let mut gone_link = TcpTransport::connect(closed.addr).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut gone = ClientSession::new(ROOM, "alice", Project::empty("proj-proc", "进程测试"));
+    gone.set_credential_secret(OLD);
+    let reason = match gone.join_via(&mut gone_link) {
+        Err(draftlink_sync::SyncError::Unauthenticated { reason }) => reason,
+        other => unreachable!("关窗口之后旧口令必须被拒，实际 {other:?}"),
+    };
+    assert!(
+        reason.contains("alice"),
+        "拒绝理由必须点名是谁的凭证不对：{reason}"
+    );
+    // 被拒的人一条 op 都不许落盘（"拒绝"与"生效"的分界线）。
+    let _ = insert(&mut gone, "c-old-secret-after-close");
+    assert_eq!(
+        gone.flush_to(&mut gone_link)
+            .unwrap_or_else(|e| unreachable!("{e}")),
+        0,
+        "旧口令的主人此刻只是「没入室的人」，一条都不许被接受"
+    );
+    let on_disk = ops_on_disk(&dir);
+    assert!(
+        !on_disk.contains("c-old-secret-after-close"),
+        "被拒的推送不许落盘"
+    );
+    assert!(
+        on_disk.contains("c-old-secret"),
+        "轮换窗口期间被接受的 op 必须还在盘上（换凭证不改历史）"
+    );
+}

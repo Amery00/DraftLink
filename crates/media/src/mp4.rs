@@ -1562,6 +1562,60 @@ mod tests {
             )
         }
 
+        /// 用三张表造一个索引（**唯一**的构造路径：属性判据与回归判据共用一份，
+        /// 免得"判据里的夹具"与"属性里的夹具"各自漂移）。
+        pub(super) fn index_from(
+            sizes: &[u32],
+            deltas: &[u32],
+            sync_raw: &[u32],
+            timescale: u32,
+        ) -> (Mp4Index, u32) {
+            let count = u32::try_from(sizes.len().min(deltas.len())).expect("样本数");
+            let sizes = &sizes[..count as usize];
+            let deltas = &deltas[..count as usize];
+            // 造表：`stts` 每个样本一条游程（VFR 的极端形态）。
+            let mut stts_body = u32s(&[count]);
+            for delta in deltas {
+                stts_body.extend_from_slice(&u32s(&[1, *delta]));
+            }
+            let stts = parse_stts(&full(0, &stts_body)).expect("stts");
+            let dts = expand_dts(&stts, count).expect("展开");
+            let pts = dts.clone();
+            let sizes_u64: Vec<u64> = sizes.iter().map(|size| u64::from(*size)).collect();
+            let offsets = compute_offsets(
+                &sizes_u64,
+                &[StscRun {
+                    first_chunk: 1,
+                    samples_per_chunk: count,
+                }],
+                &[0],
+            )
+            .expect("偏移");
+            let sync: Vec<u32> = {
+                let mut list: Vec<u32> = sync_raw
+                    .iter()
+                    .filter(|value| **value >= 1 && **value <= count)
+                    .map(|value| value - 1)
+                    .collect();
+                list.sort_unstable();
+                list.dedup();
+                list
+            };
+            let index = Mp4Index {
+                timescale,
+                sizes: sizes_u64,
+                offsets,
+                stts,
+                dts,
+                pts,
+                sync,
+                pts_order: Vec::new(),
+                pts_prefix_max: Vec::new(),
+                pts_position: Vec::new(),
+            };
+            (index, count)
+        }
+
         proptest! {
             #[test]
             fn windows_are_self_consistent(
@@ -1571,45 +1625,7 @@ mod tests {
             ) {
                 let count = u32::try_from(sizes.len().min(deltas.len())).unwrap_or(0);
                 prop_assume!(count > 0);
-                let sizes = &sizes[..count as usize];
-                let deltas = &deltas[..count as usize];
-                // 造表：`stts` 每个样本一条游程（VFR 的极端形态）。
-                let mut stts_body = u32s(&[count]);
-                for delta in deltas {
-                    stts_body.extend_from_slice(&u32s(&[1, *delta]));
-                }
-                let stts = parse_stts(&full(0, &stts_body)).expect("stts");
-                let dts = expand_dts(&stts, count).expect("展开");
-                let pts = dts.clone();
-                let sizes_u64: Vec<u64> = sizes.iter().map(|size| u64::from(*size)).collect();
-                let offsets = compute_offsets(
-                    &sizes_u64,
-                    &[StscRun { first_chunk: 1, samples_per_chunk: count }],
-                    &[0],
-                )
-                .expect("偏移");
-                let sync: Vec<u32> = {
-                    let mut list: Vec<u32> = sync_raw
-                        .iter()
-                        .filter(|value| **value >= 1 && **value <= count)
-                        .map(|value| value - 1)
-                        .collect();
-                    list.sort_unstable();
-                    list.dedup();
-                    list
-                };
-                let index = Mp4Index {
-                    timescale,
-                    sizes: sizes.iter().map(|size| u64::from(*size)).collect(),
-                    offsets,
-                    stts,
-                    dts,
-                    pts,
-                    sync,
-                    pts_order: Vec::new(),
-                    pts_prefix_max: Vec::new(),
-                    pts_position: Vec::new(),
-                };
+                let (index, count) = index_from(&sizes, &deltas, &sync_raw, timescale);
 
                 // 表可能自相矛盾（例如目标之前没有同步样本）⇒ 那时**必须**是一条
                 // `Mp4Malformed`，而且不许产出窗口；能产出窗口时，恒等式必须成立。
@@ -1632,9 +1648,21 @@ mod tests {
                             .window_for_time_micros(probe_micros.saturating_add(500_000))
                             .expect("窗口");
                         prop_assert!(later.last >= window.last);
-                        // ⑤ 覆盖整个时长：极大的时刻拿到最后一个样本。
+                        // ⑤ 覆盖整个时长：**表尾之后**的时刻拿到最后一个样本。
+                        //
+                        // ⚠️ 这里原来写的是 `i64::from(u32::MAX)` 微秒（≈ 4295 秒），并把
+                        //    "它很大"当成了"它在表尾之后" —— **那是错的**（B-82）：
+                        //    表有多长取决于 `ticks / timescale` 秒，而 timescale 可以小到 1，
+                        //    于是 8591 tick 的表有 **8591 秒**长 ⇒ 4295 秒落在**中间**，
+                        //    `target` 是中间那个样本，而不是最后一个。这个属性因此**偶发红**
+                        //    （timescale 小到 ~5 以下才会撞上，约 0.4%/例；1024 例一轮约 4%）。
+                        //    现在按**相对表长**算：表尾再多给一秒。
+                        let total_ticks: i64 = deltas.iter().map(|delta| i64::from(*delta)).sum();
+                        let beyond_end_micros = index
+                            .ticks_to_micros(total_ticks)
+                            .saturating_add(1_000_000);
                         let huge = index
-                            .window_for_time_micros(i64::from(u32::MAX))
+                            .window_for_time_micros(beyond_end_micros)
                             .expect("窗口");
                         prop_assert_eq!(huge.target, count - 1);
                     }
@@ -1647,6 +1675,49 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// **B-82 的确定性回归**：把那条偶发红的属性失败钉成一条永远会跑的判据。
+        ///
+        /// 输入取自 proptest 报出的最小反例（`timescale = 1`，8 个样本，
+        /// `probe_micros = i64::from(u32::MAX)`）。它同时钉住两件**看起来矛盾**的事：
+        ///
+        /// - 探 4295 秒（"很大的微秒数"）在这张 **8591 秒**长的表里落在**中间** ⇒ 第 2 个样本；
+        /// - 探**表尾之后**才拿到最后一个样本。
+        ///
+        /// 也就是说 `target == count - 1` 的前提是"时刻 ≥ 表尾"，而**不是**"数字很大"——
+        /// 这正是原属性写错的地方（它偶发红，扫过 1024 例的run有约 96% 的概率看不见它）。
+        #[test]
+        fn a_large_micros_value_is_not_the_same_as_past_the_end() {
+            let sizes = [1u32; 10];
+            let deltas = [1793u32, 1028, 1519, 871, 765, 1278, 1336, 1];
+            let (index, count) = index_from(&sizes, &deltas, &[], 1);
+            assert_eq!(count, 8, "夹具自检：8 个样本");
+            let total_ticks: i64 = deltas.iter().map(|delta| i64::from(*delta)).sum();
+            assert_eq!(total_ticks, 8591, "夹具自检：表长 8591 tick");
+            assert_eq!(
+                index.ticks_to_micros(total_ticks),
+                8_591_000_000,
+                "夹具自检：timescale = 1 ⇒ 表长 8591 **秒**（比 u32::MAX 微秒大得多）"
+            );
+
+            // ① "很大的微秒数"落在表中间（原属性就是在这里把结论写错的）。
+            let mid = index
+                .window_for_time_micros(i64::from(u32::MAX))
+                .expect("窗口");
+            assert_eq!(
+                mid.target, 2,
+                "4295 秒在这张 8591 秒的表里是第 2 个样本 —— 它**不是**表尾之后（B-82）"
+            );
+            assert_ne!(mid.target, count - 1, "而原属性正是把这两件事当成了同一件");
+
+            // ② 表尾之后：拿到最后一个样本（原属性想说的那件事，写法要对）。
+            let beyond = index.ticks_to_micros(total_ticks).saturating_add(1_000_000);
+            let huge = index.window_for_time_micros(beyond).expect("窗口");
+            assert_eq!(huge.target, count - 1);
+            // ③ 边界钉子：恰好落在表尾那一 micros 也应当是最后一个样本。
+            let at_end = index.window_for_time_micros(index.ticks_to_micros(total_ticks));
+            assert_eq!(at_end.expect("窗口").target, count - 1);
         }
     }
 }

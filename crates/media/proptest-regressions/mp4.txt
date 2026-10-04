@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 4609161c6866db32c9ca06d39678ce2dd1cc66193bb10c0f68f5178a52a099ef # shrinks to (sizes, deltas, sync_raw) = ([1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 518, 1], [7]), timescale = 1, probe_micros = 0
+cc f753a8334d61dd046e933dd06e6b150237d72420edea7d3d0c1f6f2f38a75ffd # shrinks to (sizes, deltas, sync_raw) = ([1, 1, 1, 1, 1, 1, 1, 1, 1, 1], [1793, 1028, 1519, 871, 765, 1278, 1336, 1], []), timescale = 1, probe_micros = 0

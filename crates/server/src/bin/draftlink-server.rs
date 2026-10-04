@@ -119,7 +119,7 @@ draftlink-server —— DraftLink 协同服务端（真实进程形态）
   --heartbeat-seconds <N>   每 N 秒打印一行存活自述，默认 0（不打）
   --role <actor=角色>       给某个 actor 授权（可重复）；角色见下
   --role-default <角色>     未登记 actor 的授权，默认 editor
-  --actor-secret <actor=口令>  给某个 actor 配身份凭证（可重复）；入室时要出示
+  --actor-secret <actor=口令>  给某个 actor 配身份凭证（可重复；**同一个 actor 多把 = 轮换窗口**）
   --require-credentials     未配口令的 actor **也**拒绝入室（默认：只保护配了口令的那些人）
   --allow-non-loopback      允许绑非回环地址（**本版本无链路加密**，见 known-gaps G-52）
   --help                    打印本说明
@@ -131,7 +131,12 @@ draftlink-server —— DraftLink 协同服务端（真实进程形态）
 权限由**服务端配置**决定，不是客户端自报（客户端无法给自己提权）。
 凭证（CHG-2026-007）：客户端出示的是**口令摘要**（线上不传口令本身），
 服务端只保留摘要、从不打印；口令与摘要都不会出现在启动自述里。
-**它不加密链路**：明文链路上的摘要可以被重放 ⇒ 需要 TLS（G-52 的剩余部分）。";
+**轮换（第 77 轮）**：同一个 actor 给**两把不同的口令**就进入轮换窗口（新旧同时有效）——
+  ① 加上新口令（保留旧的）并重启 ⇒ 两边都能进；② 把新口令分发下去；
+  ③ 删掉旧口令并重启 ⇒ 旧口令立刻失效。同一把口令写两次是**配置错误**（不是轮换）。
+  自述里会显眼地写出「正在轮换的 actor」，因为**关窗口这件事要人去做**。
+**它不加密链路**：明文链路上的摘要可以被重放（重放的那一份在轮换到之前一直好用）
+⇒ 需要 TLS 或明确的内网假设，这是 G-52 的①，B4 交付前必须二选一。";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -617,6 +622,47 @@ mod tests {
                 &draftlink_sync::credential_digest("carol", "a=b=c")
             )
             .is_ok());
+    }
+
+    #[test]
+    fn two_secrets_for_one_actor_open_a_rotation_window() {
+        // 轮换的**第一步**就是"同一个 actor 在命令行上出现两次、口令不同"。
+        let rotating = config(&[
+            "--dir",
+            "d",
+            "--actor-secret",
+            "alice=rot-new-9f1",
+            "--actor-secret",
+            "alice=rot-old-2c7",
+        ]);
+        assert_eq!(rotating.credentials.valid_secret_count("alice"), 2);
+        assert!(
+            rotating
+                .credentials
+                .check(
+                    "alice",
+                    &draftlink_sync::credential_digest("alice", "rot-old-2c7")
+                )
+                .is_ok()
+                && rotating
+                    .credentials
+                    .check(
+                        "alice",
+                        &draftlink_sync::credential_digest("alice", "rot-new-9f1")
+                    )
+                    .is_ok(),
+            "窗口开着时**两把都要能进**（否则这不是轮换，是一次硬切换）"
+        );
+        let described = rotating.credentials.describe();
+        assert!(
+            described.contains("正在轮换的 actor") && described.contains("alice（2 把）"),
+            "启动自述必须点出「正在轮换」（关窗口要人去做，藏起来就等于没做）：{described}"
+        );
+        // 秘密一个字都不许进自述（夹具用**不可能出现在提示语里**的取值，免得断言被措辞碰瓷）。
+        assert!(
+            !described.contains("rot-old-2c7") && !described.contains("rot-new-9f1"),
+            "自述里不许有口令：{described}"
+        );
     }
 
     #[test]
