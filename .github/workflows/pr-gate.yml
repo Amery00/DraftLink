@@ -25,6 +25,7 @@
 #   · scripts/check-delivery-handbook.mjs    ← docs-links（G-22：交付手册的阻断项 ↔ 缺口登记表一致）
 #   · scripts/check-support-matrix.mjs       ← docs-links（G-23：支持矩阵 ↔ 代码白名单 ↔ 交付阻断项）
 #   · scripts/check-workflows.mjs            ← docs-links（工作流结构：超时 / action 版本 / 引用 / needs）
+#   · scripts/check-ci-outage.mjs            ← docs-links（G-91：CI 停摆期的提交台账与补跑清单）
 #   · scripts/check-support-matrix.mjs       ← docs-links（G-23：支持矩阵 ↔ 代码白名单 ↔ 交付阻断项）
 #   （scripts/check-toolchain-consistency.mjs 已合并进 check-codegen-consistency.mjs，
 #     见该文件头部「本脚本与 check-toolchain-consistency.mjs 的关系」）
@@ -520,3 +521,9 @@ jobs:
         # 每个 uses 必须钉版本（本地 action 除外）、引用的脚本与本地 action 必须存在、
         # needs 不许悬空（悬空依赖会让流水线**永不触发**，而"没触发"与"没问题"长得一样）。
         run: node scripts/check-workflows.mjs
+
+      - name: CI 停摆期的提交台账与区间一致
+        # 2026-10-03 → 2026-11-01 的每一笔提交都没有 CI 跑过；恢复后必须**逐笔**补跑
+        # （不是只看 HEAD）。这一步保证台账**覆盖区间内的每一笔**（少一笔就红），
+        # 并把"还剩几笔待补跑"显眼打出来 —— 待补跑是已登记的义务，不判失败。
+        run: node scripts/check-ci-outage.mjs
