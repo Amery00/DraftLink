@@ -684,8 +684,8 @@ impl ShellState {
     /// # 它为什么必须走 [`Self::build_local`]
     ///
     /// 效果意图**是一种 op**（不是旁路状态）⇒ 它受权限矩阵管辖：
-    /// `adjudicate` 把 `SetEffectIntent` 归到 `Capability::EditStructure`，
-    /// 因此观众与效果师会被**明明白白地拒绝**（这一点与产品直觉有冲突，见 G-88）。
+    /// `adjudicate` 把 `SetEffectIntent` 归到 `Capability::AnnotateEffectIntent`
+    /// （**G-89 单列的那一列**，第 84 轮）⇒ 效果师能标自己的产出，**观众不能**（意图会进交付物）。
     pub fn build_effect_intent_op(
         &mut self,
         intent_id: impl Into<String>,
@@ -1932,17 +1932,20 @@ mod tests {
         );
     }
 
-    /// **权限仍然管得住它**：效果意图是一种 op ⇒ 走进队漏斗 ⇒ 效果师/观众被拒且理由可操作。
+    /// **权限仍然管得住它，而且现在与产品直觉一致**（G-89，第 84 轮）。
     ///
-    /// ⚠️ 这一条同时钉住一个**产品上的张力**：矩阵把效果意图算作"结构编辑"，
-    /// 于是"效果师"标不了效果意图 —— 那与"效果意图是效果师的产出"这个直觉相反。
-    /// 本轮的处置是**如实登记**（G-88），而不是在这里偷偷放行（那会让矩阵出现第二份真相）。
+    /// 在此之前：矩阵把效果意图算作"结构编辑"，于是**效果师标不了自己的产出**（要让剪辑师代标）——
+    /// 第 70 轮把这条张力**如实登记**（G-89），而不是在实现层偷偷放行（那会让矩阵出现第二份真相）。
+    /// 第 84 轮按 G-89 的决策**单列一列能力**：效果师能标、观众不能（意图会进交付物，不是纯批注）。
+    /// 判据随之改：**每一格都仍由矩阵裁决**，拒绝仍必须可操作。
     #[test]
-    fn only_roles_with_structure_rights_may_annotate_an_effect_intent() {
+    fn only_roles_with_annotation_rights_may_annotate_an_effect_intent() {
         for (role, allowed) in [
             (draftlink_sync::GovernanceRole::Host, true),
             (draftlink_sync::GovernanceRole::Editor, true),
-            (draftlink_sync::GovernanceRole::EffectsArtist, false),
+            // G-89：效果师**能**标自己的产出（这一格是本轮唯一翻过来的）。
+            (draftlink_sync::GovernanceRole::EffectsArtist, true),
+            // 观众**不能**：效果意图会被投影成占位片段、进交付物。
             (draftlink_sync::GovernanceRole::Viewer, false),
         ] {
             let mut state = ShellState::new("alice");
@@ -1961,8 +1964,8 @@ mod tests {
                         .unwrap_or_else(|| unreachable!("第二次也必须被拒"));
                     let text = err.to_string();
                     assert!(
-                        text.contains(role.label_zh()) && text.contains("结构编辑"),
-                        "拒绝理由要点名角色与缺失的能力：{text}"
+                        text.contains(role.label_zh()) && text.contains("效果意图标注"),
+                        "拒绝理由要点名角色与缺失的能力（G-89 之后那一列叫「效果意图标注」）：{text}"
                     );
                     assert!(
                         state.effect_intents().is_empty(),

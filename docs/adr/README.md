@@ -114,6 +114,7 @@ docs/adr/NNNN-<kebab-case-短标题>.md
 | [0006](0006-rational-time-no-float.md) | 时间量用有理数，全项目禁止浮点时间运算 | accepted | 阶段 0 |
 | [0007](0007-rust-toolchain-1-98-for-edition2024.md) | Rust 工具链从 1.83.0 提到 1.98.1（依赖图已要求 edition2024） | accepted | 2026-09-25 |
 | [0008](0008-version-source-changes-need-an-adr-or-a-chg.md) | 版本真源的变更：工具链段走 ADR，契约版本段走 CHG（并引用本 ADR 作门禁证据） | accepted | 2026-10-01 |
+| [0009](0009-plaintext-link-with-an-explicit-intranet-assumption.md) | 链路加密：走「明确的内网假设」，不在本阶段上 TLS（TLS 登记为 G-92） | accepted | 2026-10-04 |
 
 > 新增 ADR 时必须同步更新本表，否则视为 PR 不完整。
 >

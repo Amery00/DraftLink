@@ -2,13 +2,13 @@
 //!
 //! 设计条目原文（交互设计 §7「权限与治理」）给出了一张**五角色能力矩阵**：
 //!
-//! | 角色 | 结构编辑 | 属性编辑 | 批注 | 冻结/投影 | 演示模式 |
-//! |---|---|---|---|---|---|
-//! | 主持人（主剪/导演） | ✅ | ✅ | ✅ | ✅ | ✅ 可开启 |
-//! | 剪辑师 | ✅ | ✅ | ✅ | ⛔ | — |
-//! | 助理（挑素材/打点） | **限定轨道** | **限定属性** | ✅ | ⛔ | — |
-//! | 效果师（相位 2） | ⛔ | ⛔ | ✅ | ⛔ | — |
-//! | 观众（客户/制片） | ⛔ | ⛔ | ✅ | ⛔ | — |
+//! | 角色 | 结构编辑 | 属性编辑 | 批注 | **效果意图标注** | 冻结/投影 | 演示模式 |
+//! |---|---|---|---|---|---|---|
+//! | 主持人（主剪/导演） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 可开启 |
+//! | 剪辑师 | ✅ | ✅ | ✅ | ✅ | ⛔ | — |
+//! | 助理（挑素材/打点） | **限定轨道** | **限定属性** | ✅ | ✅（**限定轨道**） | ⛔ | — |
+//! | 效果师（相位 2） | ⛔ | ⛔ | ✅ | **✅（G-89：这就是他的产出）** | ⛔ | — |
+//! | 观众（客户/制片） | ⛔ | ⛔ | ✅ | ⛔（意图会进交付物，不是纯批注） | ⛔ | — |
 //!
 //! 加两条**约束**（同样是设计原文，而它们决定了实现形态）：
 //!
@@ -107,26 +107,44 @@ impl GovernanceRole {
     }
 
     /// **能力矩阵**（设计文档 §7 那张表，逐格对应）。
+    ///
+    /// # 「效果意图标注」为什么单列一列（G-89，第 84 轮）
+    ///
+    /// 效果意图**是效果师的产出**（矩阵里"批注"那一列就是给他和观众的），但它会被投影成
+    /// **占位片段**、进入交付物 ⇒ 它不是纯批注。在此之前它走 `EditStructure` 的兜底，
+    /// 于是效果师**标不了自己的产出**（要让剪辑师代标）；而给"批注"补一个 op 载体是契约变更。
+    /// 因此单列一列能力：**效果师 + 剪辑师 + 主持人**可以标注（观众不行 —— 他会因此
+    /// 改变交付物），助理**按轨道范围**（`EditScope`）标注。
     #[must_use]
     pub const fn may(self, capability: Capability) -> bool {
         match (self, capability) {
-            // 主持人：四列全开，且能开启演示模式。
+            // 主持人：全开，且能开启演示模式。
             (Self::Host, _) => true,
-            // 剪辑师：结构 + 属性 + 批注；不能冻结/投影，也不能开演示模式。
+            // 剪辑师：结构 + 属性 + 批注 + 效果意图标注；不能冻结/投影，也不能开演示模式。
             (
                 Self::Editor,
-                Capability::EditStructure | Capability::EditProperties | Capability::Comment,
+                Capability::EditStructure
+                | Capability::EditProperties
+                | Capability::Comment
+                | Capability::AnnotateEffectIntent,
             ) => true,
             (Self::Editor, _) => false,
-            // 助理：**限定**结构/属性（范围由 [`EditScope`] 给）+ 批注。
+            // 助理：**限定**结构/属性（范围由 [`EditScope`] 给）+ 批注 + 效果意图标注
+            // （意图的 `track_hint` 落在范围之外时由范围裁决挡住 —— 见 `EditScope`）。
             (
                 Self::Assistant,
-                Capability::EditStructure | Capability::EditProperties | Capability::Comment,
+                Capability::EditStructure
+                | Capability::EditProperties
+                | Capability::Comment
+                | Capability::AnnotateEffectIntent,
             ) => true,
             (Self::Assistant, _) => false,
-            // 效果师与观众：**只能批注**。
-            (Self::EffectsArtist | Self::Viewer, Capability::Comment) => true,
-            (Self::EffectsArtist | Self::Viewer, _) => false,
+            // 效果师：批注 + **标注效果意图**（这就是这一列存在的理由）。
+            (Self::EffectsArtist, Capability::Comment | Capability::AnnotateEffectIntent) => true,
+            (Self::EffectsArtist, _) => false,
+            // 观众：**只能批注** —— 效果意图会被投影进交付物，因此不在他的权限里。
+            (Self::Viewer, Capability::Comment) => true,
+            (Self::Viewer, _) => false,
         }
     }
 }
@@ -134,12 +152,14 @@ impl GovernanceRole {
 /// 能力（矩阵的列）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Capability {
-    /// 结构编辑（插入/移动/裁剪/删除/轨道/效果意图）。
+    /// 结构编辑（插入/移动/裁剪/删除/轨道）。
     EditStructure,
     /// 属性编辑（音量/速度/不透明度……）。
     EditProperties,
     /// 批注。
     Comment,
+    /// **标注效果意图**（G-89：效果师的产出；会被投影成占位片段 ⇒ 不是纯批注）。
+    AnnotateEffectIntent,
     /// 冻结与投影（交付）。
     FreezeAndProject,
     /// 开启演示模式。
@@ -147,11 +167,12 @@ pub enum Capability {
 }
 
 impl Capability {
-    /// 全部五列（矩阵判据逐项遍历用）。
-    pub const ALL: [Self; 5] = [
+    /// 全部六列（矩阵判据逐项遍历用）。
+    pub const ALL: [Self; 6] = [
         Self::EditStructure,
         Self::EditProperties,
         Self::Comment,
+        Self::AnnotateEffectIntent,
         Self::FreezeAndProject,
         Self::OpenPresentation,
     ];
@@ -161,6 +182,7 @@ impl Capability {
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::EditStructure => "结构编辑",
+            Self::AnnotateEffectIntent => "效果意图标注",
             Self::EditProperties => "属性编辑",
             Self::Comment => "批注",
             Self::FreezeAndProject => "冻结/投影",
@@ -333,6 +355,11 @@ pub fn adjudicate(
 ) -> Verdict {
     let needed = match op {
         Operation::SetProperty(_) => Capability::EditProperties,
+        // G-89（第 84 轮）：效果意图**不是**结构编辑 —— 它是效果师的产出，
+        // 单列一列能力（否则它会掉进下面的兜底，效果师就标不了自己的产出）。
+        Operation::SetEffectIntent(_) | Operation::RemoveEffectIntent(_) => {
+            Capability::AnnotateEffectIntent
+        }
         Operation::Undo(_) => Capability::EditStructure,
         _ => Capability::EditStructure,
     };
@@ -896,26 +923,45 @@ mod tests {
         store
     }
 
-    /// **五角色矩阵逐项通过**：25 格逐格与设计文档 §7 的表核对。
+    /// **五角色矩阵逐项通过**：**六列** × 五角色逐格与设计文档 §7 的表核对。
     #[test]
     fn the_five_role_matrix_matches_the_design_table_cell_by_cell() {
         // 表和设计文档 §7 的五行逐字对应（写死在这里，改表就必须改判据）。
+        // ⚠️ 第 5 列（效果意图标注）是 **G-89 的决策**（第 84 轮）：效果师**能**标自己的产出，
+        //    观众**不能**（意图会被投影进交付物）。此前它掉在"结构编辑"的兜底里。
         let table = [
-            // (角色, 结构, 属性, 批注, 冻结, 演示)
-            (GovernanceRole::Host, true, true, true, true, true),
-            (GovernanceRole::Editor, true, true, true, false, false),
-            (GovernanceRole::Assistant, true, true, true, false, false),
+            // (角色, 结构, 属性, 批注, 效果意图标注, 冻结, 演示)
+            (GovernanceRole::Host, true, true, true, true, true, true),
+            (GovernanceRole::Editor, true, true, true, true, false, false),
+            (
+                GovernanceRole::Assistant,
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+            ),
             (
                 GovernanceRole::EffectsArtist,
                 false,
                 false,
                 true,
+                true,
                 false,
                 false,
             ),
-            (GovernanceRole::Viewer, false, false, true, false, false),
+            (
+                GovernanceRole::Viewer,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+            ),
         ];
-        for (role, structure, property, comment, freeze, presentation) in table {
+        for (role, structure, property, comment, effect_intent, freeze, presentation) in table {
             assert_eq!(
                 role.may(Capability::EditStructure),
                 structure,
@@ -932,6 +978,12 @@ mod tests {
                 role.may(Capability::Comment),
                 comment,
                 "{} 的批注",
+                role.label_zh()
+            );
+            assert_eq!(
+                role.may(Capability::AnnotateEffectIntent),
+                effect_intent,
+                "{} 的效果意图标注（G-89 那一列）",
                 role.label_zh()
             );
             assert_eq!(
