@@ -19,7 +19,7 @@
 | 你要交付的东西 | 今天它是什么 | 怎么得到 |
 |---|---|---|
 | 协同服务端 | **一个可执行文件** `draftlink-server`（无安装器） | `cargo build --release -p draftlink-server`（源码可复现，工具链由 `rust-toolchain.toml` 锁定） |
-| 剪辑端外壳 | **一个可执行文件** `draftlink-desktop` + 它内嵌的前端产物 | `pnpm --filter @draftlink/ui run build` + `cargo build --release -p draftlink-desktop` |
+| 剪辑端外壳 | **一个可执行文件** `draftlink-desktop` + 它内嵌的前端产物 | `pnpm --filter @draftlink/ui run build` + `cargo build --release -p draftlink-desktop --features standalone`（**必须带 `--features standalone`**，见 §3.1） |
 | 工程与凭证数据 | **目录**（工程文件 `.dlproj`、恢复日志、冻结点/配对表/锚日志、服务端 `ops.ndjson` + `room.json`） | 运行中产生；交付时要**一起备份**（§4） |
 | 交付凭据 | **外部锚交付件** + 一段可粘贴的交付说明 | 外壳里的「外部锚交付」面板（G-79） |
 | 取证包 | 一个按规范组织的目录/文件 | 取证导出命令（见 §5.5） |
@@ -62,11 +62,28 @@ draftlink-desktop --self-check
 # 仓库根；工具链由 rust-toolchain.toml 固定，Node 由 .node-version 固定
 pnpm install --frozen-lockfile
 pnpm --filter @draftlink/ui run build
-cargo build --release --workspace
+cargo build --release -p draftlink-server
+# 外壳**必须**带 --features standalone**：它把上一步的前端产物内嵌进二进制。
+# 不带这个特性，外壳会按**开发模式**去加载 devUrl（http://localhost:5173），
+# 现场看到的是浏览器那句「localhost 拒绝连接」—— 第 85 轮实测到的坑（G-93）。
+cargo build --release -p draftlink-desktop --features standalone
 ```
 
 应当看到：`target/release/draftlink-server(.exe)`、`target/release/draftlink-desktop(.exe)`、
 `packages/ui/dist/` 里有 `index-*.js`。
+
+**两个现场必须知道的约束**（第 85 轮实测）：
+
+1. **外壳的 exe 不要放在"被限制只能写某个目录之内"的位置**（例如被安全策略约束的工作目录）：
+   WebView2 建不出它的 user data folder，表现是**窗口一闪就关**、并且什么都没留下。
+   受限制时用环境变量把数据目录指到确定写得进去的地方：
+   `set DRAFTLINK_WEBVIEW_DATA_DIR=<可写目录>`（默认是 `%LOCALAPPDATA%\<应用标识>`）。
+2. 双击启动时，**有控制台**的构建会把失败信息打在控制台里，并**停住等你按回车**再退出
+   （脚本/CI 里用 `DRAFTLINK_NO_HOLD=1` 关掉）。**交付形态（`standalone`/release）是 GUI 子系统、
+   没有控制台** ⇒ 既不会停住、屏幕上也没有字：这时现场**只有日志**（见 G-97 的登记）。
+   失败时会尽量把日志写在
+   `%LOCALAPPDATA%\DraftLink\logs\startup-failure.log`；**写不进去就改写到 exe 同级、再退到 `%TEMP%`**，
+   报告里会如实写出**实际**落在哪里（写不出去就直说"没有日志文件可发"）。
 
 ### 3.2 **交付前自检**（不起服务、不占端口）
 

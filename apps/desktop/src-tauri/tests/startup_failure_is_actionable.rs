@@ -13,7 +13,14 @@
 //! - 起得来（开发机上有桌面）⇒ 本判据**没有**可验的东西，于是它把窗口杀掉并明说跳过了什么
 //!   —— 让"跳过"是**看得见的**，而不是悄悄绿掉。
 //!
-//! 追踪条目：G-90、G-88（G-48 的人机验证要先能起来）。
+//! # 为什么必须给子进程 `DRAFTLINK_NO_HOLD=1`
+//!
+//! 第 85 轮起，启动失败会在有终端时**停住等一次回车**（治"双击一闪即关"）。
+//! 门禁里的子进程 stdout/stderr 都是管道、stdin 继承的可能是终端也可能是空：
+//! 不关掉它就等于让一条判据**挂在等人按键**上。而"判据挂住"与"产品有问题"必须分得开 ——
+//! 因此这里显式关掉停住，只验"话说了没有、日志在不在、退出码对不对"。
+//!
+//! 追踪条目：G-90、G-88、G-95/G-96（G-48 的人机验证要先能起来）。
 
 // 测试代码允许 unwrap/expect/panic —— 它们失败的方式就是"测试红"。
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -75,6 +82,8 @@ fn a_start_that_cannot_open_a_window_still_says_what_to_do() {
         // 把日志指到判据自己的目录：既是隔离（不污染用户的 %LOCALAPPDATA%），
         // 也是**顺带判了那个环境变量真的管用**（支持侧要拿它收集日志）。
         .env("DRAFTLINK_STARTUP_LOG", &log)
+        // 关掉"停住等回车"：判据必须能一口气跑完（见文件头）。
+        .env("DRAFTLINK_NO_HOLD", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -118,9 +127,22 @@ fn a_start_that_cannot_open_a_window_still_says_what_to_do() {
         stderr.contains("-- 原始事实"),
         "缺少原始事实那一段：\n{stderr}"
     );
+    // 第 85 轮起，"日志去哪儿"是独立的一段，且必须**排在最后**（写之前不许断言写成了）。
+    let facts_at = stderr
+        .find("-- 原始事实")
+        .unwrap_or_else(|| panic!("缺原始事实那一段：\n{stderr}"));
+    let log_at = stderr
+        .find("-- 日志去向 --")
+        .unwrap_or_else(|| panic!("缺「日志去向」那一段：\n{stderr}"));
+    assert!(facts_at < log_at, "「日志去向」必须是最后一段：\n{stderr}");
+    let log_tail = format!("日志已写到：{}", log.display());
     assert!(
-        stderr.contains("日志已写到"),
-        "必须告诉用户日志在哪（否则「发回来看看」没法执行）：\n{stderr}"
+        stderr.contains(&log_tail),
+        "必须如实告诉用户日志在哪（否则「发回来看看」没法执行）：\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("日志没能落盘"),
+        "日志指到可写目录时不许说没写成：\n{stderr}"
     );
     assert!(
         stdout.is_empty() || !stdout.contains("panicked"),
@@ -130,11 +152,25 @@ fn a_start_that_cannot_open_a_window_still_says_what_to_do() {
     // ③ 日志真的落盘了，而且写的是**同一份**内容（打印的与写盘的不许是两套话）。
     let written = std::fs::read_to_string(&log)
         .unwrap_or_else(|error| panic!("日志必须存在（{}）：{error}", log.display()));
-    assert!(written.contains("-- 该做什么 --"), "{written}");
-    assert!(written.contains("-- 原始事实"), "{written}");
+    // 逐段对照：屏幕上有的那一段，盘上也必须有（复制/粘贴的纪律）。
+    for marker in ["-- 该做什么 --", "-- 原始事实", "-- 日志去向 --"] {
+        assert!(stderr.contains(marker), "屏幕上缺少 `{marker}`：\n{stderr}");
+        assert!(
+            written.contains(marker),
+            "日志里缺少 `{marker}`：\n{written}"
+        );
+    }
+    assert!(
+        written.contains(&log_tail),
+        "日志里也要如实说写到哪：\n{written}"
+    );
     assert!(
         written.contains("WebView2 运行时："),
         "原始事实里必须有我们查到的环境信息（支持侧要用）：\n{written}"
+    );
+    assert!(
+        written.contains("外壳构建模式："),
+        "原始事实里必须有构建模式（standalone 还是 dev-server，失败原因不一样）：\n{written}"
     );
     let headline_text = stderr
         .lines()

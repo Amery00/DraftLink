@@ -38,6 +38,20 @@ thiserror = { workspace = true }
 # 等未使用特性：依赖面越窄，三端构建越稳，构建时间越短。
 tauri = { version = "2", default-features = false, features = ["wry"] }
 
+[features]
+# 「双击即用」的生产模式开关（G-93）：打开后 `generate_context!` 会把 `packages/ui/dist`
+# **内嵌**进二进制，不再去加载 `devUrl`。
+#
+# **为什么默认不开**：cargo 门禁（`check` / `test`）不保证前端已经构建过（`packages/ui/dist`
+# 可能不存在），而内嵌模式在**编译期**就要读它 —— 默认打开会把门禁与前端构建顺序绑死。
+# 因此交付/演示用显式命令（写进 `Agent.md` 的收尾门禁与 `docs/process/` 的交付手册）：
+#
+#     cargo build --release -p draftlink-desktop --features standalone
+#
+# 它等价于 Tauri 模板里的 `custom-protocol`（就是它）；单独起个名字是为了让那条命令
+# **说的是我们的意图**，而不是一个只对 Tauri 内部有意义的词。
+standalone = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", default-features = false }
 

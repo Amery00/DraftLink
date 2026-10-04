@@ -118,7 +118,7 @@
 | **外壳接真实 socket**（`src-tauri/src/networked_shell_tests.rs`，4 条） | **已实现（B1，关闭 G-42）**：三个 `ShellState` 真的过 TCP 对真的服务端（`serve_directory`，另一线程 + 真实端口 + 真实落盘），覆盖**加入已有房间**（`ShellState::joining`：起始状态只能来自房间补发）、三端收敛（指纹**与已确认 op 条数**两条都对得上）、重叠修复两端可见、**断链**（`drop` 掉 socket）后离线编辑重连合并。**仍未做**：独立客户端 **OS 进程**与 GUI 真实交互（G-48） |
 | **投影出口**（`export_draft`） | **已实现（B0）**：把合成视图投影成剪映草稿并**原子写**到 `draft_content.json`；素材映射缺失**报错并点名片段**（绝不"跳过片段然后说导出成功"）；提示与版本戳原样回流。**仍未做**：真实草稿目录探测与真实剪映打开验证（VS-05/G-11） |
 | `tauri` / `tauri-build` 依赖 | **已引入（B0）**：`tauri` v2.11.6，**只开 `wry` 特性**（不引 tray/protocol-asset/native-tls —— 依赖面越窄，三端构建越稳） |
-| Tauri 窗口与 IPC 管道接线 | **已完成（B0，关闭 G-41）**：`build.rs` 运行 `tauri_build::build()`；`main.rs` 用 `tauri::Builder` + `manage(Mutex<ShellState>)` + `draftlink_ipc_handler!()`；**21 条命令**全部注册。实测 `cargo build` 产出 14.2 MB 可执行文件 |
+| Tauri 窗口与 IPC 管道接线 | **已完成（B0，关闭 G-41）**：`build.rs` 运行 `tauri_build::build()`；`main.rs` 用 `tauri::Builder` + `manage(Mutex<ShellState>)` + `draftlink_ipc_handler!()`；**21 条命令**全部注册。实测 `cargo build` 产出 14.2 MB 可执行文件。**第 85 轮改动**：窗口改由 `main.rs` 的 `setup` 自己建（`tauri.conf.json` 的窗口写 `"create": false`），唯一原因是要把 WebView2 的 user data folder 交给 `webview_data_dir` 解析（G-96）；窗口属性仍然**只来自配置**（`from_config`），不在代码里留第二份 |
 | 应用图标 | **占位图**（`apps/desktop/src-tauri/src/bin/gen_icons.rs` 生成的合法 32×32 ICO）。真图标待设计交付（G-49） |
 | **窗口的人工验证** | **未做**（G-48）：二进制能构建，但**没有人在真实窗口里点过** —— "窗口能开""`invoke` 拿得到数据""事件到达前端"这三件事还没有证据 |
 | 与 `packages/ui` 的联调 | **未做**（UI 侧已能渲染 demo 工程 + 单测） |
@@ -143,6 +143,29 @@ B0 的判据变成"**外部剪辑师能剪完一条 3 分钟片子**"—— 那�
 2. **ICO 只放单尺寸（32×32）**。多尺寸 + AND 掩码的组合会让 `RC.EXE` 报
    `Failed("RC.EXE failed to compile specified resource file")` —— 报错里没有任何细节，
    只能靠二分定位（四尺寸失败、单尺寸通过）。
+
+### 怎么把外壳**真的跑起来**（第 85 轮：这两条路原本都是断的）
+
+| 目的 | 命令 | 说明 |
+|---|---|---|
+| **交付 / 演示（双击即用）** | `pnpm --filter @draftlink/ui run build` 然后 `cargo build --release -p draftlink-desktop --features standalone` | `standalone` 就是 Tauri 的 `custom-protocol`：把 `packages/ui/dist` **内嵌**进二进制，不依赖任何服务。**不带它构建出来的外壳会按开发模式加载 `devUrl`**（`http://localhost:5173`）—— 现场看到的会是浏览器那句「localhost 拒绝连接」 |
+| **开发（热更新）** | 终端 A：`pnpm --filter @draftlink/ui run dev`；终端 B：`cargo build -p draftlink-desktop` 后运行 | 与 `tauri.conf.json` 的 `devUrl` 对齐（Vite 默认 5173）。这两个数由 `scripts/check-build-config.mjs` 守着 —— 只改一个会红 |
+
+**三条实测约束**（2026-10-04 第 85 轮，本机实测，不是推断）：
+
+1. **exe 别放在"被限制只能写某个目录之内"的位置**：WebView2 建不出 user data folder
+   ⇒ `CreateCoreWebView2EnvironmentWithOptions` 返回`拒绝访问` ⇒ Tauri **自己** panic
+   （`tauri/src/app.rs:1425`，`os error 5`）⇒ **窗口一闪就关、什么现场都不留**。
+   受限制时用 `DRAFTLINK_WEBVIEW_DATA_DIR=<可写目录>` 把数据目录指到写得进去的地方（G-96）。
+   本仓库的工作区恰好就是这样一个位置：**把 exe 复制到工作区之外运行**是当时唯一能起窗口的办法。
+2. **失败信息必须留得住**（G-94）：双击场景下控制台窗口是唯一去处，所以**有控制台的构建**
+   失败时会**停住等你按回车**（脚本/CI 用 `DRAFTLINK_NO_HOLD=1` 关掉；**交付形态是 GUI 子系统、
+   没有控制台 ⇒ 不会停住，屏幕上也没有字，见 G-97**）；日志依次尝试
+   `%LOCALAPPDATA%\DraftLink\logs\startup-failure.log` → **exe 同级** → `%TEMP%` → 当前目录，
+   报告里写明**实际**落在哪；全都写不出去就直说"没有日志文件可发"。
+3. **窗口是人眼验过的**（G-48 的一半）：用 `--features standalone` 构建的二进制真的画出了界面
+   （时间线三轨 / 派生修复横幅 / 效果意图 / 外部锚交付 / 底部「IPC 通道可用」），GDI 抓屏保全；
+   **点击、拖拽、播放这些交互仍未验**。
 
 ### 崩溃恢复日志（`.dlproj.journal`）
 

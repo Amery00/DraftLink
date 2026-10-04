@@ -1,7 +1,10 @@
 //! 外壳入口（B0：Tauri 窗口 + IPC 管道已接线）。
 //!
-//! # 启动时做的四件事
+//! # 启动时做的五件事
 //!
+//! 0. **解析并登记"界面数据目录"**（G-96）：WebView2 的 user data folder 交给
+//!    `webview_data_dir` 算一次，既用于建窗口、也用于失败诊断 —— 两处**必须是同一个值**，
+//!    否则诊断就会测一个、用一个（那正是"把猜测当事实"的翻版）；
 //! 1. **建状态**：一个 [`ShellState`]（会话 = 已确认状态 + 未确认意图）；
 //! 2. **挂 IPC 命令面**：由 [`draftlink_desktop::draftlink_ipc_handler`] 生成 ——
 //!    命令清单只出现一处，少注册一条会在编译期暴露；
@@ -50,6 +53,16 @@ fn main() {
         }
     }
 
+    // ⓪ **先把"界面数据目录"解析出来并登记**（G-95/G-96）。必须排在装兜底之前：
+    //    兜底一旦触发就要**实测**这个目录能不能写（"用推断当事实"正是第 85 轮那次误判的病根）。
+    //
+    //    注意这里只**算一次**：`resolve` 的结果既用于后面的窗口构建，也用于失败诊断 ——
+    //    "诊断里测的那个目录"与"真正交给 WebView2 的那个目录"在构造上就是同一个。
+    let context = tauri::generate_context!();
+    draftlink_desktop::webview_data_dir::remember_resolved(
+        draftlink_desktop::webview_data_dir::resolve(&context.config().identifier),
+    );
+
     // ① **先装兜底**（G-90）：从这里开始，任何 panic 都会先给出"该做什么"、把现场写进日志、
     //    并以固定退出码结束。它必须排在 `tauri::Builder` 之前 —— 因为 Tauri 的**内部** setup
     //    失败时是它自己 panic（`tauri/src/app.rs`），我们没有任何别的地方能补一句人话。
@@ -59,7 +72,25 @@ fn main() {
         .setup(|app| {
             // ② 状态。用 `Mutex` 而不是 `RwLock`：编辑本来就是写，
             //    而读命令拿到的是克隆后的一致视图（见 `ipc.rs` 的并发模型说明）。
+            //    **必须排在建窗口之前**：窗口一加载前端就可能调 IPC 命令，那时状态得已经在。
             app.manage(Mutex::new(ShellState::new("local-actor")));
+
+            // ②½ **自己建窗口**（`tauri.conf.json` 里那个窗口写了 `"create": false`）。
+            //
+            //     唯一的原因是：把 WebView2 的 **user data folder** 显式交给我们解析出来的那一个
+            //     （G-96）—— 数据目录不可写时，WebView2 会以"拒绝访问"收场，而 Tauri 会**自己**
+            //     panic（`tauri/src/app.rs:1425`），用户看到的只是"窗口一闪就没了"。
+            //
+            //     窗口属性仍然**只来自配置**（`from_config`）：不在代码里再抄一份标题/尺寸，
+            //     否则就会出现第二份真相（改配置不生效、或改了代码忘了配置）。
+            if let Some(window_config) = app.config().app.windows.first().cloned() {
+                let mut builder =
+                    tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
+                if let Some(data_dir) = draftlink_desktop::webview_data_dir::resolved_for_probe() {
+                    builder = builder.data_directory(data_dir);
+                }
+                builder.build()?;
+            }
 
             // ③ 空闲自动保存：一个后台线程，只做判定 + 触发。
             let handle = app.handle().clone();
@@ -70,16 +101,19 @@ fn main() {
             Ok(())
         })
         .invoke_handler(draftlink_desktop::draftlink_ipc_handler!())
-        .run(tauri::generate_context!());
+        .run(context);
 
     // ⑤ `run` 以 `Err` 收场（而不是 panic）时也不能只留给用户一个 `expect` 的默认文案：
     //    同一条路 —— 归类、写日志、给可操作提示、固定退出码。
     if let Err(error) = result {
-        let (text, _recorded) = draftlink_desktop::startup::report_failure(
+        let (text, _log) = draftlink_desktop::startup::report_failure(
             draftlink_desktop::startup::FailurePhase::Startup,
             &error.to_string(),
         );
         eprint!("{text}");
+        // 双击启动时，控制台窗口是**唯一**能看到这句话的地方；进程一走它就没了。
+        // 因此"停住等人按键"是这条兜底的一部分（脚本/CI 用 DRAFTLINK_NO_HOLD 关掉）。
+        draftlink_desktop::startup::hold_console_open();
         std::process::exit(draftlink_desktop::startup::EXIT_STARTUP_FAILED);
     }
 }

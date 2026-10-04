@@ -203,3 +203,36 @@ fn the_three_placeholder_icons_share_the_same_visual() {
         );
     }
 }
+
+/// **窗口必须由我们自己建**（第 85 轮新增，守 G-96 的接线）。
+///
+/// `main.rs` 的 `setup` 里用 `WebviewWindowBuilder::from_config(...)` 自己建窗口，唯一目的是
+/// 把 WebView2 的 user data folder 显式交给 `webview_data_dir` 解析出来的那一个（否则受限制的
+/// 机器上建不出默认目录，外壳会以"窗口一闪就关"收场）。
+///
+/// 这件事成立的前提是配置里的窗口写着 `"create": false` —— 否则 **Tauri 会先按配置建一个**
+/// （`tauri/src/app.rs` 的 `setup` 先跑 `filter(|w| w.create)`），我们再建同一个 label 就会以
+/// `a webview with label ... already exists` 失败，而失败形态**正是**这次要消灭的"窗口闪一下就没"。
+///
+/// 评审指出这条改动原本**没有任何判据**（把 `"create": false` 删掉，全仓不会红），故补在这里。
+#[test]
+fn every_configured_window_is_created_by_us_not_by_tauri() {
+    let conf = crate_dir().join("tauri.conf.json");
+    let text = std::fs::read_to_string(&conf)
+        .unwrap_or_else(|e| unreachable!("读不到 {}：{e}", conf.display()));
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| unreachable!("{} 不是合法 JSON：{e}", conf.display()));
+    let windows = parsed["app"]["windows"]
+        .as_array()
+        .unwrap_or_else(|| unreachable!("tauri.conf.json 的 app.windows 不是数组"));
+    assert!(!windows.is_empty(), "至少要有一个窗口配置，否则外壳起不来");
+    for (index, window) in windows.iter().enumerate() {
+        assert_eq!(
+            window["create"],
+            serde_json::Value::Bool(false),
+            "app.windows[{index}] 必须写 \"create\": false —— 窗口由 main.rs 自己建\
+             （要把 WebView2 的数据目录交给 webview_data_dir 解析）；\
+             让 Tauri 先建一个同名窗口，我们那次构建会以 label 已存在失败"
+        );
+    }
+}

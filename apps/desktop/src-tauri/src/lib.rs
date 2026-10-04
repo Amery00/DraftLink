@@ -41,6 +41,9 @@ pub mod journal;
 pub mod project_file;
 pub mod sha256;
 pub mod startup;
+// 界面数据目录（WebView2 的 user data folder）解析与**可写性实测**（G-95/G-96）：
+// 它对外只有"路径 + 能不能写"两件事，而失败诊断与 `main.rs` 都从这里取同一个值。
+pub mod webview_data_dir;
 
 // 图标资产的判据（**只在测试里编译**）。见 `icon_tests.rs` 的模块文档：
 // 它守两件事 ——「tauri.conf.json 声明的图标存在且结构合法」与
