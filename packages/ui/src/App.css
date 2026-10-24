@@ -620,3 +620,88 @@ body {
   white-space: pre-wrap;
   margin: 4px 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * 批注面板（G-86 的 ③ 第一块 / WS5-04）：与效果意图面板同形态，
+ * 但刻意**不同名**（.comments 而不是复用 .effect-intents）：
+ * 两种 op 的权限与投影边界不同，样式共用会让"批注被当成效果意图"在界面上也没有边界。
+ * ------------------------------------------------------------------------- */
+.comments {
+  border-top: 1px solid var(--dl-border);
+  background: var(--dl-bg-elevated);
+  padding: 8px 12px 12px;
+  font-size: 12px;
+  max-height: 28vh;
+  overflow: auto;
+}
+
+.comments__header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.comments__header h2 {
+  font-size: 13px;
+  margin: 0;
+}
+
+/* "凭什么认为在外壳里"这一行（与效果意图面板同一条判据）。 */
+.comments__host {
+  color: var(--dl-soft-lock);
+  margin: 6px 12px 0;
+  font-size: 11px;
+}
+
+.comments__hint {
+  color: var(--dl-text-dim);
+  margin: 4px 0 8px;
+}
+
+.comments__error {
+  color: var(--dl-danger);
+  white-space: pre-wrap;
+  margin: 4px 0;
+}
+
+.comments__notice {
+  color: var(--dl-soft-lock);
+  margin: 4px 0;
+}
+
+.comments__form {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+
+.comments__form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--dl-text-dim);
+}
+
+.comments__form input {
+  background: var(--dl-bg-track);
+  border: 1px solid var(--dl-border);
+  color: var(--dl-text);
+  padding: 2px 4px;
+}
+
+.comments__list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.comments__list li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 0;
+  border-top: 1px solid var(--dl-border);
+}

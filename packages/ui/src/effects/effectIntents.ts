@@ -14,6 +14,11 @@
  */
 
 import { SHELL_COMMANDS, deliverAnchorCopyArgs, removeEffectIntentArgs, setEffectIntentArgs } from '../shell/shellContract';
+import { secondsToMicros } from '../model/format';
+
+// 时间量的换算与显示只有一处实现（第 87 轮抽到 `model/format.ts`，批注面板同样用它）。
+// 这里**再导出**是为了让既有调用点与判据不必改 import —— 但实现不在这里。
+export { formatAt, secondsToMicros } from '../model/format';
 
 /** 一条效果意图（外壳 `effect_intents` 命令的每一行）。 */
 export interface EffectIntentView {
@@ -100,23 +105,6 @@ export function createShellBridge(invoke: InvokeFn): ShellBridge {
       );
     },
   };
-}
-
-/** 秒 → 微秒（**只允许整数微秒**：非整数说明输入侧做了浮点运算，那是本仓禁止的）。 */
-export function secondsToMicros(seconds: number): number {
-  const micros = Math.round(seconds * 1_000_000);
-  if (!Number.isFinite(micros) || !Number.isSafeInteger(micros) || micros < 0) {
-    throw new Error(`秒数 ${seconds} 换算不出安全的整数微秒 —— 时间量必须是有理数`);
-  }
-  return micros;
-}
-
-/** 微秒 → 界面上给人看的时间点（`@1.250s`；不用 Intl，避免区域设置改变显示）。 */
-export function formatAt(atUs: number): string {
-  const safe = Number.isFinite(atUs) ? Math.max(0, Math.trunc(atUs)) : 0;
-  const seconds = Math.trunc(safe / 1_000_000);
-  const millis = Math.trunc(safe % 1_000_000 / 1_000);
-  return `@${seconds}.${String(millis).padStart(3, '0')}s`;
 }
 
 function asText(value: unknown, command: string): string {

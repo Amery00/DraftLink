@@ -680,6 +680,95 @@ pub fn effect_intents(state: SharedShell<'_>) -> IpcResult<String> {
     ])))
 }
 
+/// `build_set_comment_op`：构造一条"写一条批注"的 op（G-86 的 ③ / WS5-04）。
+///
+/// 与 `build_set_effect_intent_op` 同一条纪律（opId 与 LWW 时钟由外壳分配、走唯一入队漏斗
+/// ⇒ 权限矩阵照常管得住）。区别只有一条：**批注不进交付物** —— 投影器不读 `comments`，
+/// 所以它不会变成剪映草稿里的任何片段；矩阵里"批注"那一列也正因此对**五角色全开（含观众）**。
+///
+/// 空正文不在这里拦：由内核修复器**终局拒绝**（可见理由），界面与别的端走同一条校验。
+#[tauri::command]
+pub fn build_set_comment_op(
+    state: SharedShell<'_>,
+    comment_id: String,
+    text: String,
+    at_us: i64,
+    duration_us: i64,
+    clip_id: Option<String>,
+    resolved: bool,
+) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let op = shell
+        .build_comment_op(comment_id, text, at_us, duration_us, clip_id, resolved)
+        .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+/// `build_remove_comment_op`：构造一条"删掉某条批注"的 op（G-86 的 ③）。
+///
+/// 与写入同一条路（外壳分配 opId + 权限漏斗）；**没有回收区**（批注不是素材）。
+#[tauri::command]
+pub fn build_remove_comment_op(state: SharedShell<'_>, comment_id: String) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let op = shell
+        .build_remove_comment_op(comment_id)
+        .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+/// `comments`：**当前图上的批注清单**（G-86 的 ③ 的"看得见"那一半）。
+///
+/// 只读（读的是合成视图 ⇒ 刚写完就能看到）。每条带 `author`（= 最后一次写入的 actor，
+/// 作者只由 LWW 时钟表达 —— 模型里没有第二个 `author` 字段），
+/// 以及 `resolved`（待办态）。排序按 (位置, id)，由外壳**唯一**决定。
+#[tauri::command]
+pub fn comments(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    let items: Vec<crate::json::Json> = shell
+        .comments()
+        .into_iter()
+        .map(|comment| {
+            crate::json::Json::object(vec![
+                (
+                    "comment_id",
+                    crate::json::Json::str(comment.comment_id.clone()),
+                ),
+                ("text", crate::json::Json::str(comment.text.clone())),
+                (
+                    "at_us",
+                    crate::json::Json::Int(comment.at.to_micros_floor()),
+                ),
+                (
+                    "duration_us",
+                    crate::json::Json::Int(comment.duration.to_micros_floor()),
+                ),
+                (
+                    "clip_id",
+                    match &comment.clip_id {
+                        Some(clip) => crate::json::Json::str(clip.clone()),
+                        None => crate::json::Json::Null,
+                    },
+                ),
+                ("resolved", crate::json::Json::Bool(comment.resolved)),
+                (
+                    "author",
+                    match comment.author() {
+                        Some(actor) => crate::json::Json::str(actor.to_string()),
+                        None => crate::json::Json::Null,
+                    },
+                ),
+            ])
+        })
+        .collect();
+    Ok(render(&crate::json::Json::object(vec![
+        (
+            "count",
+            crate::json::Json::Int(i64::try_from(items.len()).unwrap_or(i64::MAX)),
+        ),
+        ("comments", crate::json::Json::Array(items)),
+    ])))
+}
+
 /// `export_evidence_pack_text`：取证包 JSON 文本（§5.3）。
 ///
 /// ⚠️ 这是**会话视图**（单文件 JSON），不是规范交付物。
@@ -839,6 +928,10 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::build_set_effect_intent_op,
             $crate::ipc::build_remove_effect_intent_op,
             $crate::ipc::effect_intents,
+            // G-86 的 ③ 第一块（第 87 轮）：批注的入口与"看得见"清单（CHG-2026-008 的消费者）。
+            $crate::ipc::build_set_comment_op,
+            $crate::ipc::build_remove_comment_op,
+            $crate::ipc::comments,
             // G-79（第 75 轮）：把外部锚另存一份到别处 —— 用户点得到的交付入口。
             $crate::ipc::deliver_anchor_copy,
         ]

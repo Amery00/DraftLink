@@ -35,6 +35,7 @@ import type { UiIntentSet } from './timeline/intent';
 import { layoutIssueToNotice, microsToPx } from './timeline/layout';
 import type { LayoutIssue } from './timeline/layout';
 import { EffectIntentsSection } from './shell/EffectIntentsSection';
+import { CommentsSection } from './shell/CommentsSection';
 import { AnchorDeliverySection } from './shell/AnchorDeliverySection';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
@@ -258,6 +259,13 @@ export function App(): JSX.Element {
         它的数据**只**来自外壳命令，与上面那份演示用只读状态无关。
       */}
       <EffectIntentsSection />
+
+      {/*
+        批注面板（G-86 的 ③ 第一块 / WS5-04）：与效果意图同一个形态（自带宿主探测）。
+        它写的是**不进交付物**的批注 —— 投影器不读它，所以观众也能写；
+        这条边界在界面上也写出来了（面板顶部那一句），不留给用户猜。
+      */}
+      <CommentsSection />
 
       {/*
         外部锚交付（G-79 的入口）：与上面那段同一个形态 —— 探不到外壳就显示

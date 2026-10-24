@@ -47,6 +47,21 @@ export const SHELL_COMMANDS = {
    * （默认放在工程旁边正好是零保护的那个位置），因此界面必须让用户给出它。
    */
   deliverAnchors: { command: 'deliver_anchor_copy', args: ['destDir'] },
+
+  // --- 批注（G-86 的 ③ 第一块 / WS5-04；CHG-2026-008 的消费者，第 87 轮）--------
+  /**
+   * 批注清单（外壳读**合成视图** ⇒ 刚写完就能看到）。
+   *
+   * 键名（`listComments` / `comment` / `removeComment`）与效果意图那三条刻意**不共用**：
+   * 它们的 op 种类不同（`Capability::Comment` vs `Capability::AnnotateEffectIntent`），
+   * 混用一对键会让"批注被当成效果意图"在权限层悄悄发生。
+   */
+  listComments: { command: 'comments', args: [] },
+  comment: {
+    command: 'build_set_comment_op',
+    args: ['commentId', 'text', 'atUs', 'durationUs', 'clipId', 'resolved'],
+  },
+  removeComment: { command: 'build_remove_comment_op', args: ['commentId'] },
 } as const;
 
 /** 标注一条意图时实际发出去的参数（微秒已在调用方换算好）。 */
@@ -90,4 +105,39 @@ export function removeEffectIntentArgs(intentId: string): Record<string, unknown
  */
 export function deliverAnchorCopyArgs(destDir: string): Record<string, unknown> {
   return { destDir };
+}
+
+/**
+ * 写一条批注时实际发出去的参数（判定量已在调用方换算成**整数微秒**）。
+ *
+ * 与效果意图那份同一个形态：单独一个函数，判据才能**问出实际的键**并与上表比 ——
+ * 否则表与实际发出的东西会各自漂移。
+ */
+export interface SetCommentArgsInput {
+  readonly commentId: string;
+  readonly text: string;
+  /** 位置（整数微秒）。 */
+  readonly atUs: number;
+  /** 跨度（整数微秒）；`0` = 一个时刻的批注。 */
+  readonly durationUs: number;
+  /** 可选：挂在哪条片段上（`null` = 只针对时间点）。 */
+  readonly clipId: string | null;
+  /** 待办态：`true` = 已处理。 */
+  readonly resolved: boolean;
+}
+
+export function setCommentArgs(input: SetCommentArgsInput): Record<string, unknown> {
+  return {
+    commentId: input.commentId,
+    text: input.text,
+    atUs: input.atUs,
+    durationUs: input.durationUs,
+    clipId: input.clipId,
+    resolved: input.resolved,
+  };
+}
+
+/** 删除一条批注时实际发出去的参数。 */
+export function removeCommentArgs(commentId: string): Record<string, unknown> {
+  return { commentId };
 }

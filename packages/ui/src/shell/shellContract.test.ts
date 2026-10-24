@@ -15,10 +15,13 @@ import { describe, expect, it } from 'vitest';
 import {
   SHELL_COMMANDS,
   deliverAnchorCopyArgs,
+  removeCommentArgs,
   removeEffectIntentArgs,
+  setCommentArgs,
   setEffectIntentArgs,
 } from './shellContract';
 import { createShellBridge } from '../effects/effectIntents';
+import { createCommentBridge } from '../comments/commentModel';
 
 /** 记录调用的假 `invoke`（与 `tauriHost.test.ts` 里那个同形，刻意不共用：
  * 两处的注入点不同 —— 那边注入的是宿主通道，这边注入的是桥本身）。 */
@@ -50,9 +53,26 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.deliverAnchors.args,
     ]);
     expect(SHELL_COMMANDS.list.args).toHaveLength(0);
+    // 批注那三条（第 87 轮）：参数键同一条纪律 —— 表是声明，构造函数是事实。
+    expect(
+      Object.keys(
+        setCommentArgs({
+          commentId: 'c1',
+          text: '这里再留半秒',
+          atUs: 1_250_000,
+          durationUs: 0,
+          clipId: null,
+          resolved: false,
+        }),
+      ),
+    ).toStrictEqual([...SHELL_COMMANDS.comment.args]);
+    expect(Object.keys(removeCommentArgs('c1'))).toStrictEqual([
+      ...SHELL_COMMANDS.removeComment.args,
+    ]);
+    expect(SHELL_COMMANDS.listComments.args).toHaveLength(0);
   });
 
-  it('四条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
+  it('七条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
     const { calls, invoke } = recordingInvoke();
     const bridge = createShellBridge(invoke);
     await bridge.list();
@@ -66,14 +86,29 @@ describe('SHELL_COMMANDS', () => {
     });
     await bridge.remove('i1');
     await bridge.deliverAnchors('E:\\交付');
+    // 批注走的是**另一个桥**（两种 op 的权限与投影边界不同，刻意不合成一个接口）。
+    const commentBridge = createCommentBridge(invoke);
+    await commentBridge.listComments();
+    await commentBridge.comment({
+      commentId: 'c1',
+      text: '这里再留半秒',
+      atUs: 0,
+      durationUs: 0,
+      clipId: null,
+      resolved: false,
+    });
+    await commentBridge.removeComment('c1');
     expect(calls.map((call) => call.command)).toStrictEqual([
       SHELL_COMMANDS.list.command,
       SHELL_COMMANDS.annotate.command,
       SHELL_COMMANDS.remove.command,
       SHELL_COMMANDS.deliverAnchors.command,
+      SHELL_COMMANDS.listComments.command,
+      SHELL_COMMANDS.comment.command,
+      SHELL_COMMANDS.removeComment.command,
     ]);
     // 而且发出去的键就是表里写的那个（`destDir`，不是 `dest_dir`）。
-    expect(calls.at(-1)?.args).toStrictEqual(deliverAnchorCopyArgs('E:\\交付'));
+    expect(calls.at(3)?.args).toStrictEqual(deliverAnchorCopyArgs('E:\\交付'));
   });
 
   it('键名必须是 camelCase（Tauri v2 只认形参名的 lowerCamelCase：`at_us` 会被拒）', () => {
@@ -82,6 +117,9 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.annotate.args,
       ...SHELL_COMMANDS.remove.args,
       ...SHELL_COMMANDS.deliverAnchors.args,
+      ...SHELL_COMMANDS.listComments.args,
+      ...SHELL_COMMANDS.comment.args,
+      ...SHELL_COMMANDS.removeComment.args,
     ];
     for (const key of allKeys) {
       expect(key, `参数键 \`${key}\` 含下划线 —— Tauri 只认 camelCase`).not.toContain('_');
@@ -94,6 +132,9 @@ describe('SHELL_COMMANDS', () => {
       SHELL_COMMANDS.annotate.command,
       SHELL_COMMANDS.remove.command,
       SHELL_COMMANDS.deliverAnchors.command,
+      SHELL_COMMANDS.listComments.command,
+      SHELL_COMMANDS.comment.command,
+      SHELL_COMMANDS.removeComment.command,
     ];
     for (const name of names) {
       expect(name.length).toBeGreaterThan(0);

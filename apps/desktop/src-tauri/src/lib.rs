@@ -741,6 +741,76 @@ impl ShellState {
         ordered.into_iter().map(EffectIntentView::of).collect()
     }
 
+    // -----------------------------------------------------------------------
+    // 批注的入口与"看得见"清单（G-86 的 ③ 第一块 / WS5-04；CHG-2026-008）
+    // -----------------------------------------------------------------------
+
+    /// **构造一条"写一条批注"的 op**（W5-04 的载体在前端的第一跳）。
+    ///
+    /// # 与效果意图同一条路，但边界是"不进交付物"
+    ///
+    /// `comment_id` 由界面生成（它是这条批注的名字，不参与定序）；`last_write` 由外壳分配
+    /// —— LWW 的时钟属于持有内核状态的那一端。构造仍然走 [`Self::build_local`]
+    /// ⇒ **权限矩阵照常管得住**：`adjudicate` 把 `SetComment` 归到 `Capability::Comment`，
+    /// 矩阵里那一列**五角色全开（含观众）** —— 理由不是"观众也是人"，而是
+    /// **批注不会被投影进剪映草稿**（投影器不读 `Timeline.comments`，有逐字节判据）。
+    ///
+    /// `resolved = true` 表示"这条意见已处理"；更新（改正文 / 改待办态）用**同一个 id**
+    /// 再写一次即可 —— 写与删按逻辑时钟 LWW 决胜，不需要第二套更新命令。
+    ///
+    /// **空正文不在这里拦**：它由内核的修复器 **终局拒绝**（可见理由），
+    /// 这样"界面提交了空批注"与"别的端收到一条空批注"走的是**同一条**校验。
+    pub fn build_comment_op(
+        &mut self,
+        comment_id: impl Into<String>,
+        text: impl Into<String>,
+        at_us: i64,
+        duration_us: i64,
+        clip_id: Option<String>,
+        resolved: bool,
+    ) -> Result<Op, ShellError> {
+        let clock = self.session.next_op_id().clock;
+        let comment = draftlink_model::Comment {
+            comment_id: comment_id.into(),
+            text: text.into(),
+            at: draftlink_model::Rational::micros(at_us),
+            duration: draftlink_model::Rational::micros(duration_us),
+            clip_id,
+            resolved,
+            last_write: Some(clock),
+        };
+        self.build_local(Operation::SetComment(Box::new(
+            draftlink_model::SetCommentOp { comment },
+        )))
+    }
+
+    /// **构造一条"删掉某条批注"的 op**。同一条路：外壳分配 opId + 权限漏斗。
+    pub fn build_remove_comment_op(
+        &mut self,
+        comment_id: impl Into<String>,
+    ) -> Result<Op, ShellError> {
+        self.build_local(Operation::RemoveComment(draftlink_model::RemoveCommentOp {
+            comment_id: comment_id.into(),
+        }))
+    }
+
+    /// **当前图上的批注清单**（WS5-04 的"看得见"那一半）。
+    ///
+    /// 读**合成视图**（已确认 + 未确认意图）：刚写完一条就应当在清单里看到它。
+    /// 排序按 `(位置, id)`，且**只在这里**决定 —— "第几条"是用户在清单与时间线之间
+    /// 建立对应关系的方式，两处各排一遍必然漂移。
+    #[must_use]
+    pub fn comments(&self) -> Vec<draftlink_model::Comment> {
+        let timeline = self.store().timeline;
+        let mut ordered: Vec<draftlink_model::Comment> =
+            timeline.comments.values().cloned().collect();
+        ordered.sort_by(|a, b| {
+            a.at.cmp(&b.at)
+                .then_with(|| a.comment_id.cmp(&b.comment_id))
+        });
+        ordered
+    }
+
     // --- 协同（全部转发给会话，外壳不加语义）----------------------------
 
     /// 接入一个房间：拉回本端缺失的 op。
@@ -1978,6 +2048,120 @@ mod tests {
                 }
                 (false, Ok(_)) => unreachable!("{} 不该能标注", role.label_zh()),
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 批注的入口与"看得见"清单（G-86 的 ③ 第一块 / WS5-04）
+    // -----------------------------------------------------------------------
+
+    /// 写一条批注 → 合成视图里立刻看得见（作者来自 LWW 时钟）→ 更新待办态 → 删除。
+    ///
+    /// 这一轮**没有**新开一条"应用 op"的路：`build_comment_op` 与效果意图一样走
+    /// `build_local`（= 唯一入队漏斗 + 分配 opId 与 last_write 时钟），
+    /// 于是"构造"与"看得见"之间不需要第二套状态。
+    #[test]
+    fn writing_a_comment_round_trips_and_shows_author_and_state() {
+        let mut state = ShellState::new("alice");
+        state
+            .build_comment_op(
+                "c-1",
+                "这里再留半秒，客户说的",
+                1_250_000,
+                0,
+                Some("clip-7".to_string()),
+                false,
+            )
+            .unwrap_or_else(|e| unreachable!("合法批注必须能构造：{e}"));
+
+        let listed = state.comments();
+        assert_eq!(listed.len(), 1, "刚写完就应当在清单里看得见");
+        let first = listed
+            .first()
+            .cloned()
+            .unwrap_or_else(|| unreachable!("上面刚断言过有一条"));
+        assert_eq!(first.comment_id, "c-1");
+        assert_eq!(first.text, "这里再留半秒，客户说的");
+        assert_eq!(first.at.to_micros_floor(), 1_250_000);
+        assert_eq!(first.duration.to_micros_floor(), 0, "跨度 0 = 一个时刻");
+        assert_eq!(first.clip_id.as_deref(), Some("clip-7"));
+        // **作者只由 LWW 时钟表达**（模型里没有第二个 author 字段）。
+        assert_eq!(first.author(), Some("alice"));
+        assert!(!first.resolved, "刚写下的意见是「待处理」");
+
+        // 更新（同一个 id 再写一次）：待办态翻过去，条数不变。
+        state
+            .build_comment_op(
+                "c-1",
+                "这里再留半秒，客户说的",
+                1_250_000,
+                0,
+                Some("clip-7".to_string()),
+                true,
+            )
+            .unwrap_or_else(|e| unreachable!("更新必须能构造：{e}"));
+        let listed = state.comments();
+        assert_eq!(listed.len(), 1, "更新不是新增");
+        assert!(
+            listed.first().is_some_and(|comment| comment.resolved),
+            "更新之后应当显示「已处理」"
+        );
+
+        // 删除：同一个入口，没有回收区。
+        state
+            .build_remove_comment_op("c-1")
+            .unwrap_or_else(|e| unreachable!("删除必须能构造：{e}"));
+        assert!(state.comments().is_empty(), "删掉之后清单里不该还有它");
+    }
+
+    /// 清单顺序：先按位置、再按 id（"第几条"的唯一决定处）。
+    #[test]
+    fn the_comment_listing_is_ordered_by_position_then_id() {
+        let mut state = ShellState::new("alice");
+        // 故意乱序：b（早）、c（晚）、a（早但 id 更小）。
+        for (id, at_us) in [("b", 1_000_000), ("c", 5_000_000), ("a", 1_000_000)] {
+            state
+                .build_comment_op(id, "同一句话", at_us, 0, None, false)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let ids: Vec<String> = state
+            .comments()
+            .into_iter()
+            .map(|comment| comment.comment_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "同一位置的两条按 id 定序（引擎侧的 .dlproj 也按这个顺序）"
+        );
+    }
+
+    /// **矩阵里"批注"那一列对五角色全开 —— 包括观众**（CHG-2026-008）。
+    ///
+    /// 这条是"批注不进交付物"的产品结论在**外壳入口**上的判据：
+    /// 观众能写批注（不会改变客户看到的片子），但同一位观众仍不能改结构
+    /// （那一条在 `crates/sync` 的漏斗判据里）。
+    #[test]
+    fn every_role_may_write_a_comment_including_the_viewer() {
+        for role in draftlink_sync::GovernanceRole::ALL {
+            let mut state = ShellState::new("alice");
+            state
+                .session_mut()
+                .set_access(draftlink_sync::governance::Access::for_role(role));
+            let built = state.build_comment_op("c-x", "这句是批注", 0, 0, None, false);
+            match built {
+                Ok(_) => {}
+                Err(e) => unreachable!(
+                    "{} 应当能批注（矩阵里批注那一列五角色全开），却被拒：{e}",
+                    role.label_zh()
+                ),
+            }
+            assert_eq!(
+                state.comments().len(),
+                1,
+                "{} 写下的批注必须立刻在清单里",
+                role.label_zh()
+            );
         }
     }
 

@@ -21,6 +21,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { createShellBridge } from '../effects/effectIntents';
 import type { InvokeFn, ShellBridge } from '../effects/effectIntents';
+import { createCommentBridge } from '../comments/commentModel';
+import type { CommentBridge } from '../comments/commentModel';
 
 /**
  * 探测宿主所需的最小接口面。
@@ -71,6 +73,27 @@ export function openShellBridge(scope: unknown = currentScope()): BridgeOpening 
     return { ok: false, reason: probe.why };
   }
   return { ok: true, why: probe.why, bridge: createShellBridge(guardedInvoke) };
+}
+
+/**
+ * 批注桥的打开结果（G-86 的 ③ 第一块 / WS5-04）。
+ *
+ * 为什么与 [`BridgeOpening`] 分成两个类型而不是把批注塞进同一个 `ShellBridge`：
+ * 效果意图与批注是**两种 op**（权限与投影边界都不同），合成一个桥会让"批注被当成效果意图"
+ * 在某一层悄悄发生；分开之后，两个面板各自的依赖面也就是各自那三条命令。
+ * 探测逻辑仍然是**同一份** [`probeHost`]（"能不能调外壳"只有一个判据）。
+ */
+export type CommentBridgeOpening =
+  | { readonly ok: true; readonly why: string; readonly bridge: CommentBridge }
+  | { readonly ok: false; readonly reason: string };
+
+/** 打开批注桥（探测规则与 [`openShellBridge`] 同一份；`scope` 供判据注入假对象）。 */
+export function openCommentBridge(scope: unknown = currentScope()): CommentBridgeOpening {
+  const probe = probeHost(scope);
+  if (probe.kind !== 'shell') {
+    return { ok: false, reason: probe.why };
+  }
+  return { ok: true, why: probe.why, bridge: createCommentBridge(guardedInvoke) };
 }
 
 /**

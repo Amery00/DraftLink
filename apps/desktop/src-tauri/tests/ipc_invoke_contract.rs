@@ -308,3 +308,140 @@ fn the_anchor_delivery_command_takes_the_key_the_front_end_sends() {
         "拒绝理由必须是那句可照做的中文（而不是 Command … not found）：{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 批注（G-86 的 ③ 第一块 / WS5-04；CHG-2026-008 的消费者）
+// ---------------------------------------------------------------------------
+
+/// **前端实际发的那一份 payload**（与 `shellContract.ts` 的 `setCommentArgs` 逐键一致）。
+///
+/// 与效果意图那份一样写成字面量：它就是"前端会发什么"的**声明**，
+/// 两端键名的一致性由 `scripts/check-ui-shell-contract.mjs` 判。
+fn comment_payload() -> serde_json::Value {
+    serde_json::json!({
+        "commentId": "c-1",
+        "text": "这里再留半秒",
+        "atUs": 1_250_000,
+        "durationUs": 0,
+        "clipId": "clip-7",
+        "resolved": false,
+    })
+}
+
+#[test]
+fn the_comment_payload_reaches_the_real_handler_and_lists_the_fields_the_front_end_demands() {
+    let app = shell_app();
+    let window = webview(&app);
+    let op_text = invoke_text(&window, "build_set_comment_op", comment_payload())
+        .expect("前端那份 payload 必须被真实处理器接受");
+    assert!(
+        op_text.contains("c-1") && op_text.contains("这里再留半秒"),
+        "op 文本里必须带批注 id 与正文：{op_text}"
+    );
+
+    let listing =
+        invoke_text(&window, "comments", serde_json::json!({})).expect("清单命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&listing).expect("清单必须是 JSON");
+    let items = parsed
+        .get("comments")
+        .and_then(|value| value.as_array())
+        .expect("清单必须有 comments 数组");
+    assert_eq!(items.len(), 1, "刚写完就应当在清单里看得见：{listing}");
+    let first = items.first().expect("上面刚断言过有一条");
+    // `packages/ui/src/comments/commentModel.ts` 的解析器**要求**这 7 个字段全在。
+    for key in [
+        "comment_id",
+        "text",
+        "at_us",
+        "duration_us",
+        "clip_id",
+        "resolved",
+        "author",
+    ] {
+        assert!(
+            first.get(key).is_some(),
+            "清单每条必须有 `{key}`（前端解析器缺它就报错）：{listing}"
+        );
+    }
+    assert_eq!(
+        first.get("comment_id").and_then(|v| v.as_str()),
+        Some("c-1")
+    );
+    assert_eq!(
+        first.get("text").and_then(|v| v.as_str()),
+        Some("这里再留半秒")
+    );
+    assert_eq!(first.get("at_us").and_then(|v| v.as_i64()), Some(1_250_000));
+    assert_eq!(first.get("duration_us").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(
+        first.get("clip_id").and_then(|v| v.as_str()),
+        Some("clip-7")
+    );
+    assert_eq!(first.get("resolved").and_then(|v| v.as_bool()), Some(false));
+    // 作者 = 最后一次写入的 actor（模型里没有第二个 author 字段）。
+    assert_eq!(
+        first.get("author").and_then(|v| v.as_str()),
+        Some("local-actor")
+    );
+    assert_eq!(parsed.get("count").and_then(|v| v.as_i64()), Some(1));
+}
+
+/// `Option<String>` 的参数**可以整条省略**（前端传 `null` 也行）—— 两条都验一次。
+#[test]
+fn the_comment_optional_clip_id_may_be_null_or_absent() {
+    let app = shell_app();
+    let window = webview(&app);
+    let mut without_clip = comment_payload();
+    without_clip
+        .as_object_mut()
+        .expect("payload 是对象")
+        .remove("clipId");
+    invoke_text(&window, "build_set_comment_op", without_clip)
+        .expect("省略 clipId 也必须被接受（Option 可以缺省）");
+
+    let mut null_clip = comment_payload();
+    null_clip
+        .as_object_mut()
+        .expect("payload 是对象")
+        .insert("clipId".to_string(), serde_json::Value::Null);
+    invoke_text(&window, "build_set_comment_op", null_clip).expect("clipId 传 null 也必须被接受");
+}
+
+#[test]
+fn the_remove_comment_command_takes_the_id_the_front_end_sends() {
+    let app = shell_app();
+    let window = webview(&app);
+    invoke_text(
+        &window,
+        "build_remove_comment_op",
+        serde_json::json!({ "commentId": "c-1" }),
+    )
+    .expect("删除命令必须接受前端的 commentId");
+}
+
+/// **键名必须是 camelCase** —— 与效果意图那条同一条规则，钉在批注上再验一次。
+#[test]
+fn snake_case_comment_keys_are_rejected_with_the_reason_that_proves_the_rule() {
+    let app = shell_app();
+    let window = webview(&app);
+    let error = invoke_text(
+        &window,
+        "build_set_comment_op",
+        serde_json::json!({
+            "comment_id": "c-1",
+            "text": "x",
+            "at_us": 0,
+            "duration_us": 0,
+            "resolved": false,
+        }),
+    )
+    .expect_err("snake_case 的键必须被拒（Tauri v2 默认 camelCase）");
+    assert_eq!(
+        error,
+        serde_json::json!(
+            "invalid args `commentId` for command `build_set_comment_op`: \
+             command build_set_comment_op missing required key commentId"
+        ),
+        "拒绝理由要原样钉住（它是「键写错了」这件事唯一的可见证据）"
+    );
+}
