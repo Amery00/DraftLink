@@ -317,6 +317,33 @@ pub fn op_to_json(op: &Op) -> Json {
             "remove_effect_intent",
             Json::object(vec![("intent_id", Json::str(remove.intent_id.clone()))]),
         ),
+        // 批注（CHG-2026-008）：与 `crates/sync/src/op_json.rs` 逐字段同形状
+        // （`.dlproj` 与取证包复用同一个解析器）。
+        Operation::SetComment(set) => (
+            "set_comment",
+            Json::object(vec![
+                ("comment_id", Json::str(set.comment.comment_id.clone())),
+                ("text", Json::str(set.comment.text.clone())),
+                ("at", rational_json(set.comment.at)),
+                ("duration", rational_json(set.comment.duration)),
+                (
+                    "clip_id",
+                    Json::str(set.comment.clip_id.clone().unwrap_or_default()),
+                ),
+                ("resolved", Json::Bool(set.comment.resolved)),
+                (
+                    "last_write",
+                    match &set.comment.last_write {
+                        Some(clock) => clock_json(clock),
+                        None => Json::Null,
+                    },
+                ),
+            ]),
+        ),
+        Operation::RemoveComment(remove) => (
+            "remove_comment",
+            Json::object(vec![("comment_id", Json::str(remove.comment_id.clone()))]),
+        ),
         Operation::Undo(undo) => (
             "undo",
             Json::object(vec![

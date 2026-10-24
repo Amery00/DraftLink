@@ -36,8 +36,8 @@ pub use apply::{
 };
 pub use operations::{
     add_time, clock_of, envelope, is_from, DeleteClipOp, InsertClipOp, Intent, IntentState,
-    MoveClipOp, Op, Operation, RemoveEffectIntentOp, SetEffectIntentOp, SetPropertyOp, SetTrackOp,
-    TrimClipOp, UndoOp,
+    MoveClipOp, Op, Operation, RemoveCommentOp, RemoveEffectIntentOp, SetCommentOp,
+    SetEffectIntentOp, SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
 };
 pub use playback::{
     frame_duration, frame_time, FollowStats, FrameDelta, FrameLayer, FramePlan, LayerId,
@@ -50,7 +50,7 @@ pub use timeline::{
     REPAIRS_HISTORY_CAP,
 };
 pub use types::{
-    logical_ticks_from_millis, Anchor, AnnotatedAnchor, Clip, DeletePolicy, DerivedSpan,
+    logical_ticks_from_millis, Anchor, AnnotatedAnchor, Clip, Comment, DeletePolicy, DerivedSpan,
     EffectIntent, PropertyOverride, PropertyValue, ResolutionVia, Tombstone, Track, TrackKind,
 };
 

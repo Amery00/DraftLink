@@ -33,9 +33,10 @@
 //! 未知 `kind` **必须报错**，不许跳过：跳过一条读不懂的 op 等于默默接受一份有洞的历史。
 
 use draftlink_model::{
-    Anchor, Clip, DeleteClipOp, DeletePolicy, EffectIntent, InsertClipOp, LogicalClock, MoveClipOp,
-    Op, OpId, Operation, PropertyValue, Rational, RemoveEffectIntentOp, SetEffectIntentOp,
-    SetPropertyOp, SetTrackOp, Timeline, Track, TrackKind, TrimClipOp, UndoOp,
+    Anchor, Clip, Comment, DeleteClipOp, DeletePolicy, EffectIntent, InsertClipOp, LogicalClock,
+    MoveClipOp, Op, OpId, Operation, PropertyValue, Rational, RemoveCommentOp,
+    RemoveEffectIntentOp, SetCommentOp, SetEffectIntentOp, SetPropertyOp, SetTrackOp, Timeline,
+    Track, TrackKind, TrimClipOp, UndoOp,
 };
 
 use crate::error::{SyncError, SyncResult};
@@ -208,6 +209,31 @@ pub fn op_to_json(op: &Op) -> Json {
         Operation::RemoveEffectIntent(remove) => (
             "remove_effect_intent",
             Json::object(vec![("intent_id", Json::str(remove.intent_id.clone()))]),
+        ),
+        Operation::SetComment(set) => (
+            "set_comment",
+            Json::object(vec![
+                ("comment_id", Json::str(set.comment.comment_id.clone())),
+                ("text", Json::str(set.comment.text.clone())),
+                ("at", rational_json(set.comment.at)),
+                ("duration", rational_json(set.comment.duration)),
+                (
+                    "clip_id",
+                    Json::str(set.comment.clip_id.clone().unwrap_or_default()),
+                ),
+                ("resolved", Json::Bool(set.comment.resolved)),
+                (
+                    "last_write",
+                    match &set.comment.last_write {
+                        Some(clock) => clock_json(clock),
+                        None => Json::Null,
+                    },
+                ),
+            ]),
+        ),
+        Operation::RemoveComment(remove) => (
+            "remove_comment",
+            Json::object(vec![("comment_id", Json::str(remove.comment_id.clone()))]),
         ),
         Operation::Undo(undo) => (
             "undo",
@@ -499,6 +525,45 @@ pub fn op_from_json(value: &Json) -> SyncResult<Op> {
         })),
         "remove_effect_intent" => Operation::RemoveEffectIntent(RemoveEffectIntentOp {
             intent_id: need_str(payload, "intent_id", &ctx)?,
+        }),
+        // CHG-2026-008：批注。与效果意图同一套形状（位置/跨度/LWW 时钟/可选挂靠）。
+        "set_comment" => Operation::SetComment(Box::new(SetCommentOp {
+            comment: Comment {
+                comment_id: need_str(payload, "comment_id", &ctx)?,
+                text: {
+                    let text = need_str(payload, "text", &ctx)?;
+                    if text.trim().is_empty() {
+                        return Err(malformed(format!(
+                            "{ctx}.text 不能为空（一条没有内容的批注不是批注）"
+                        )));
+                    }
+                    text
+                },
+                at: rational_of(
+                    payload
+                        .get("at")
+                        .ok_or_else(|| malformed(format!("{ctx} 缺少 at")))?,
+                    &format!("{ctx}.at"),
+                )?,
+                duration: rational_of(
+                    payload
+                        .get("duration")
+                        .ok_or_else(|| malformed(format!("{ctx} 缺少 duration")))?,
+                    &format!("{ctx}.duration"),
+                )?,
+                clip_id: optional_id(payload, "clip_id"),
+                resolved: payload
+                    .get("resolved")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                last_write: match payload.get("last_write") {
+                    None | Some(Json::Null) => None,
+                    Some(value) => Some(clock_of(value, &format!("{ctx}.last_write"))?),
+                },
+            },
+        })),
+        "remove_comment" => Operation::RemoveComment(RemoveCommentOp {
+            comment_id: need_str(payload, "comment_id", &ctx)?,
         }),
         "undo" => Operation::Undo(UndoOp {
             actor: need_str(payload, "actor", &ctx)?,

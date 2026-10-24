@@ -373,3 +373,71 @@ impl EffectIntent {
         self.duration.num() >= 0 && self.at.num() >= 0
     }
 }
+
+/// **批注**（CHG-2026-008 / WS5-04 的载体）：人对时间线上某处说的一句话。
+///
+/// # 与 [`EffectIntent`] 的区别：批注**不进交付物**
+///
+/// 效果意图会被投影成占位片段（它是给效果师的**工作说明**，进草稿）；
+/// 批注只存在于协同状态与 `.dlproj` 里 —— 投影器**不读**这一列，
+/// 因此它不可能变成剪映草稿里的内容。这条区别有判据盯着（同一时间线加不加批注，
+/// 投影结果**逐字节相同**），不是一句注释。
+///
+/// # 为什么没有 `author` 字段
+///
+/// 作者由 `last_write.actor` 表达：每一次写入与更新都带逻辑时钟，而时钟里就有 actor。
+/// 再加一个 `author` 字段就是**两处真相** —— 两者一旦漂移，界面上就会出现
+/// "这句话是最新的，但署名是旧作者"这种无从解释的状态。
+///
+/// # 为什么 `text` 不在这里定长度上限
+///
+/// 上限属于**部署策略**（服务端帧大小、界面排版），不属于模型语义 —— 在这里拍一个数字，
+/// 换一个部署就得改协议。超大载荷由服务端的帧上限挡住并**显式报错**；内核这边只拒绝
+/// **空正文**（一条没有内容的批注不是批注）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comment {
+    /// 批注 id（客户端生成，全局唯一）。
+    pub comment_id: String,
+    /// 正文（**空正文非法**：内核终局拒绝，不创建一条空批注）。
+    pub text: String,
+    /// 位置（时间线坐标）。
+    pub at: Rational,
+    /// 跨度；`ZERO` = 一个"时刻"的批注。
+    pub duration: Rational,
+    /// 可选：挂在哪条片段上（空 = 只针对时间点）。
+    ///
+    /// **不校验片段是否存在**：批注与片段是两条独立的 LWW 元素集合，并发时
+    /// "批注先到、片段后到"是完全正常的形态；反过来，为一条**还没到达**的片段
+    /// 拒绝批注会让结果取决于到达顺序 —— 那正是协同语义最忌的形状。
+    pub clip_id: Option<String>,
+    /// 待办态：`true` = 已处理。与正文走同一套 LWW（一次写入要么全生效，要么不生效）。
+    pub resolved: bool,
+    /// 最后一次写入的时钟（LWW 决胜依据，与属性覆盖同一条规则）。
+    pub last_write: Option<LogicalClock>,
+}
+
+impl Comment {
+    /// 结束点（`at + duration`）；溢出或非法时长时返回 `None`。
+    #[must_use]
+    pub fn end(&self) -> Option<Rational> {
+        self.at.checked_add(self.duration)
+    }
+
+    /// 是不是"一个时刻"（跨度为零）。
+    #[must_use]
+    pub fn is_moment(&self) -> bool {
+        self.duration == Rational::ZERO
+    }
+
+    /// 时间量是不是合法的（非负）。
+    #[must_use]
+    pub fn has_valid_span(&self) -> bool {
+        self.duration.num() >= 0 && self.at.num() >= 0
+    }
+
+    /// 最后一次写入的 actor（= 作者；见类型文档"为什么没有 author 字段"）。
+    #[must_use]
+    pub fn author(&self) -> Option<&str> {
+        self.last_write.as_ref().map(|clock| clock.actor.as_str())
+    }
+}

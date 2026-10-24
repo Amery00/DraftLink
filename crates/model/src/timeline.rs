@@ -135,6 +135,21 @@ pub struct Timeline {
     /// 值 = 删除那一次的时钟（同一条 id 取最大者）。
     #[serde(default)]
     pub effect_intent_tombstones: BTreeMap<String, LogicalClock>,
+    /// **批注**（WS5-04 / CHG-2026-008）：`comment_id` → 批注。
+    ///
+    /// 它同样是**协同状态的一部分**（因此在指纹里、也进 `.dlproj`）：丢掉一条批注，
+    /// 别人就永远看不到那条意见。但它与效果意图有一处**刻意的不同**：
+    /// **不参与投影** —— 投影器不读这一列，批注永远不会出现在交付出去的剪映草稿里。
+    /// 那条边界有判据盯着（见 `crates/jianying` 的"批注不进交付物"判据）。
+    #[serde(default)]
+    pub comments: BTreeMap<String, crate::types::Comment>,
+    /// **已删除批注的"删除时钟"**（墓碑，CHG-2026-008）。
+    ///
+    /// 理由与 [`Timeline::effect_intent_tombstones`] 逐字相同：删除也是写入，
+    /// 与写入按逻辑时钟全序决胜；没有墓碑时"删一条还没写到的批注"会变成顺序相关的操作
+    /// （同一条 `Set` + `Remove` 在正序/交错序下收敛到不同状态）。
+    #[serde(default)]
+    pub comment_tombstones: BTreeMap<String, LogicalClock>,
     /// 派生引擎版本，每次结构变化自增。
     pub derivation_revision: u64,
     /// 本副本当前**观测到的最大 lamport**。
@@ -173,6 +188,8 @@ impl Timeline {
             placement_intents: BTreeMap::new(),
             effect_intents: BTreeMap::new(),
             effect_intent_tombstones: BTreeMap::new(),
+            comments: BTreeMap::new(),
+            comment_tombstones: BTreeMap::new(),
             derivation_revision: 0,
             observed_lamport: 0,
         }
@@ -491,6 +508,31 @@ impl Timeline {
         for (intent_id, removed_at) in &self.effect_intent_tombstones {
             s.push_str(&format!(
                 "X|{intent_id}|{}.{}.{}\n",
+                removed_at.lamport, removed_at.actor, removed_at.seq
+            ));
+        }
+        // **批注也在指纹里**（CHG-2026-008）：它同样是协同状态 —— 两端"批注不同"
+        // 却判为收敛，会让下一次导出/评审少看到一条意见。正文、位置、挂靠与待办态
+        // 全部进指纹：任何一项被改写都必须被看见。
+        for (comment_id, comment) in &self.comments {
+            s.push_str(&format!(
+                "A|{comment_id}|{}|{}|{:?}|{:?}|{}|{}\n",
+                comment.text,
+                if comment.resolved { "resolved" } else { "open" },
+                comment.at,
+                comment.duration,
+                comment.clip_id.as_deref().unwrap_or(""),
+                comment
+                    .last_write
+                    .as_ref()
+                    .map(|c| format!("{}.{}.{}", c.lamport, c.actor, c.seq))
+                    .unwrap_or_default()
+            ));
+        }
+        // 批注墓碑同样进指纹（"删过"与"没存在过"在遇到更旧写入时结果不同）。
+        for (comment_id, removed_at) in &self.comment_tombstones {
+            s.push_str(&format!(
+                "AX|{comment_id}|{}.{}.{}\n",
                 removed_at.lamport, removed_at.actor, removed_at.seq
             ));
         }

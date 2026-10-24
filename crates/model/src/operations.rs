@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::time::{LogicalClock, OpId, Rational};
-use crate::types::{Anchor, Clip, DeletePolicy, EffectIntent, PropertyValue, Track};
+use crate::types::{Anchor, Clip, Comment, DeletePolicy, EffectIntent, PropertyValue, Track};
 
 /// 移动片段（纵切骨架要打通的第一个闭环）。
 ///
@@ -101,6 +101,27 @@ pub struct RemoveEffectIntentOp {
     pub intent_id: String,
 }
 
+/// 批注：写入或更新一条（CHG-2026-008，协议 0.7.0）。
+///
+/// 按 `comment.comment_id` 幂等覆盖；并发写同一条时按 `last_write`（LWW）决胜 ——
+/// 与属性覆盖、效果意图**同一条规则**，不另立一套。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SetCommentOp {
+    /// 批注本体。
+    pub comment: Comment,
+}
+
+/// 删除一条批注（CHG-2026-008，协议 0.7.0）。
+///
+/// **没有回收区**（与 [`DeleteClipOp`] 相反）：批注不是素材，删除是"这句话不需要了"，
+/// 不存在"并发插入还要锚定到它"的问题。语义与效果意图的删除**逐条相同**：
+/// LWW 元素集合 + 墓碑（删一条还没写到的批注必须留下痕迹，否则结果取决于到达顺序）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoveCommentOp {
+    /// 目标批注 id。
+    pub comment_id: String,
+}
+
 /// 撤销 / 重做。**按人独立**（WS1-05）：逆操作栈只影响本人的操作。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UndoOp {
@@ -141,6 +162,10 @@ pub enum Operation {
     SetEffectIntent(Box<SetEffectIntentOp>),
     /// 效果意图：删除（CHG-2026-006）。
     RemoveEffectIntent(RemoveEffectIntentOp),
+    /// 批注：写入 / 更新（CHG-2026-008）。
+    SetComment(Box<SetCommentOp>),
+    /// 批注：删除（CHG-2026-008）。
+    RemoveComment(RemoveCommentOp),
     /// 撤销 / 重做。
     Undo(UndoOp),
 }
@@ -190,6 +215,8 @@ impl Op {
             Operation::SetTrack(_) => "set_track",
             Operation::SetEffectIntent(_) => "set_effect_intent",
             Operation::RemoveEffectIntent(_) => "remove_effect_intent",
+            Operation::SetComment(_) => "set_comment",
+            Operation::RemoveComment(_) => "remove_comment",
             Operation::Undo(_) => "undo",
         }
     }

@@ -1193,3 +1193,96 @@ fn effect_intent_ops_round_trip_byte_for_byte_and_keep_unknown_kinds() {
     };
     assert!(err.to_string().contains("at"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// 批注（CHG-2026-008，协议 0.7.0）
+// ---------------------------------------------------------------------------
+
+/// 两种批注 op **字节级往返逐字段保真**（含除不尽的时长与"挂靠片段"）。
+///
+/// 这条判据守的是"批注意见不能在路上被改写"：批注是**人写的话**，
+/// 换个字、丢个 `resolved` 位，用户看到的就是别人没说过的话。
+#[test]
+fn comment_ops_round_trip_byte_for_byte() {
+    let comment = draftlink_model::Comment {
+        comment_id: "c-1".to_string(),
+        // 中文 + 标点：UTF-8 多字节必须在 bytes 上原样往返。
+        text: "这一段留白太长了吧？剪掉 0.3 秒。".to_string(),
+        at: draftlink_model::Rational::micros(1_234_567),
+        // 除不尽的一帧（60fps = 50000/3 微秒）。
+        duration: draftlink_model::Rational::new(50_000, 3)
+            .unwrap_or_else(|| unreachable!("50000/3 是合法有理数")),
+        clip_id: Some("clip-7".to_string()),
+        resolved: true,
+        last_write: Some(draftlink_model::LogicalClock::new(9, "carol", 2)),
+    };
+    let set = draftlink_model::Operation::SetComment(Box::new(draftlink_model::SetCommentOp {
+        comment: comment.clone(),
+    }));
+    let bytes = encode(&op_to_wire(&draftlink_model::envelope(
+        draftlink_model::OpId::new(draftlink_model::LogicalClock::new(9, "carol", 2)),
+        "room-1",
+        "0.1.0",
+        set,
+    )));
+    let decoded: v1::Op = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    let back = op_from_wire(&decoded).unwrap_or_else(|e| unreachable!("{e}"));
+    match &back.kind {
+        draftlink_model::Operation::SetComment(payload) => {
+            assert_eq!(payload.comment.comment_id, comment.comment_id);
+            assert_eq!(payload.comment.text, comment.text, "正文必须逐字保真");
+            assert_eq!(payload.comment.at, comment.at);
+            assert_eq!(
+                payload.comment.duration, comment.duration,
+                "除不尽的一帧必须精确"
+            );
+            assert_eq!(payload.comment.clip_id, comment.clip_id);
+            assert!(payload.comment.resolved, "待办态必须原样过线");
+            assert_eq!(payload.comment.last_write, comment.last_write);
+        }
+        other => unreachable!("必须是 SetComment，实际 {other:?}"),
+    }
+
+    // 删除：同样往返保真。
+    let remove = draftlink_model::Operation::RemoveComment(draftlink_model::RemoveCommentOp {
+        comment_id: "c-1".to_string(),
+    });
+    let bytes = encode(&op_to_wire(&draftlink_model::envelope(
+        draftlink_model::OpId::new(draftlink_model::LogicalClock::new(10, "carol", 3)),
+        "room-1",
+        "0.1.0",
+        remove,
+    )));
+    let decoded: v1::Op = decode(&bytes).unwrap_or_else(|e| unreachable!("{e}"));
+    match op_from_wire(&decoded)
+        .unwrap_or_else(|e| unreachable!("{e}"))
+        .kind
+    {
+        draftlink_model::Operation::RemoveComment(payload) => {
+            assert_eq!(payload.comment_id, "c-1");
+        }
+        other => unreachable!("必须是 RemoveComment，实际 {other:?}"),
+    }
+
+    // JSON 落盘形态（`.dlproj` / IPC 用的那一条路）也必须往返保真。
+    let json = crate::op_json::op_to_json(&back);
+    let restored =
+        crate::op_json::op_from_json(&json).unwrap_or_else(|e| unreachable!("JSON 往返：{e}"));
+    assert_eq!(restored, back, "op JSON 必须逐字段往返");
+
+    // 缺 `at` / `duration` 的记录必须报错（不许凭空补一个位置）。
+    let broken = v1::Comment {
+        comment_id: "c-2".to_string(),
+        text: "缺位置".to_string(),
+        at: None,
+        duration: None,
+        clip_id: String::new(),
+        resolved: false,
+        last_write: None,
+    };
+    let err = match comment_from_wire(&broken) {
+        Ok(_) => unreachable!("缺位置必须报错"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("at"), "{err}");
+}

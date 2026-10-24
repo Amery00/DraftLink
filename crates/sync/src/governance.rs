@@ -26,12 +26,18 @@
 //! （[`GovernanceRole::membership`]：主持人/剪辑师/助理 → `Editor`，效果师/观众 → `Viewer`），
 //! 而且有判据逐项钉住 —— 不做映射就会变成两套各说各话的权限。
 //!
-//! # 今天还没有载体的两格（**登记，不假装**）
+//! # 六列里每列的载体（**写清哪一列走到哪**）
 //!
-//! 矩阵里的**批注**与**冻结/投影**两列**不是 op**：协议里没有"批注/标记"这种操作，
-//! 冻结点与投影是本地外壳动作（`apps/desktop` 的导出流程）。
-//! 因此本模块给出这两格的**裁决**（`may(Capability::Comment)` 等）与**执行点的说明**，
-//! 但"批注写到哪里"仍是契约问题 —— 登记在 `known-gaps.md` 的 **G-86**。
+//! | 列 | 载体 / 执行点 |
+//! |---|---|
+//! | 结构编辑 / 属性编辑 | op 通路（`ClientSession::queue` 是唯一入队漏斗；权威侧 `ClientRoom::push` 同一份裁决） |
+//! | **批注** | **op 通路（CHG-2026-008，协议 0.7.0）**：`SetComment` / `RemoveComment` ⇒ `Capability::Comment`；**批注不进交付物**（投影器不读它），所以五角色全开（含观众） |
+//! | **效果意图标注** | op 通路（CHG-2026-006），`Capability::AnnotateEffectIntent`（G-89 单列一列） |
+//! | 冻结/投影 | **不是 op**：本地外壳动作，执行点在外壳导出漏斗（`Access::adjudicate_capability` 是必填参数） |
+//! | 演示模式 | **不是 op**：全局状态，`Presentation` 只由主持人开启，开完全员只读（含主持人） |
+//!
+//! **仍未接的只有前端**：批注的 op 通路已经能用（观众也能过闸门，有判据），
+//! 但协作者栏 / 待办 / 批注面板（WS5-04）还没做 —— 登记在 `known-gaps.md` 的 **G-86**。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -360,6 +366,10 @@ pub fn adjudicate(
         Operation::SetEffectIntent(_) | Operation::RemoveEffectIntent(_) => {
             Capability::AnnotateEffectIntent
         }
+        // CHG-2026-008：批注终于有了载体 —— 矩阵里"批注"那一列从"只有裁决、没有 op"
+        // 变成**真的能落**的一条通路。它归 `Capability::Comment`（五角色全开，含观众），
+        // 而且**不进交付物**（投影器不读批注）⇒ 它才是真正的"纯批注"。
+        Operation::SetComment(_) | Operation::RemoveComment(_) => Capability::Comment,
         Operation::Undo(_) => Capability::EditStructure,
         _ => Capability::EditStructure,
     };
@@ -443,6 +453,9 @@ pub fn affected_track(timeline: &Timeline, op: &Operation) -> Option<String> {
             .map(|clip| clip.track_id.clone()),
         Operation::SetTrack(set) => Some(set.track.track_id.clone()),
         Operation::SetEffectIntent(_) | Operation::RemoveEffectIntent(_) => None,
+        // 批注不绑定轨道：矩阵里"批注"那一列对助理也**没有**轨道范围限制
+        // （范围只管"改结构/改属性"）。返回 `None` = 裁决不因"查不到轨道"而拒绝。
+        Operation::SetComment(_) | Operation::RemoveComment(_) => None,
         Operation::SetProperty(set) => timeline
             .clips
             .get(&set.target_id)
@@ -1318,6 +1331,32 @@ mod tests {
         assert_eq!(session.pending.len(), 1);
     }
 
+    /// **同一位观众可以批注**（CHG-2026-008 把矩阵里"批注"那一列真的接上了）。
+    ///
+    /// 这是"批注不进交付物 ⇒ 观众也能写"这条产品决策的**通路判据**：
+    /// 不是矩阵里打了个勾，而是真的能过**唯一的入队漏斗**。
+    #[test]
+    fn a_viewer_can_enqueue_a_comment_through_the_same_funnel() {
+        let mut session = session_with(Access::for_role(GovernanceRole::Viewer));
+        let comment =
+            draftlink_model::Operation::SetComment(Box::new(draftlink_model::SetCommentOp {
+                comment: draftlink_model::Comment {
+                    comment_id: "c-1".to_string(),
+                    text: "客户：这里再留半秒".to_string(),
+                    at: draftlink_model::Rational::ZERO,
+                    duration: draftlink_model::Rational::ZERO,
+                    clip_id: None,
+                    resolved: false,
+                    last_write: None,
+                },
+            }));
+        session.local(comment).expect("观众应当能批注");
+        assert_eq!(session.pending.len(), 1);
+        assert_eq!(session.permission_refusal_count(), 0);
+        // 同一条漏斗、同一位观众：结构编辑仍然被拦（"批注全开"不是"观众能写"）。
+        assert!(session.local(set_track_op()).is_err());
+    }
+
     /// `queue` 也走同一道闸门（**不许有绕过权限的旁路**）。
     #[test]
     fn the_queue_funnel_is_gated_too() {
@@ -1914,5 +1953,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **批注的权限：五角色全开，包括观众**（CHG-2026-008）。
+    ///
+    /// 矩阵里"批注"那一列为什么对观众也开：不是"观众也是人"，而是**批注不进交付物**
+    /// （投影器不读它）—— 它不会改变客户看到的片子。对照判据：同一个观众发结构编辑
+    /// 必须被拒，而且理由要告诉他"你能做什么"。
+    #[test]
+    fn every_role_may_annotate_including_the_viewer() {
+        let store = timeline_with_clip();
+        let open = Presentation::inactive();
+        let scope = EditScope::unrestricted();
+        let set_comment = Operation::SetComment(Box::new(draftlink_model::SetCommentOp {
+            comment: draftlink_model::Comment {
+                comment_id: "c-1".to_string(),
+                text: "这里我想再留半秒".to_string(),
+                at: draftlink_model::Rational::ZERO,
+                duration: draftlink_model::Rational::ZERO,
+                clip_id: None,
+                resolved: false,
+                last_write: None,
+            },
+        }));
+        let remove_comment = Operation::RemoveComment(draftlink_model::RemoveCommentOp {
+            comment_id: "c-1".to_string(),
+        });
+        for role in GovernanceRole::ALL {
+            for op in [&set_comment, &remove_comment] {
+                let verdict = adjudicate(&store.timeline, role, &scope, &open, op);
+                assert!(
+                    verdict.is_allowed(),
+                    "{} 应当能批注（矩阵里批注那一列对五角色全开），却被拒：{:?}",
+                    role.label_zh(),
+                    verdict.reason()
+                );
+            }
+        }
+
+        // 对照：观众**不能**改结构 —— "批注全开"不等于"观众能干别的"。
+        let structure = Operation::SetTrack(draftlink_model::SetTrackOp {
+            track: draftlink_model::Track {
+                track_id: "track-video-1".to_string(),
+                kind: draftlink_model::TrackKind::Sequence,
+                index: 1,
+                locked: false,
+                owner_hint: None,
+            },
+        });
+        let refused = adjudicate(
+            &store.timeline,
+            GovernanceRole::Viewer,
+            &scope,
+            &open,
+            &structure,
+        );
+        assert!(!refused.is_allowed());
+        assert!(
+            refused.reason().unwrap_or_default().contains("批注"),
+            "拒绝理由要告诉观众「你能做什么」：{:?}",
+            refused.reason()
+        );
+
+        // 批注不绑定轨道 ⇒ 助理的空范围也不挡它（范围只管结构/属性）。
+        let assistant = EditScope::limited(Vec::<String>::new(), Vec::<String>::new());
+        assert!(adjudicate(
+            &store.timeline,
+            GovernanceRole::Assistant,
+            &assistant,
+            &open,
+            &set_comment
+        )
+        .is_allowed());
+
+        // 演示模式：连批注也停 —— "全员只读"是全局的，不按 op 开例外。
+        let presentation = Presentation::open(GovernanceRole::Host, "导演").expect("主持人可开");
+        assert!(!adjudicate(
+            &store.timeline,
+            GovernanceRole::Host,
+            &scope,
+            &presentation,
+            &set_comment
+        )
+        .is_allowed());
     }
 }

@@ -77,6 +77,19 @@ message RemoveEffectIntentOp {
   string intent_id = 1;
 }
 
+// 写入 / 更新一条批注（CHG-2026-008，协议 0.7.0）。
+//
+// 并发写同一条批注时按 `comment.last_write` LWW 决胜；删除走 RemoveCommentOp
+// 并留下墓碑（与效果意图同一套"LWW 元素集合"语义，不另立一套规则）。
+message SetCommentOp {
+  Comment comment = 1;
+}
+
+// 删除一条批注（CHG-2026-008）。**没有回收区**：批注不是素材。
+message RemoveCommentOp {
+  string comment_id = 1;
+}
+
 // 撤销 / 重做：按人独立（WS1-05）。逆操作栈只影响本人的操作，
 // 因此 undone_op_ids 必须是「本人 opId 列表」，绝不能跨人回滚。
 message UndoOp {
@@ -111,6 +124,9 @@ message Op {
     // 因此新种类只能靠**版本闸门**放行，不能靠"猜一个默认值"。
     SetEffectIntentOp set_effect_intent = 17;
     RemoveEffectIntentOp remove_effect_intent = 18;
+    // 批注（CHG-2026-008，协议 0.7.0）。**不进交付物** —— 投影器不读它。
+    SetCommentOp set_comment = 19;
+    RemoveCommentOp remove_comment = 20;
   }
 }
 

@@ -101,6 +101,23 @@ pub struct EffectIntent {
     pub last_write: ::core::option::Option<LogicalClock>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Comment {
+    #[prost(string, tag = "1")]
+    pub comment_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub text: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub at: ::core::option::Option<Rational>,
+    #[prost(message, optional, tag = "4")]
+    pub duration: ::core::option::Option<Rational>,
+    #[prost(string, tag = "5")]
+    pub clip_id: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub resolved: bool,
+    #[prost(message, optional, tag = "7")]
+    pub last_write: ::core::option::Option<LogicalClock>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Project {
     #[prost(string, tag = "1")]
     pub project_id: ::prost::alloc::string::String,
@@ -290,6 +307,16 @@ pub struct RemoveEffectIntentOp {
     pub intent_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetCommentOp {
+    #[prost(message, optional, tag = "1")]
+    pub comment: ::core::option::Option<Comment>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveCommentOp {
+    #[prost(string, tag = "1")]
+    pub comment_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UndoOp {
     #[prost(string, tag = "1")]
     pub actor: ::prost::alloc::string::String,
@@ -308,7 +335,7 @@ pub struct Op {
     pub deps: ::prost::alloc::vec::Vec<OpId>,
     #[prost(string, tag = "5")]
     pub model_version: ::prost::alloc::string::String,
-    #[prost(oneof = "op::Kind", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
+    #[prost(oneof = "op::Kind", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20")]
     pub kind: ::core::option::Option<op::Kind>,
 }
 /// Nested message and enum types in `Op`.
@@ -333,6 +360,10 @@ pub mod op {
         SetEffectIntent(super::SetEffectIntentOp),
         #[prost(message, tag = "18")]
         RemoveEffectIntent(super::RemoveEffectIntentOp),
+        #[prost(message, tag = "19")]
+        SetComment(super::SetCommentOp),
+        #[prost(message, tag = "20")]
+        RemoveComment(super::RemoveCommentOp),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::operations::{
-    DeleteClipOp, InsertClipOp, MoveClipOp, Op, Operation, RemoveEffectIntentOp, SetEffectIntentOp,
-    SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
+    DeleteClipOp, InsertClipOp, MoveClipOp, Op, Operation, RemoveCommentOp, RemoveEffectIntentOp,
+    SetCommentOp, SetEffectIntentOp, SetPropertyOp, SetTrackOp, TrimClipOp, UndoOp,
 };
 use crate::time::{LogicalClock, OpId, Rational};
 use crate::timeline::{OpStatus, RepairNotice, Timeline};
@@ -115,6 +115,8 @@ pub fn apply_operation(
         Operation::SetTrack(o) => apply_set_track(timeline, op, o, repairs),
         Operation::SetEffectIntent(o) => apply_set_effect_intent(timeline, op, o.as_ref(), repairs),
         Operation::RemoveEffectIntent(o) => apply_remove_effect_intent(timeline, op, o, repairs),
+        Operation::SetComment(o) => apply_set_comment(timeline, op, o.as_ref(), repairs),
+        Operation::RemoveComment(o) => apply_remove_comment(timeline, op, o, repairs),
         Operation::Undo(_) => OpStatus::Rejected,
     };
     // **布局重算必须发生在每一次生效之后**（B-52）。
@@ -950,6 +952,240 @@ fn apply_remove_effect_intent(
     OpStatus::Applied
 }
 
+/// **批注：写入 / 更新**（CHG-2026-008）。
+///
+/// 规则与效果意图**逐条对齐**（不另立一套）：空 id / 空正文 ⇒ 终局拒绝；
+/// 负位置 / 负时长 ⇒ 夹到 0 且**可见**；写与删按 `last_write` 逻辑时钟全序决胜。
+///
+/// # 与效果意图的唯一区别在投影侧
+///
+/// 批注**不进交付物**：投影器不读 `Timeline::comments`，因此这里**不做任何
+/// "交付相关"的判断** —— 批注就是一条协同状态。（"真的没进草稿"由 `crates/jianying`
+/// 的逐字节判据盯着，而不是靠这条注释。）
+fn apply_set_comment(
+    timeline: &mut Timeline,
+    op: &Op,
+    set: &SetCommentOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let mut comment = set.comment.clone();
+    let comment_id = comment.comment_id.trim().to_string();
+    if comment_id.is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "comment_without_id".to_string(),
+            message: "批注没有 id，无法写入：一条没有身份的批注没法被更新或删除".to_string(),
+            before: String::new(),
+            after: comment.text.clone(),
+        });
+        return OpStatus::Refused;
+    }
+    if comment.text.trim().is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "comment_without_text".to_string(),
+            message: format!(
+                "批注 {comment_id} 的正文是空的：一条没有内容的批注不是批注 —— \
+                 请写一句要留给别人的话（这里**不会**替它编一句）"
+            ),
+            before: String::new(),
+            after: String::new(),
+        });
+        return OpStatus::Refused;
+    }
+    comment.comment_id = comment_id.clone();
+    // 负值夹到 0（可见）。与效果意图同一条"最小忠实修复"：时间线没有负时间。
+    if comment.at.num() < 0 {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "comment_negative_at".to_string(),
+            message: format!(
+                "批注 {comment_id} 的位置是负的（{}），已夹到 0：时间线没有负时间",
+                comment.at.num()
+            ),
+            before: format!("{}", comment.at.num()),
+            after: "0".to_string(),
+        });
+        comment.at = Rational::ZERO;
+    }
+    if comment.duration.num() < 0 {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "comment_negative_duration".to_string(),
+            message: format!(
+                "批注 {comment_id} 的时长是负的（{}），已夹成 0（= 一个时刻的批注）",
+                comment.duration.num()
+            ),
+            before: format!("{}", comment.duration.num()),
+            after: "0".to_string(),
+        });
+        comment.duration = Rational::ZERO;
+    }
+
+    match timeline.comments.get(&comment_id) {
+        Some(existing) => {
+            let write = op.id.clock.clone();
+            let existing_clock = existing.last_write.clone().unwrap_or_else(|| write.clone());
+            // **墓碑先判**：删除也是一次写入，同样按时钟全序决胜。
+            if let Some(removed_at) = timeline.comment_tombstones.get(&comment_id) {
+                if *removed_at >= write {
+                    repairs.push(superseded_notice(
+                        op,
+                        "comment_removed_after_write",
+                        &format!("批注 {comment_id}"),
+                        format!("{comment:?}"),
+                        removed_at,
+                    ));
+                    return OpStatus::Duplicate;
+                }
+                // 新的写入支配了那次删除 ⇒ 墓碑可以丢掉（活着的那条已经更新）。
+                timeline.comment_tombstones.remove(&comment_id);
+            }
+            if write > existing_clock {
+                repairs.push(RepairNotice {
+                    op_id: op.id.clone(),
+                    rule: "comment_lww_overwrite".to_string(),
+                    message: format!(
+                        "批注 {comment_id} 被更新的写入覆盖（「{}」→「{}」）",
+                        existing.text, comment.text
+                    ),
+                    before: format!("{existing:?}"),
+                    after: format!("{comment:?}"),
+                });
+                comment.last_write = Some(write);
+                timeline.comments.insert(comment_id, comment);
+                timeline.bump_revision();
+                OpStatus::Applied
+            } else {
+                repairs.push(superseded_notice(
+                    op,
+                    "comment_superseded",
+                    &format!("批注 {comment_id}"),
+                    format!("{comment:?}"),
+                    &existing_clock,
+                ));
+                OpStatus::Duplicate
+            }
+        }
+        None => {
+            // 目标不存在：可能"从没写过"，也可能"写过又被删了"。墓碑按同一规则决胜。
+            if let Some(removed_at) = timeline.comment_tombstones.get(&comment_id) {
+                if *removed_at >= op.id.clock {
+                    repairs.push(superseded_notice(
+                        op,
+                        "comment_removed_after_write",
+                        &format!("批注 {comment_id}"),
+                        format!("{comment:?}"),
+                        removed_at,
+                    ));
+                    return OpStatus::Duplicate;
+                }
+                // **新的写入支配了那次删除 ⇒ 墓碑必须一起清掉**（否则出现
+                // "活着的批注 + 过期的墓碑"，其指纹取决于写入与删除谁先到）。
+                timeline.comment_tombstones.remove(&comment_id);
+            }
+            comment.last_write = Some(op.id.clock.clone());
+            repairs.push(RepairNotice {
+                op_id: op.id.clone(),
+                rule: "comment_written".to_string(),
+                message: format!(
+                    "批注 {comment_id} 已记下：位置 {} 微秒{}，正文「{}」{}",
+                    comment.at.to_micros_floor(),
+                    if comment.clip_id.is_some() {
+                        "（挂在片段上）"
+                    } else {
+                        "（只针对时间点）"
+                    },
+                    comment.text,
+                    if comment.resolved {
+                        "（已处理）"
+                    } else {
+                        ""
+                    }
+                ),
+                before: String::new(),
+                after: format!("{comment:?}"),
+            });
+            timeline.comments.insert(comment_id, comment);
+            timeline.bump_revision();
+            OpStatus::Applied
+        }
+    }
+}
+
+/// **批注：删除**（CHG-2026-008）。
+///
+/// 语义与效果意图的删除**逐条相同**：LWW 元素集合 + 墓碑。
+/// 删除**永远会生效**（写进墓碑），除非目标上有一条**更新的写入**。
+fn apply_remove_comment(
+    timeline: &mut Timeline,
+    op: &Op,
+    remove: &RemoveCommentOp,
+    repairs: &mut Vec<RepairNotice>,
+) -> OpStatus {
+    let comment_id = remove.comment_id.trim().to_string();
+    if comment_id.is_empty() {
+        repairs.push(RepairNotice {
+            op_id: op.id.clone(),
+            rule: "remove_comment_without_id".to_string(),
+            message: "删除批注时没给 id：这条 op 什么也删不掉".to_string(),
+            before: String::new(),
+            after: String::new(),
+        });
+        return OpStatus::Refused;
+    }
+    let clock = op.id.clock.clone();
+    // 有一条更新的写入 ⇒ 这次删除不生效（可见）。
+    if let Some(existing) = timeline.comments.get(&comment_id) {
+        let existing_clock = existing.last_write.clone().unwrap_or_else(|| clock.clone());
+        if existing_clock > clock {
+            repairs.push(superseded_notice(
+                op,
+                "comment_removal_superseded",
+                &format!("批注 {comment_id}"),
+                "删除".to_string(),
+                &existing_clock,
+            ));
+            return OpStatus::Duplicate;
+        }
+    }
+    // 已经有更新的删除 ⇒ 状态不变，但**必须可见**。
+    if let Some(removed_at) = timeline.comment_tombstones.get(&comment_id) {
+        if *removed_at >= clock {
+            repairs.push(superseded_notice(
+                op,
+                "comment_removal_already_newer",
+                &format!("批注 {comment_id}"),
+                "删除".to_string(),
+                removed_at,
+            ));
+            return OpStatus::Duplicate;
+        }
+    }
+    let removed = timeline.comments.remove(&comment_id);
+    timeline
+        .comment_tombstones
+        .insert(comment_id.clone(), clock);
+    repairs.push(RepairNotice {
+        op_id: op.id.clone(),
+        rule: "comment_removed".to_string(),
+        message: match &removed {
+            Some(comment) => format!("批注 {comment_id}（「{}」）已删除", comment.text),
+            None => format!(
+                "批注 {comment_id} 的删除已记下（这条批注此刻还没写到 —— \
+                 并发的写入会按逻辑时钟与它决胜，后到的旧写入不会让它复活）"
+            ),
+        },
+        before: removed
+            .as_ref()
+            .map(|comment| format!("{comment:?}"))
+            .unwrap_or_default(),
+        after: String::new(),
+    });
+    timeline.bump_revision();
+    OpStatus::Applied
+}
+
 fn apply_set_track(
     timeline: &mut Timeline,
     op: &Op,
@@ -1153,6 +1389,8 @@ fn invert(op: &Op) -> Option<Operation> {
         | Operation::SetTrack(_)
         | Operation::SetEffectIntent(_)
         | Operation::RemoveEffectIntent(_)
+        | Operation::SetComment(_)
+        | Operation::RemoveComment(_)
         | Operation::Undo(_) => None,
     }
 }

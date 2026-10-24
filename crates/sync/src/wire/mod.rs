@@ -557,7 +557,50 @@ pub fn operation_to_wire(operation: &Operation) -> v1::op::Kind {
                 intent_id: payload.intent_id.clone(),
             })
         }
+        // 批注（CHG-2026-008）。
+        Operation::SetComment(payload) => Kind::SetComment(v1::SetCommentOp {
+            comment: Some(comment_to_wire(&payload.comment)),
+        }),
+        Operation::RemoveComment(payload) => Kind::RemoveComment(v1::RemoveCommentOp {
+            comment_id: payload.comment_id.clone(),
+        }),
     }
+}
+
+/// 批注 → wire（CHG-2026-008）。
+#[must_use]
+pub fn comment_to_wire(comment: &draftlink_model::Comment) -> v1::Comment {
+    v1::Comment {
+        comment_id: comment.comment_id.clone(),
+        text: comment.text.clone(),
+        at: Some(rational_to_wire(comment.at)),
+        duration: Some(rational_to_wire(comment.duration)),
+        clip_id: comment.clip_id.clone().unwrap_or_default(),
+        resolved: comment.resolved,
+        last_write: comment.last_write.as_ref().map(clock_to_wire),
+    }
+}
+
+/// wire → 批注（CHG-2026-008）。
+///
+/// 缺 `at` / `duration` 必须报错：批注的"位置/跨度"没有依据时，宁可拒绝一条帧，
+/// 也不许**猜**一个位置（那会让一条意见挂到用户没说过的地方）。
+pub fn comment_from_wire(value: &v1::Comment) -> SyncResult<draftlink_model::Comment> {
+    let at = value.at.as_ref().ok_or_else(|| SyncError::Backend {
+        message: format!("Comment {} 缺少 at（位置没有依据）", value.comment_id),
+    })?;
+    let duration = value.duration.as_ref().ok_or_else(|| SyncError::Backend {
+        message: format!("Comment {} 缺少 duration（跨度没有依据）", value.comment_id),
+    })?;
+    Ok(draftlink_model::Comment {
+        comment_id: value.comment_id.clone(),
+        text: value.text.clone(),
+        at: rational_from_wire(at)?,
+        duration: rational_from_wire(duration)?,
+        clip_id: Some(value.clip_id.clone()).filter(|id| !id.is_empty()),
+        resolved: value.resolved,
+        last_write: value.last_write.as_ref().map(clock_from_wire).transpose()?,
+    })
 }
 
 /// 效果意图 → wire（CHG-2026-006）。
@@ -714,6 +757,20 @@ pub fn operation_from_wire(kind: Option<&v1::op::Kind>) -> SyncResult<Operation>
         Kind::RemoveEffectIntent(payload) => {
             Operation::RemoveEffectIntent(draftlink_model::RemoveEffectIntentOp {
                 intent_id: payload.intent_id.clone(),
+            })
+        }
+        // 批注（CHG-2026-008）：与效果意图同形状 —— 载荷缺字段时**报错**，不猜。
+        Kind::SetComment(payload) => {
+            let comment = payload.comment.as_ref().ok_or_else(|| SyncError::Backend {
+                message: "SetCommentOp.comment 缺失（没有要写入的批注）".to_string(),
+            })?;
+            Operation::SetComment(Box::new(draftlink_model::SetCommentOp {
+                comment: comment_from_wire(comment)?,
+            }))
+        }
+        Kind::RemoveComment(payload) => {
+            Operation::RemoveComment(draftlink_model::RemoveCommentOp {
+                comment_id: payload.comment_id.clone(),
             })
         }
         Kind::Undo(payload) => Operation::Undo(UndoOp {

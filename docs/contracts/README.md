@@ -109,6 +109,7 @@ draft ──► in-review ──► approved ──► implemented ──► arc
 | CHG-2026-005 | 推送响应里的修复项必须在**推送那一刻**落地，且**同一条只记一次**（G-68）（`docs/contracts/CHG-2026-005-repairs-visible-at-push-time.md`） | archived | 2026 | 2026-09-30 | 无 |
 | CHG-2026-006 | **效果意图进契约**：新增 `SetEffectIntent` / `RemoveEffectIntent` 两种 op 与 `Project.effect_intents`；`kind` 是**开放集合**（字符串，未知值原样保留）；写删按逻辑时钟 LWW 决胜、删除留墓碑（B-71）（`docs/contracts/CHG-2026-006-effect-intents.md`） | implemented | 2026 | 2026-10-01 | 无 |
 | CHG-2026-007 | **加入房间要出示身份凭证**：新增 `JoinRoomRequest.credential`（口令摘要，绑 actor）与 `JoinRoomResponse.refused_reason`（入室被拒的**可见**理由）；协议 0.5.0 → 0.6.0（G-52 的身份那一半）（`docs/contracts/CHG-2026-007-join-requires-a-credential.md`） | implemented | 2026 | 2026-10-03 | ADR-0008 |
+| CHG-2026-008 | **批注进契约**：新增 `SetComment` / `RemoveComment` 两种 op 与 `Comment` 消息；**批注不进交付物**（投影器不读它）⇒ 矩阵"批注"列五角色全开（含观众）；写删 LWW + 墓碑；协议 0.6.0 → 0.7.0（G-86 的 ②）（`docs/contracts/CHG-2026-008-comments.md`） | implemented | 2026 | 2026-10-24 | 无 |
 
 **消费者义务（由 CHG-2026-001 引入，所有实现方都必须遵守）**：
 
