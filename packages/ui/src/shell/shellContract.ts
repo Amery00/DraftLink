@@ -62,6 +62,17 @@ export const SHELL_COMMANDS = {
     args: ['commentId', 'text', 'atUs', 'durationUs', 'clipId', 'resolved'],
   },
   removeComment: { command: 'build_remove_comment_op', args: ['commentId'] },
+
+  // --- 治理状态（G-86 的 ③ 剩余：横幅 / 只读态；第 88 轮）----------------------
+  /**
+   * 读治理状态（角色 / 六列能力 / 演示模式 / 只读态 / 助理范围）。
+   *
+   * **没有"设置角色"的命令**：角色是启动配置的事实（`DRAFTLINK_GOVERNANCE_ROLE`），
+   * 运行期改授权是治理模块明令禁止的 fail-open 形态。
+   */
+  governanceState: { command: 'governance_state', args: [] },
+  openPresentation: { command: 'open_presentation', args: [] },
+  closePresentation: { command: 'close_presentation', args: [] },
 } as const;
 
 /** 标注一条意图时实际发出去的参数（微秒已在调用方换算好）。 */

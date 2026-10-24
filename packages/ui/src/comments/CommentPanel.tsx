@@ -27,10 +27,12 @@ export interface CommentPanelProps {
   readonly initial?: CommentList;
   /** 宿主在清单变化后要做的事。 */
   readonly onChanged?: (list: CommentList) => void;
+  /** 全局只读（治理状态给的）：可看清单，但写入口变灰并说明原因。 */
+  readonly readOnly?: boolean;
 }
 
 export function CommentPanel(props: CommentPanelProps): JSX.Element {
-  const { bridge, initial, onChanged } = props;
+  const { bridge, initial, onChanged, readOnly } = props;
   const [list, setList] = useState<CommentList | null>(initial ?? null);
   const [reason, setReason] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -167,6 +169,12 @@ export function CommentPanel(props: CommentPanelProps): JSX.Element {
         所以观众也能写。
       </p>
 
+      {readOnly === true ? (
+        <p className="comments__readonly" data-testid="comments-readonly">
+          只读：现在不能写批注（演示模式或你的角色没有对应权限）—— 看治理条上的出口说明。
+        </p>
+      ) : null}
+
       {reason !== null ? (
         <p className="comments__error" role="alert" data-testid="comments-error">
           {reason}
@@ -182,6 +190,9 @@ export function CommentPanel(props: CommentPanelProps): JSX.Element {
         className="comments__form"
         onSubmit={(event) => {
           event.preventDefault();
+          if (readOnly === true) {
+            return;
+          }
           void write();
         }}
       >
@@ -218,7 +229,7 @@ export function CommentPanel(props: CommentPanelProps): JSX.Element {
             onChange={(event) => setResolved(event.target.checked)}
           />
         </label>
-        <button type="submit" disabled={busy}>
+        <button type="submit" disabled={busy || readOnly === true}>
           写批注
         </button>
       </form>
@@ -232,10 +243,18 @@ export function CommentPanel(props: CommentPanelProps): JSX.Element {
           {list.comments.map((item) => (
             <li key={item.commentId} data-testid={`comment-${item.commentId}`}>
               <span>{commentRowText(item)}</span>
-              <button type="button" onClick={() => void toggleResolved(item)} disabled={busy}>
+              <button
+                type="button"
+                onClick={() => void toggleResolved(item)}
+                disabled={busy || readOnly === true}
+              >
                 {item.resolved ? '标回待处理' : '标为处理完'}
               </button>
-              <button type="button" onClick={() => void remove(item.commentId)} disabled={busy}>
+              <button
+                type="button"
+                onClick={() => void remove(item.commentId)}
+                disabled={busy || readOnly === true}
+              >
                 删除
               </button>
             </li>

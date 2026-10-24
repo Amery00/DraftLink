@@ -24,6 +24,11 @@ export interface EffectIntentsSectionProps {
    * 否则后者只有"在真实浏览器里打开一次"才看得到，等于没有判据。
    */
   readonly opening?: BridgeOpening;
+  /**
+   * 全局只读（G-86 的 ③ 剩余 / 第 88 轮）：来自 `App` 的治理状态。
+   * 只读时面板仍可**看**清单，但写入口变灰并说明原因。
+   */
+  readonly readOnly?: boolean;
 }
 
 export function EffectIntentsSection(props: EffectIntentsSectionProps): JSX.Element {
@@ -50,7 +55,7 @@ export function EffectIntentsSection(props: EffectIntentsSectionProps): JSX.Elem
       <p className="effect-intents__host" data-testid="effect-intents-host">
         外壳：{opening.why}
       </p>
-      <EffectIntentPanel bridge={opening.bridge} />
+      <EffectIntentPanel bridge={opening.bridge} readOnly={props.readOnly === true} />
     </>
   );
 }

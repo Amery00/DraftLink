@@ -23,6 +23,8 @@ import { createShellBridge } from '../effects/effectIntents';
 import type { InvokeFn, ShellBridge } from '../effects/effectIntents';
 import { createCommentBridge } from '../comments/commentModel';
 import type { CommentBridge } from '../comments/commentModel';
+import { createGovernanceBridge } from './governance';
+import type { GovernanceBridge } from './governance';
 
 /**
  * 探测宿主所需的最小接口面。
@@ -94,6 +96,20 @@ export function openCommentBridge(scope: unknown = currentScope()): CommentBridg
     return { ok: false, reason: probe.why };
   }
   return { ok: true, why: probe.why, bridge: createCommentBridge(guardedInvoke) };
+}
+
+/** 治理桥的打开结果（G-86 的 ③ 剩余 / 第 88 轮）。 */
+export type GovernanceBridgeOpening =
+  | { readonly ok: true; readonly why: string; readonly bridge: GovernanceBridge }
+  | { readonly ok: false; readonly reason: string };
+
+/** 打开治理桥（探测逻辑仍是同一份 [`probeHost`]）。 */
+export function openGovernanceBridge(scope: unknown = currentScope()): GovernanceBridgeOpening {
+  const probe = probeHost(scope);
+  if (probe.kind !== 'shell') {
+    return { ok: false, reason: probe.why };
+  }
+  return { ok: true, why: probe.why, bridge: createGovernanceBridge(guardedInvoke) };
 }
 
 /**

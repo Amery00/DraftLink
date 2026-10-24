@@ -242,6 +242,82 @@ fn local_access() -> draftlink_sync::governance::Access {
     draftlink_sync::governance::Access::for_role(draftlink_sync::governance::GovernanceRole::Host)
 }
 
+/// **治理状态快照**（G-86 的 ③）：界面要的"我是谁 / 现在能不能写"。
+///
+/// # 为什么由外壳算、而不是界面自己推
+///
+/// 角色、能力、演示模式都是**内核的矩阵**与**会话状态**；界面自己再写一份
+/// `role === 'host' ? …` 就是第二份权限真相 —— 矩阵改一处、界面漏一处，而且
+/// 两边都"看起来对"。这里每一项能力都来自 `GovernanceRole::may`（与裁决**同一个函数**）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GovernanceState {
+    /// 产品角色。
+    pub role: draftlink_sync::governance::GovernanceRole,
+    /// 角色的中文名（界面直接显示，避免前端再维护一份翻译表）。
+    pub role_label: &'static str,
+    /// 六列能力：`(稳定键, 是否允许)`，顺序与 `Capability::ALL` 一致。
+    pub capabilities: Vec<(&'static str, bool)>,
+    /// 演示模式是否开着。
+    pub presentation_active: bool,
+    /// 演示模式横幅（未开启时为空串；**始终含出口说明**）。
+    pub presentation_banner: String,
+    /// 谁开的演示模式。
+    pub presentation_opened_by: Option<String>,
+    /// **全局只读**：演示模式开着，或这个角色连结构编辑都没有（观众 / 效果师）。
+    pub read_only: bool,
+    /// 助理的轨道范围（其它角色是 `["*"]`）。
+    pub scope_tracks: Vec<String>,
+    /// 助理的属性范围。
+    pub scope_properties: Vec<String>,
+}
+
+/// 能力 → **稳定的字符串键**（IPC 与前端解析器共用的唯一命名）。
+///
+/// 为什么不直接用 `label_zh()`：中文是**显示**用的，改文案不该让前端解析器一起改；
+/// 键名是契约（与 `Op::kind_name` 同一条纪律：稳定名不许因重构而变）。
+#[must_use]
+pub fn capability_key(capability: draftlink_sync::governance::Capability) -> &'static str {
+    use draftlink_sync::governance::Capability;
+    match capability {
+        Capability::EditStructure => "edit_structure",
+        Capability::EditProperties => "edit_properties",
+        Capability::Comment => "comment",
+        Capability::AnnotateEffectIntent => "annotate_effect_intent",
+        Capability::FreezeAndProject => "freeze_and_project",
+        Capability::OpenPresentation => "open_presentation",
+    }
+}
+
+/// 从**启动配置**解析治理访问身份（`DRAFTLINK_GOVERNANCE_ROLE`）。
+///
+/// # 为什么角色只能来自启动配置（没有 IPC 能改）
+///
+/// 治理模块的纪律是"台账不可运行期变更"（运行期改授权会在重启后悄悄回到配置值 =
+/// fail-open）。本地外壳同一条：角色是**部署/启动时的事实**，界面只能**读**它
+/// （`governance_state`），不能改它。默认主持人 = 与既有行为逐字相同。
+///
+/// # Errors
+/// 给了值但不是五角色之一 ⇒ 返回**可操作**的错误（列出可用值），绝不取默认值。
+pub fn governance_access_from_env(
+    value: Option<String>,
+) -> Result<draftlink_sync::governance::Access, String> {
+    use draftlink_sync::governance::{Access, GovernanceRole};
+    let Some(text) = value else {
+        return Ok(Access::for_role(GovernanceRole::Host));
+    };
+    if text.trim().is_empty() {
+        return Ok(Access::for_role(GovernanceRole::Host));
+    }
+    let role = GovernanceRole::parse(&text).ok_or_else(|| {
+        format!(
+            "治理角色配置无效：「{}」不是可用值 —— 可用值：host / editor / assistant / \
+             effects_artist / viewer（与设计文档 §7 的五角色一致；未知值**绝不**取默认值）",
+            text.trim()
+        )
+    })?;
+    Ok(Access::for_role(role))
+}
+
 impl ShellState {
     /// 新建外壳状态（一个空工程 + 双轨骨架），**不关联**恢复日志。
     ///
@@ -792,6 +868,85 @@ impl ShellState {
         self.build_local(Operation::RemoveComment(draftlink_model::RemoveCommentOp {
             comment_id: comment_id.into(),
         }))
+    }
+
+    /// **治理状态快照**（G-86 的 ③ 的"界面知道我是谁"那一跳）。
+    ///
+    /// 界面用它决定：横幅显示什么、哪些入口要禁用、只读态怎么标。
+    /// **每一项能力都来自矩阵**（`GovernanceRole::may`），不是界面自己推的。
+    #[must_use]
+    pub fn governance_state(&self) -> GovernanceState {
+        use draftlink_sync::governance::{Capability, GovernanceRole};
+        let access = self.session.access();
+        let role: GovernanceRole = access.role;
+        let presentation_active = access.presentation.is_active();
+        let read_only = presentation_active || !role.may(Capability::EditStructure);
+        GovernanceState {
+            role,
+            role_label: role.label_zh(),
+            capabilities: Capability::ALL
+                .iter()
+                .map(|capability| (capability_key(*capability), role.may(*capability)))
+                .collect(),
+            presentation_active,
+            presentation_banner: access.presentation.banner(),
+            presentation_opened_by: access.presentation.opened_by().map(str::to_string),
+            read_only,
+            scope_tracks: access.scope.track_ids.iter().cloned().collect(),
+            scope_properties: access.scope.property_keys.iter().cloned().collect(),
+        }
+    }
+
+    /// 设置本会话的**治理访问身份**（启动配置用；**刻意没有 IPC 命令能改** —— 见
+    /// [`governance_access_from_env`] 的说明）。
+    ///
+    /// # 为什么换角色**不**清掉演示模式
+    ///
+    /// 治理模块把两者分得很清楚：**角色是授权**，**演示模式是会话状态**（谁在什么时候开、
+    /// 什么时候退）。换身份顺手清掉会话状态会造成一条很隐蔽的后果：
+    /// "重新配置角色"会让全员**静默地**从只读变回可写（安全方向正好反了）。
+    /// 因此这里只换授权，演示模式原样保留 —— 要退出演示模式只有一条路：
+    /// [`Self::close_presentation`]（一键盘出口，谁都能按）。
+    pub fn set_governance_access(&mut self, mut access: draftlink_sync::governance::Access) {
+        access.presentation = self.session.access().presentation.clone();
+        self.session.set_access(access);
+    }
+
+    /// 本会话的 actor（演示模式要记下"谁开的"）。
+    #[must_use]
+    pub fn actor(&self) -> &str {
+        &self.session.actor
+    }
+
+    /// **开启演示模式**（只有主持人；开完全员只读，含主持人）。
+    ///
+    /// # Errors
+    /// 非主持人 / 没有 actor ⇒ 返回可操作的中文理由（由 `Presentation::open` 给，
+    /// 外壳**不重复**写第二份话术）。
+    pub fn open_presentation(&mut self) -> Result<(), String> {
+        use draftlink_sync::governance::Presentation;
+        let mut access = self.session.access().clone();
+        let actor = self.session.actor.clone();
+        access.presentation = Presentation::open(access.role, &actor)?;
+        self.session.set_access(access);
+        Ok(())
+    }
+
+    /// **退出演示模式**（一键盘退出）。
+    ///
+    /// # 为什么任何角色都能退出（而不是只有开的人能退）
+    ///
+    /// 设计文档 §8 风险 18 要求"一键盘退出 + 明确横幅，**不隐藏出口**"。
+    /// 如果把出口绑在"谁开的"上，主持人一离开、开着演示模式的机器就**没人关得掉**
+    /// —— 那条风险就真的发生了。因此退出是**安全阀**：谁都能按，返回"这次是否真的
+    /// 从开启状态退出"（便于界面给出准确的提示，而不是永远说"已退出"）。
+    pub fn close_presentation(&mut self) -> bool {
+        use draftlink_sync::governance::Presentation;
+        let mut access = self.session.access().clone();
+        let was_active = access.presentation.is_active();
+        access.presentation = Presentation::inactive();
+        self.session.set_access(access);
+        was_active
     }
 
     /// **当前图上的批注清单**（WS5-04 的"看得见"那一半）。
@@ -2163,6 +2318,126 @@ mod tests {
                 role.label_zh()
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 治理状态通路（G-86 的 ③ 剩余：横幅 / 只读态）
+    // -----------------------------------------------------------------------
+
+    /// 角色配置：默认主持人、合法值按矩阵、非法值**报错且列出可用值**（绝不取默认）。
+    #[test]
+    fn the_governance_role_comes_from_config_and_bad_values_are_errors() {
+        use draftlink_sync::governance::GovernanceRole;
+        // 未配置 / 空串 / 全空白 ⇒ 主持人（既有行为逐字不变）。
+        for value in [None, Some(String::new()), Some("   ".to_string())] {
+            let access = crate::governance_access_from_env(value)
+                .unwrap_or_else(|e| unreachable!("默认必须是主持人：{e}"));
+            assert_eq!(access.role, GovernanceRole::Host);
+        }
+        // 合法值：五角色逐个可解析，且演示模式默认关。
+        for role in GovernanceRole::ALL {
+            let access = crate::governance_access_from_env(Some(role.as_str().to_string()))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(access.role, role);
+            assert!(!access.presentation.is_active());
+        }
+        // 非法值 ⇒ 错误里必须列出可用值（可照做），且**不回退**默认。
+        let err = crate::governance_access_from_env(Some("director".to_string()))
+            .err()
+            .unwrap_or_else(|| unreachable!("未知角色必须报错，绝不取默认值"));
+        assert!(
+            err.contains("director") && err.contains("host") && err.contains("viewer"),
+            "错误要可照做（点名非法值 + 列出可用值）：{err}"
+        );
+    }
+
+    /// 治理状态与矩阵逐格一致：六列能力 = `role.may(列)`；只读 = 演示模式或没有结构编辑。
+    #[test]
+    fn the_governance_state_matches_the_matrix_cell_by_cell() {
+        use draftlink_sync::governance::{Access, Capability, GovernanceRole};
+        for role in GovernanceRole::ALL {
+            let mut state = ShellState::new("alice");
+            state.set_governance_access(Access::for_role(role));
+            let view = state.governance_state();
+            assert_eq!(view.role, role);
+            assert_eq!(view.role_label, role.label_zh());
+            assert_eq!(view.capabilities.len(), Capability::ALL.len());
+            for (index, capability) in Capability::ALL.iter().enumerate() {
+                let (key, allowed) = view
+                    .capabilities
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| unreachable!("列数已断言与 Capability::ALL 一致"));
+                assert_eq!(key, crate::capability_key(*capability));
+                assert_eq!(
+                    allowed,
+                    role.may(*capability),
+                    "{} 的 {key} 必须与矩阵同一格",
+                    role.label_zh()
+                );
+            }
+            assert_eq!(
+                view.read_only,
+                !role.may(Capability::EditStructure) || view.presentation_active,
+                "{} 的只读态",
+                role.label_zh()
+            );
+        }
+        // 助理的范围要如实暴露（空范围 = 什么都不能改，不是"没限制"）。
+        let mut state = ShellState::new("alice");
+        state.set_governance_access(Access::assistant(
+            ["track-audio-1".to_string()],
+            ["volume".to_string()],
+        ));
+        let view = state.governance_state();
+        assert_eq!(view.scope_tracks, vec!["track-audio-1".to_string()]);
+        assert_eq!(view.scope_properties, vec!["volume".to_string()]);
+    }
+
+    /// 演示模式：只有主持人能开；开完全员只读（含主持人）；**任何角色都能退**（安全阀）。
+    #[test]
+    fn only_the_host_opens_presentation_but_anyone_may_close_it() {
+        use draftlink_sync::governance::{Access, GovernanceRole};
+        // 非主持人开 ⇒ 拒绝，理由可照做（点名"只有主持人可开启"），状态不变。
+        for role in [
+            GovernanceRole::Editor,
+            GovernanceRole::Assistant,
+            GovernanceRole::EffectsArtist,
+            GovernanceRole::Viewer,
+        ] {
+            let mut state = ShellState::new("alice");
+            state.set_governance_access(Access::for_role(role));
+            let err = state
+                .open_presentation()
+                .err()
+                .unwrap_or_else(|| unreachable!("非主持人不能开"));
+            assert!(err.contains("只有主持人可开启"), "{err}");
+            assert!(!state.governance_state().presentation_active);
+        }
+        // 主持人开 ⇒ active + 记下是谁 + 横幅含"全员只读"与出口（Esc）+ 只读态为 true。
+        let mut state = ShellState::new("alice");
+        state.set_governance_access(Access::for_role(GovernanceRole::Host));
+        state
+            .open_presentation()
+            .unwrap_or_else(|e| unreachable!("主持人可开：{e}"));
+        let view = state.governance_state();
+        assert!(view.presentation_active);
+        assert_eq!(view.presentation_opened_by.as_deref(), Some("alice"));
+        assert!(
+            view.presentation_banner.contains("全员只读")
+                && view.presentation_banner.contains("Esc"),
+            "横幅必须写清状态与出口：{}",
+            view.presentation_banner
+        );
+        assert!(view.read_only, "演示模式是全局只读（含主持人）");
+        // **任何角色都能退**：换成观众也能关（出口不绑在"谁开的"上）。
+        state.set_governance_access(Access::for_role(GovernanceRole::Viewer));
+        assert!(state.close_presentation(), "这次确实是从开启状态退出的");
+        assert!(!state.governance_state().presentation_active);
+        assert!(
+            !state.close_presentation(),
+            "重复退出是幂等的（返回 false，不报错）"
+        );
     }
 
     #[test]

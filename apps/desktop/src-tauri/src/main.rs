@@ -73,7 +73,28 @@ fn main() {
             // ② 状态。用 `Mutex` 而不是 `RwLock`：编辑本来就是写，
             //    而读命令拿到的是克隆后的一致视图（见 `ipc.rs` 的并发模型说明）。
             //    **必须排在建窗口之前**：窗口一加载前端就可能调 IPC 命令，那时状态得已经在。
-            app.manage(Mutex::new(ShellState::new("local-actor")));
+            //
+            // ②-治理（第 88 轮）：**治理角色来自启动配置**（`DRAFTLINK_GOVERNANCE_ROLE`，
+            //    默认主持人 = 与既有行为逐字相同）。刻意**没有** IPC 改角色的命令：
+            //    运行期改授权是治理模块明令禁止的 fail-open 形态。配置写错就**起不来**，
+            //    并给出可用值 —— 静默取默认值会让"我明明是观众"变成一句没法解释的现象。
+            let access = match draftlink_desktop::governance_access_from_env(
+                std::env::var("DRAFTLINK_GOVERNANCE_ROLE").ok(),
+            ) {
+                Ok(access) => access,
+                Err(reason) => {
+                    let (text, _log) = draftlink_desktop::startup::report_failure(
+                        draftlink_desktop::startup::FailurePhase::Startup,
+                        &reason,
+                    );
+                    eprint!("{text}");
+                    draftlink_desktop::startup::hold_console_open();
+                    std::process::exit(draftlink_desktop::startup::EXIT_STARTUP_FAILED);
+                }
+            };
+            let mut shell_state = ShellState::new("local-actor");
+            shell_state.set_governance_access(access);
+            app.manage(Mutex::new(shell_state));
 
             // ②½ **自己建窗口**（`tauri.conf.json` 里那个窗口写了 `"create": false`）。
             //

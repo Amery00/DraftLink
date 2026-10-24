@@ -769,6 +769,95 @@ pub fn comments(state: SharedShell<'_>) -> IpcResult<String> {
     ])))
 }
 
+/// 治理状态的 JSON 形态（`governance_state` / `open_presentation` / `close_presentation`
+/// 三条命令**共用同一份渲染** —— 形状只有一处，前端解析器也只需要认一个形状）。
+fn governance_state_json(shell: &ShellState) -> Json {
+    let view = shell.governance_state();
+    let capabilities = Json::object(
+        view.capabilities
+            .iter()
+            .map(|(key, allowed)| (*key, Json::Bool(*allowed)))
+            .collect(),
+    );
+    Json::object(vec![
+        ("role", Json::str(view.role.as_str())),
+        ("role_label", Json::str(view.role_label)),
+        ("capabilities", capabilities),
+        (
+            "presentation",
+            Json::object(vec![
+                ("active", Json::Bool(view.presentation_active)),
+                ("banner", Json::str(view.presentation_banner)),
+                (
+                    "opened_by",
+                    match view.presentation_opened_by {
+                        Some(actor) => Json::str(actor),
+                        None => Json::Null,
+                    },
+                ),
+            ]),
+        ),
+        ("read_only", Json::Bool(view.read_only)),
+        (
+            "scope",
+            Json::object(vec![
+                (
+                    "tracks",
+                    Json::Array(
+                        view.scope_tracks
+                            .iter()
+                            .map(|track| Json::str(track.clone()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "properties",
+                    Json::Array(
+                        view.scope_properties
+                            .iter()
+                            .map(|key| Json::str(key.clone()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ),
+    ])
+}
+
+/// `governance_state`：**界面要知道的治理事实**（G-86 的 ③ 剩余：横幅 / 只读态的数据源）。
+///
+/// 只读。一次给全："我是谁（角色）、能做什么（六列能力）、演示模式开没开（含横幅与出口）、
+/// 是不是只读、助理的范围是什么"。界面的横幅、禁用态、只读标记都从这里来。
+///
+/// **没有"设置角色"的命令**：角色是启动配置的事实（`DRAFTLINK_GOVERNANCE_ROLE`），
+/// 运行期改授权是治理模块明令禁止的 fail-open 形态（见 `governance_access_from_env`）。
+#[tauri::command]
+pub fn governance_state(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    Ok(render(&governance_state_json(&shell)))
+}
+
+/// `open_presentation`：开启演示模式（**只有主持人**；开完全员只读）。
+///
+/// 被拒时把 `Presentation::open` 给的理由**原样**返回（外壳不写第二份话术）。
+/// 成功后直接返回**最新的治理状态** —— 前端拿到就能重画横幅，不需要再猜何时刷新。
+#[tauri::command]
+pub fn open_presentation(state: SharedShell<'_>) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    shell.open_presentation()?;
+    Ok(render(&governance_state_json(&shell)))
+}
+
+/// `close_presentation`：**一键盘退出**演示模式（任何角色都能退 —— 出口不绑在"谁开的"上）。
+///
+/// 返回最新的治理状态（`presentation.active` 会变回 false）。重复退出不报错（幂等）。
+#[tauri::command]
+pub fn close_presentation(state: SharedShell<'_>) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let _was_active = shell.close_presentation();
+    Ok(render(&governance_state_json(&shell)))
+}
+
 /// `export_evidence_pack_text`：取证包 JSON 文本（§5.3）。
 ///
 /// ⚠️ 这是**会话视图**（单文件 JSON），不是规范交付物。
@@ -932,6 +1021,10 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::build_set_comment_op,
             $crate::ipc::build_remove_comment_op,
             $crate::ipc::comments,
+            // G-86 的 ③ 剩余（第 88 轮）：治理状态通路 + 演示模式（横幅 / 只读态的数据源）。
+            $crate::ipc::governance_state,
+            $crate::ipc::open_presentation,
+            $crate::ipc::close_presentation,
             // G-79（第 75 轮）：把外部锚另存一份到别处 —— 用户点得到的交付入口。
             $crate::ipc::deliver_anchor_copy,
         ]

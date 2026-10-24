@@ -36,6 +36,12 @@ export interface EffectIntentPanelProps {
   readonly initial?: EffectIntentList;
   /** 宿主在清单变化后要做的事（例如刷新迁移清单里那一列）。 */
   readonly onChanged?: (list: EffectIntentList) => void;
+  /**
+   * 全局只读（治理状态给的）：只读时仍可**看**清单，但写入口变灰并说明原因。
+   *
+   * 为什么不是"点了再被外壳拒"：两种体验的差别是产品要求 —— 后者让用户以为按钮坏了。
+   */
+  readonly readOnly?: boolean;
 }
 
 /** 把一条意图渲染成一行（导出出来是为了让判据直接验"这一行说了什么"）。 */
@@ -51,7 +57,7 @@ export function intentRowText(view: EffectIntentView): string {
 }
 
 export function EffectIntentPanel(props: EffectIntentPanelProps): JSX.Element {
-  const { bridge, initial, onChanged } = props;
+  const { bridge, initial, onChanged, readOnly } = props;
   const [list, setList] = useState<EffectIntentList | null>(initial ?? null);
   const [reason, setReason] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -136,6 +142,12 @@ export function EffectIntentPanel(props: EffectIntentPanelProps): JSX.Element {
         投影到剪映时，每条意图会变成**占位片段**；效果师看到的是片段名（下面每条都给出会写成什么）。
       </p>
 
+      {readOnly === true ? (
+        <p className="effect-intents__readonly" data-testid="effect-intents-readonly">
+          只读：现在不能标注意图（演示模式或你的角色没有结构编辑权限）—— 看治理条上的出口说明。
+        </p>
+      ) : null}
+
       {reason !== null ? (
         <p className="effect-intents__error" role="alert" data-testid="effect-intents-error">
           {reason}
@@ -151,6 +163,9 @@ export function EffectIntentPanel(props: EffectIntentPanelProps): JSX.Element {
         className="effect-intents__form"
         onSubmit={(event) => {
           event.preventDefault();
+          if (readOnly === true) {
+            return;
+          }
           void annotate();
         }}
       >
@@ -178,7 +193,7 @@ export function EffectIntentPanel(props: EffectIntentPanelProps): JSX.Element {
             onChange={(event) => setAtSeconds(event.target.value)}
           />
         </label>
-        <button type="submit" disabled={busy}>
+        <button type="submit" disabled={busy || readOnly === true}>
           标注
         </button>
       </form>
@@ -196,7 +211,11 @@ export function EffectIntentPanel(props: EffectIntentPanelProps): JSX.Element {
             {group.items.map((item) => (
               <li key={item.intentId} data-testid={`effect-intent-${item.intentId}`}>
                 <span>{intentRowText(item)}</span>
-                <button type="button" onClick={() => void remove(item.intentId)} disabled={busy}>
+                <button
+                  type="button"
+                  onClick={() => void remove(item.intentId)}
+                  disabled={busy || readOnly === true}
+                >
                   删除
                 </button>
               </li>

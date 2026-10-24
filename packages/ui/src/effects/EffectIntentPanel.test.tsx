@@ -84,6 +84,19 @@ describe('EffectIntentPanel', () => {
     expect(html).toContain('尚未读取');
   });
 
+  it('只读时写明原因并禁用写入口（不是"点了再被拒"）', () => {
+    const html = renderToStaticMarkup(
+      <EffectIntentPanel
+        bridge={neverCalledBridge()}
+        initial={parseEffectIntents(JSON.stringify(listing))}
+        readOnly
+      />,
+    );
+    expect(html).toContain('只读');
+    expect(html).toContain('不能标注意图');
+    expect(html).toContain('disabled');
+  });
+
   it('一行文字包含：会写成什么名字 + 时间点（效果师照做不迷路）', () => {
     const parsed = parseEffectIntents(JSON.stringify(listing));
     const first = parsed.intents[0];

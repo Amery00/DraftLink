@@ -86,6 +86,20 @@ describe('CommentPanel', () => {
     expect(html).toContain('尚未读取');
   });
 
+  it('只读时写明原因并禁用写入口（不是"点了再被拒"）', () => {
+    const html = renderToStaticMarkup(
+      <CommentPanel
+        bridge={neverCalledBridge()}
+        initial={parseComments(JSON.stringify(listing))}
+        readOnly
+      />,
+    );
+    expect(html).toContain('只读');
+    expect(html).toContain('不能写批注');
+    // 写入口被禁用（`disabled` 出现在渲染结果里才是事实，靠"点了会报错"不算）。
+    expect(html).toContain('disabled');
+  });
+
   it('一行文字包含正文 + 时间点（导出函数与面板用的是同一份）', () => {
     const parsed = parseComments(JSON.stringify(listing));
     const first = parsed.comments[0];

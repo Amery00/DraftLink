@@ -37,6 +37,8 @@ import type { LayoutIssue } from './timeline/layout';
 import { EffectIntentsSection } from './shell/EffectIntentsSection';
 import { CommentsSection } from './shell/CommentsSection';
 import { AnchorDeliverySection } from './shell/AnchorDeliverySection';
+import { GovernanceBar } from './shell/GovernanceBar';
+import { useGovernance } from './shell/useGovernance';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
 const RULER_HEIGHT_PX = 28;
@@ -58,6 +60,14 @@ export function App(): JSX.Element {
   const [playing, setPlaying] = useState(false);
   /** 布局诊断（由 Timeline 算出后回传）：缺失派生这类硬错误必须进提示条，绝不静默。 */
   const [layoutIssues, setLayoutIssues] = useState<readonly LayoutIssue[]>([]);
+  /**
+   * 治理状态（G-86 的 ③ 剩余）：角色 / 演示模式 / 只读态。
+   *
+   * 只读时要**如实**反映到写入口上（批注 / 效果意图面板的按钮变灰并说明原因）——
+   * "按钮能点、点了被拒"与"按钮不能点、并告诉你去哪退出"是两种体验，后者才是产品要求。
+   */
+  const governance = useGovernance();
+  const readOnly = governance.state?.readOnly ?? false;
 
   // 演示用的本地播放头推进（30fps 的整数微秒近似：每 33ms 推 33ms）。
   // 注意：**不是**时间基准实现 —— 真实播放走内核/解码器时钟（B2 阶段），这里只为让画面有动静。
@@ -222,6 +232,23 @@ export function App(): JSX.Element {
 
       <RepairBanner notices={notices} onDismiss={dismissAllNotices} />
 
+      {/*
+        治理条（G-86 的 ③ 剩余 / 第 88 轮）：角色 + 演示模式横幅（含 Esc 出口）+ 只读态。
+        它读的是外壳 `governance_state`（能力逐项来自内核矩阵），界面**不自己推**权限。
+        只读态会传给下面两个写入面板（批注 / 效果意图），让"不能写"在按钮上也是事实。
+      */}
+      <GovernanceBar
+        state={governance.state}
+        reason={governance.reason}
+        busy={governance.busy}
+        onOpenPresentation={() => {
+          void governance.openPresentation();
+        }}
+        onClosePresentation={() => {
+          void governance.closePresentation();
+        }}
+      />
+
       <div className="dl-app__stage">
         <div className="dl-ruler" style={{ height: `${RULER_HEIGHT_PX}px` }}>
           {rulerMarks.map((mark) => (
@@ -258,14 +285,14 @@ export function App(): JSX.Element {
         不在外壳里显示的是一句"为什么没有桥"。挂在这里而不是嵌进演示数据里：
         它的数据**只**来自外壳命令，与上面那份演示用只读状态无关。
       */}
-      <EffectIntentsSection />
+      <EffectIntentsSection readOnly={readOnly} />
 
       {/*
         批注面板（G-86 的 ③ 第一块 / WS5-04）：与效果意图同一个形态（自带宿主探测）。
         它写的是**不进交付物**的批注 —— 投影器不读它，所以观众也能写；
         这条边界在界面上也写出来了（面板顶部那一句），不留给用户猜。
       */}
-      <CommentsSection />
+      <CommentsSection readOnly={readOnly} />
 
       {/*
         外部锚交付（G-79 的入口）：与上面那段同一个形态 —— 探不到外壳就显示

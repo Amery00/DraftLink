@@ -705,3 +705,58 @@ body {
   padding: 3px 0;
   border-top: 1px solid var(--dl-border);
 }
+/* ---------------------------------------------------------------------------
+ * 治理条（G-86 的 ③ 剩余 / 第 88 轮）：角色 / 只读标记 / 演示模式横幅（含出口）。
+ * 横幅用醒目的颜色且**始终带出口按钮**：设计文档 §8 风险 18「不隐藏出口」。
+ * ------------------------------------------------------------------------- */
+.governance {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 12px;
+  background: var(--dl-bg-elevated);
+  border-bottom: 1px solid var(--dl-border);
+  font-size: 12px;
+}
+
+.governance__line {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.governance__role {
+  color: var(--dl-text-dim);
+}
+
+.governance__readonly {
+  color: var(--dl-danger);
+  border: 1px solid var(--dl-danger);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+.governance__banner {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--dl-danger);
+}
+
+.governance__error {
+  color: var(--dl-danger);
+  white-space: pre-wrap;
+  margin: 2px 0;
+}
+
+.governance__hint {
+  color: var(--dl-soft-lock);
+  margin: 2px 0;
+}
+
+/* 只读面板里的说明（与治理条同一句话术来源：能照做） */
+.comments__readonly,
+.effect-intents__readonly {
+  color: var(--dl-danger);
+  margin: 4px 0;
+}

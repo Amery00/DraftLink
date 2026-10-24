@@ -19,6 +19,8 @@ export interface CommentsSectionProps {
    * 有了这个入口，"在外壳里"与"不在外壳里"两条分支都能在 `node` 测试环境里被渲染出来。
    */
   readonly opening?: CommentBridgeOpening;
+  /** 全局只读（来自治理状态）：只读时面板可看清单，但写入口变灰并说明原因。 */
+  readonly readOnly?: boolean;
 }
 
 export function CommentsSection(props: CommentsSectionProps): JSX.Element {
@@ -41,7 +43,7 @@ export function CommentsSection(props: CommentsSectionProps): JSX.Element {
       <p className="comments__host" data-testid="comments-host">
         外壳：{opening.why}
       </p>
-      <CommentPanel bridge={opening.bridge} />
+      <CommentPanel bridge={opening.bridge} readOnly={props.readOnly === true} />
     </>
   );
 }

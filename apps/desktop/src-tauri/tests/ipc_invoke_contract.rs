@@ -445,3 +445,116 @@ fn snake_case_comment_keys_are_rejected_with_the_reason_that_proves_the_rule() {
         "拒绝理由要原样钉住（它是「键写错了」这件事唯一的可见证据）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 治理状态通路 + 演示模式（G-86 的 ③ 剩余；第 88 轮）
+// ---------------------------------------------------------------------------
+
+/// 取一个**必填字段**（缺了就是断言失败并点名，而不是在一个看不出原因的索引上 panic）。
+///
+/// 为什么不用 `value["key"]`：`serde_json::Value` 的索引语法也会触发
+/// `clippy::indexing_slicing`（本仓 `-D warnings` 下即失败）—— 用 `get` + 显式 `panic`
+/// 才能让"缺字段"的失败信息指向字段名。
+fn required<'a>(value: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    value
+        .get(key)
+        .unwrap_or_else(|| panic!("缺少字段 `{key}`：{value}"))
+}
+
+#[test]
+fn the_governance_state_lists_the_six_capabilities_and_the_presentation_fields() {
+    let app = shell_app();
+    let window = webview(&app);
+    let text = invoke_text(&window, "governance_state", serde_json::json!({}))
+        .expect("治理状态命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("必须是 JSON");
+    // 假外壳的默认身份 = 主持人（与生产默认一致）。
+    assert_eq!(required(&parsed, "role").as_str(), Some("host"));
+    assert!(required(&parsed, "role_label")
+        .as_str()
+        .is_some_and(|label| label.contains("主持人")));
+    // 六列能力**逐列**都在（前端解析器缺任何一列就报错）。
+    let capabilities = required(&parsed, "capabilities")
+        .as_object()
+        .expect("capabilities 必须是对象");
+    for key in [
+        "edit_structure",
+        "edit_properties",
+        "comment",
+        "annotate_effect_intent",
+        "freeze_and_project",
+        "open_presentation",
+    ] {
+        assert!(
+            capabilities
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .is_some(),
+            "能力里必须有 `{key}`：{text}"
+        );
+    }
+    // 演示模式默认关；只读态 false。
+    let presentation = required(&parsed, "presentation");
+    assert_eq!(
+        presentation.get("active").and_then(|value| value.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        presentation.get("opened_by"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        parsed.get("read_only").and_then(|value| value.as_bool()),
+        Some(false)
+    );
+}
+
+#[test]
+fn opening_the_presentation_turns_the_state_read_only_and_closing_restores_it() {
+    let app = shell_app();
+    let window = webview(&app);
+
+    let opened = invoke_text(&window, "open_presentation", serde_json::json!({}))
+        .expect("主持人可开演示模式");
+    let parsed: serde_json::Value = serde_json::from_str(&opened).expect("必须是 JSON");
+    let presentation = required(&parsed, "presentation");
+    assert_eq!(
+        presentation.get("active").and_then(|value| value.as_bool()),
+        Some(true)
+    );
+    // 横幅必须写清状态与出口（一键盘退出、不隐藏出口）。
+    let banner = presentation
+        .get("banner")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        banner.contains("全员只读") && banner.contains("Esc"),
+        "横幅要写清状态与出口：{banner}"
+    );
+    assert_eq!(
+        presentation
+            .get("opened_by")
+            .and_then(|value| value.as_str()),
+        Some("local-actor")
+    );
+    assert_eq!(
+        parsed.get("read_only").and_then(|value| value.as_bool()),
+        Some(true),
+        "演示模式是全局只读（含主持人）"
+    );
+
+    let closed = invoke_text(&window, "close_presentation", serde_json::json!({}))
+        .expect("退出必须成功（任何角色都能退）");
+    let parsed: serde_json::Value = serde_json::from_str(&closed).expect("必须是 JSON");
+    assert_eq!(
+        required(&parsed, "presentation")
+            .get("active")
+            .and_then(|value| value.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        parsed.get("read_only").and_then(|value| value.as_bool()),
+        Some(false)
+    );
+}
