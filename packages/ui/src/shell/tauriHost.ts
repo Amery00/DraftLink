@@ -25,6 +25,8 @@ import { createCommentBridge } from '../comments/commentModel';
 import type { CommentBridge } from '../comments/commentModel';
 import { createGovernanceBridge } from './governance';
 import type { GovernanceBridge } from './governance';
+import { createTimelineBridge } from './timelineView';
+import type { TimelineBridge } from './timelineView';
 
 /**
  * 探测宿主所需的最小接口面。
@@ -110,6 +112,26 @@ export function openGovernanceBridge(scope: unknown = currentScope()): Governanc
     return { ok: false, reason: probe.why };
   }
   return { ok: true, why: probe.why, bridge: createGovernanceBridge(guardedInvoke) };
+}
+
+/**
+ * 时间线桥的打开结果（第 89 轮：真派生快照 + 段落归属 + 应用 op）。
+ *
+ * 与前面三个桥同一个形态：**探不到外壳就返回一句人话**，而 `App` 用它决定
+ * "这一屏是外壳的真实快照，还是演示数据" —— 那件事必须让用户看得见，
+ * 不能让"浏览器里预览"与"真实工程"长得一模一样。
+ */
+export type TimelineBridgeOpening =
+  | { readonly ok: true; readonly why: string; readonly bridge: TimelineBridge }
+  | { readonly ok: false; readonly reason: string };
+
+/** 打开时间线桥（探测逻辑仍是同一份 [`probeHost`]）。 */
+export function openTimelineBridge(scope: unknown = currentScope()): TimelineBridgeOpening {
+  const probe = probeHost(scope);
+  if (probe.kind !== 'shell') {
+    return { ok: false, reason: probe.why };
+  }
+  return { ok: true, why: probe.why, bridge: createTimelineBridge(guardedInvoke) };
 }
 
 /**

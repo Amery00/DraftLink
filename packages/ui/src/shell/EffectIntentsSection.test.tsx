@@ -19,6 +19,7 @@ function fakeBridge(): ShellBridge {
     annotate: async () => '"op"',
     remove: async () => '"op"',
     deliverAnchors: async () => '{}',
+    applyOp: async () => {},
   };
 }
 

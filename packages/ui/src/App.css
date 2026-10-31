@@ -23,6 +23,8 @@
   --dl-warn: #ff8f3f;
   --dl-danger: #ff5d5d;
   --dl-soft-lock: #7ad1c4;
+  /* 段落归属（G-86 的 ③ 最后一块）：与软占用、presence 都是不同的紫，避免"两个不同事实看起来一样"。 */
+  --dl-owner: #c4a8ff;
   --dl-ruler-height: 28px;
 }
 
@@ -759,4 +761,175 @@ body {
 .effect-intents__readonly {
   color: var(--dl-danger);
   margin: 4px 0;
+}
+
+/* =========================================================================
+ * 第 89 轮：时间线接上真实快照（数据来源 / 只读提示 / 段落徽章 / 归属入口）
+ * ========================================================================= */
+
+/* --- 数据来源标记（顶栏）--------------------------------------------------- */
+
+.dl-app__source {
+  font-weight: 400;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 5px;
+}
+
+/* 真数据：与"演示"必须在视觉上**不同**（一句话看不出来时，颜色是第二道防线）。 */
+.dl-app__source--shell {
+  color: var(--dl-soft-lock);
+  border: 1px solid var(--dl-soft-lock);
+}
+
+.dl-app__source--demo {
+  color: var(--dl-ghost);
+  border: 1px dashed var(--dl-ghost);
+}
+
+/* 读快照失败：必须显眼（退回演示数据是"用户会误以为是自己工程"的那种错）。 */
+.dl-app__source-error {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--dl-danger);
+  background: rgba(255, 93, 93, 0.12);
+  border-bottom: 1px solid var(--dl-danger);
+  font-size: 12px;
+}
+
+/* --- 时间线只读提示 -------------------------------------------------------- */
+
+.dl-timeline__readonly {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--dl-soft-lock);
+  background: rgba(122, 209, 196, 0.08);
+  border-bottom: 1px solid var(--dl-soft-lock);
+  font-size: 12px;
+}
+
+/* 只读态的光标：让人一眼看出"这里不能拖"。 */
+.dl-timeline--readonly .dl-clip {
+  cursor: default;
+}
+
+/* --- 段落归属徽章（G-86 的 ③ 最后一块）----------------------------------- */
+
+/* 整层不吃指针事件：段落所有权是软提示，徽章绝不可能变成锁（§7）。 */
+.dl-segments {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.dl-segment {
+  position: absolute;
+  /* 区间标记只画一条底边，不覆盖片段（覆盖会让人以为那一段被选中）。 */
+  border-bottom: 2px dashed var(--dl-owner);
+}
+
+.dl-segment__chip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: rgba(196, 168, 255, 0.92);
+  color: #1a1428;
+  border-radius: 0 3px 3px 0;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* --- 段落归属的写入入口 ---------------------------------------------------- */
+
+.segment-owner {
+  border-top: 1px solid var(--dl-border);
+  background: var(--dl-bg-elevated);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.segment-owner__header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.segment-owner__header h2 {
+  font-size: 13px;
+  margin: 0;
+}
+
+.segment-owner__hint {
+  margin: 0;
+  color: var(--dl-text-dim);
+  font-size: 12px;
+}
+
+.segment-owner__form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.segment-owner__form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--dl-text-dim);
+}
+
+.segment-owner__form input,
+.segment-owner__form select {
+  background: var(--dl-bg-track);
+  border: 1px solid var(--dl-border);
+  color: var(--dl-text);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.segment-owner__form button {
+  background: var(--dl-bg-track);
+  color: var(--dl-text);
+  border: 1px solid var(--dl-border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.segment-owner__form button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.segment-owner__notice {
+  margin: 0;
+  color: var(--dl-soft-lock);
+  font-size: 12px;
+}
+
+.segment-owner__error {
+  margin: 0;
+  color: var(--dl-danger);
+  font-size: 12px;
+}
+
+.segment-owner__readonly,
+.segment-owner__empty {
+  margin: 0;
+  color: var(--dl-danger);
+  font-size: 12px;
+}
+
+.segment-owner__count {
+  color: var(--dl-text-dim);
+  font-size: 12px;
 }

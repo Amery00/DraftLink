@@ -11,7 +11,7 @@
 
 import { useCallback, useState } from 'react';
 import type { JSX } from 'react';
-import { commentRowText, parseComments, submitComment } from './commentModel';
+import { commentRowText, parseComments, submitComment, submitCommentRemoval } from './commentModel';
 import type { CommentBridge, CommentDraft, CommentList, CommentView } from './commentModel';
 import { secondsToMicros } from '../model/format';
 
@@ -138,13 +138,19 @@ export function CommentPanel(props: CommentPanelProps): JSX.Element {
   const remove = useCallback(
     async (commentId: string) => {
       setBusy(true);
+      const outcome = await submitCommentRemoval(bridge, commentId);
+      if (!outcome.ok) {
+        setBusy(false);
+        setReason(outcome.reason);
+        setNotice(null);
+        return;
+      }
       try {
-        await bridge.removeComment(commentId);
         const parsed = parseComments(await bridge.listComments());
         setList(parsed);
         onChanged?.(parsed);
         setReason(null);
-        setNotice(`已请求删除 ${commentId}`);
+        setNotice(`已删除 ${commentId}（op 已提交给外壳）`);
       } catch (error) {
         setReason(error instanceof Error ? error.message : String(error));
       } finally {

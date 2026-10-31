@@ -17,6 +17,7 @@ import './App.css';
 import { createDemoProject, DEMO_SOFT_LOCK_CLIP_ID } from './model/demoProject';
 import type { RepairNotice } from './model/types';
 import { TRACK_KIND_SEQUENCE } from './model/types';
+import type { RenderProject } from './model/render';
 import { fromMicros } from './model/rational';
 import { Timeline } from './timeline/Timeline';
 import type { MoveIntentRequest } from './timeline/Timeline';
@@ -39,6 +40,8 @@ import { CommentsSection } from './shell/CommentsSection';
 import { AnchorDeliverySection } from './shell/AnchorDeliverySection';
 import { GovernanceBar } from './shell/GovernanceBar';
 import { useGovernance } from './shell/useGovernance';
+import { SegmentOwnerSection } from './shell/SegmentOwnerSection';
+import { useTimelineView } from './shell/useTimelineView';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
 const RULER_HEIGHT_PX = 28;
@@ -48,8 +51,18 @@ const MIN_PX_PER_SECOND = 8;
 const MAX_PX_PER_SECOND = 800;
 
 export function App(): JSX.Element {
-  // 已确认状态：演示期内只读（真实运行时来自内核快照，UI 绝不改写它）。
-  const project = useMemo(() => createDemoProject(), []);
+  // 演示数据：**只在**没有外壳快照时用（浏览器预览 / 外壳读快照失败）。
+  // 它是完整的模型（`Project`），因此拖动意图那条通路仍然按它构造 —— 但只在演示态可达。
+  const demoProject = useMemo(() => createDemoProject(), []);
+  /**
+   * 时间线视图（第 89 轮）：接上外壳时是 `derive_snapshot` 的**真实派生快照**
+   * （含段落归属 ⇒ 段落徽章有真数据）；没接上时退回演示数据，并且**界面上说清楚**
+   * 现在看的是哪一种（顶栏的「数据来源」）。
+   */
+  const timelineView = useTimelineView();
+  const liveView = timelineView.view;
+  const project: RenderProject = liveView?.project ?? demoProject;
+  const usingShellSnapshot = liveView !== null;
   const [pxPerSecond, setPxPerSecond] = useState(80);
   const [scrollLeftPx, setScrollLeftPx] = useState(0);
   const [intentSet, setIntentSet] = useState<UiIntentSet>(EMPTY_INTENT_SET);
@@ -88,8 +101,10 @@ export function App(): JSX.Element {
   /** 拖动 → 意图：这是本文件唯一会「记住」用户编辑的地方，且记住的只是意图，不是模型。 */
   const handleMoveIntent = useCallback(
     (request: MoveIntentRequest) => {
+      // 意图要用**完整的模型**（锚点/属性都在里面），因此这里固定用演示工程：
+      // 接上外壳时时间线是**只读**的（拖动被 Timeline 挡掉），这条路径不可达。
       const result = buildMoveIntent({
-        project,
+        project: demoProject,
         clipId: request.clipId,
         toTrackId: request.toTrackId,
         pointerContentX: request.pointerContentX,
@@ -121,7 +136,7 @@ export function App(): JSX.Element {
         setLocalNotices((previousNotices) => [...previousNotices, ...result.repairs]);
       }
     },
-    [intentSet, project, pxPerSecond],
+    [demoProject, intentSet, pxPerSecond],
   );
 
   /** 模拟「内核 ack 到达」：清空未确认意图与本地提示（真实实现由同步层回调驱动）。 */
@@ -199,6 +214,19 @@ export function App(): JSX.Element {
         <div className="dl-app__title">
           {project.name}
           <span className="dl-app__badge">阶段 0 · 纵切骨架</span>
+          {/*
+            数据来源（第 89 轮）：**必须**显示。演示数据与真实工程长得一模一样，
+            不写出来就等于让用户以为"浏览器预览里一切正常"（G-88 的注释里已为
+            "空清单 vs 拿不到外壳"付过一次代价，这里是同一族）。
+          */}
+          <span
+            className={
+              usingShellSnapshot ? 'dl-app__source dl-app__source--shell' : 'dl-app__source dl-app__source--demo'
+            }
+            data-testid="data-source"
+          >
+            {usingShellSnapshot ? '数据来源：外壳实时快照（只读）' : '数据来源：演示数据（未连外壳）'}
+          </span>
         </div>
         <div className="dl-app__meta">
           <span>model {project.modelVersion}</span>
@@ -208,7 +236,7 @@ export function App(): JSX.Element {
           <span>
             分辨率 {project.resolutionWidth}×{project.resolutionHeight} · {project.colorSpace}
           </span>
-          <span>未确认意图 {pendingCount}</span>
+          <span>未确认意图 {liveView?.pendingIntentCount ?? pendingCount}</span>
         </div>
         <div className="dl-app__actions">
           <button type="button" onClick={() => setPlaying((value) => !value)}>
@@ -220,6 +248,11 @@ export function App(): JSX.Element {
           <button type="button" onClick={() => setPxPerSecond((value) => clamp(value * 1.5, MIN_PX_PER_SECOND, MAX_PX_PER_SECOND))}>
             放大
           </button>
+          {timelineView.opening.ok ? (
+            <button type="button" onClick={() => void timelineView.refresh()} disabled={timelineView.busy}>
+              刷新快照
+            </button>
+          ) : null}
           {/* 这两个按钮模拟内核/同步层的回传，证明「ack 后本地意图消失、修复提示接管」这条链路。 */}
           <button type="button" onClick={simulateAck} disabled={pendingCount === 0}>
             模拟内核 ack
@@ -229,6 +262,16 @@ export function App(): JSX.Element {
           </button>
         </div>
       </header>
+
+      {/*
+        读外壳快照失败时必须**当场**说出来（而不是静默退回演示数据）：
+        否则用户会以为屏幕上画的是自己的工程。
+      */}
+      {timelineView.reason !== null ? (
+        <p className="dl-app__source-error" role="alert" data-testid="snapshot-error">
+          读取外壳快照失败：{timelineView.reason} —— 下面显示的是**演示数据**，不是你的工程。
+        </p>
+      ) : null}
 
       <RepairBanner notices={notices} onDismiss={dismissAllNotices} />
 
@@ -264,21 +307,44 @@ export function App(): JSX.Element {
         </div>
         <Timeline
           project={project}
-          pendingIntents={toPendingIntents(intentSet)}
+          pendingIntents={usingShellSnapshot ? [] : toPendingIntents(intentSet)}
           pxPerSecond={pxPerSecond}
           scrollLeftPx={scrollLeftPx}
           onScrollChange={setScrollLeftPx}
           onMoveIntent={handleMoveIntent}
           onSelectClip={setSelectedClipId}
-          softLocks={softLocks}
-          cursors={[localCursor, peerCursor]}
-          ranges={[peerRange]}
+          /*
+            软占用 / 光标 / 区间（presence）仍然只有演示数据：presence 的网络通路
+            在 B1 之后才有消费者，这里不拿演示用的假协作者去污染真实快照。
+          */
+          softLocks={usingShellSnapshot ? [] : softLocks}
+          cursors={usingShellSnapshot ? [] : [localCursor, peerCursor]}
+          ranges={usingShellSnapshot ? [] : [peerRange]}
           notices={[]}
           onDismissNotices={dismissAllNotices}
           onLayoutIssues={setLayoutIssues}
           showIssueList={false}
+          /*
+            真实快照 = **只读**：拖动意图那条通路还没接到外壳的 op 提交（B1/B2），
+            继续允许拖动只会产出"看起来生效、其实没提交"的幽灵态。
+          */
+          readOnly={usingShellSnapshot}
         />
       </div>
+
+      {/*
+        段落归属的写入入口（G-86 的 ③ 最后一块 / 第 89 轮）：没有它，时间线上的
+        段落徽章就只能显示演示数据里的名字。写完之后它会让 App **重读快照**，
+        于是"改完归属 ⇒ 徽章立刻变"走的是同一条真数据通路。
+      */}
+      <SegmentOwnerSection
+        opening={timelineView.opening}
+        view={liveView}
+        onChanged={() => {
+          void timelineView.refresh();
+        }}
+        readOnly={readOnly}
+      />
 
       {/*
         效果意图面板（G-84 + G-88）：它自带宿主探测 —— 在外壳里是一条真桥，
@@ -314,7 +380,9 @@ export function App(): JSX.Element {
             : pendingIntentSummary.map((item) => `${item.clipId} ${item.text}`).join('；')}
         </span>
         <span className="dl-app__hint">
-          拖动片段：松手前是幽灵态（虚线 + 半透明）；序列型按顺序落位，时间型改位置；软占用只是提示，不阻止你编辑。
+          {usingShellSnapshot
+            ? '时间线是外壳的真实派生快照（只读）：拖动编辑要等 B1/B2 的 op 提交通路；段落归属、批注、效果意图各有自己的写入入口。'
+            : '拖动片段：松手前是幽灵态（虚线 + 半透明）；序列型按顺序落位，时间型改位置；软占用只是提示，不阻止你编辑。'}
         </span>
       </footer>
     </div>

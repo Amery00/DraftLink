@@ -17,6 +17,7 @@ function fakeBridge(): CommentBridge {
     listComments: async () => '{"count":0,"comments":[]}',
     comment: async () => '"op"',
     removeComment: async () => '"op"',
+    applyOp: async () => {},
   };
 }
 

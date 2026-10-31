@@ -115,6 +115,13 @@ pub fn apply_remote(state: SharedShell<'_>, op: String) -> IpcResult<String> {
 }
 
 /// `derive_snapshot`：前端渲染的唯一位置来源（ADR-0003）。
+///
+/// # 出参的键名是 **snake_case**（第 89 轮补全）
+///
+/// 这一层刻意不做 `rename_all`：前端解析器读的就是内核侧的字段名（`track_id` /
+/// `owner_hint` / `frame_rate`…），两端**共用一套词**才不会出现"这里叫 a、那里叫 b"。
+/// 这与入参的 camelCase 规则并不矛盾 —— 入参归 Tauri 的 `#[tauri::command]` 管，
+/// 出参是我们自己 `render` 的 JSON 文本。
 #[tauri::command]
 pub fn derive_snapshot(state: SharedShell<'_>) -> IpcResult<String> {
     let shell = lock(&state)?;
@@ -128,6 +135,12 @@ pub fn derive_snapshot(state: SharedShell<'_>) -> IpcResult<String> {
                 ("kind", Json::str(format!("{:?}", track.kind))),
                 ("index", Json::Int(i64::from(track.index))),
                 ("locked", Json::Bool(track.locked)),
+                // 空串 = 没有归属（与 proto3 的 string 无 presence 同一条约定；
+                // 前端把它读成 `undefined`，于是"没有归属"不会被画成一个空徽章）。
+                (
+                    "owner_hint",
+                    Json::str(track.owner_hint.clone().unwrap_or_default()),
+                ),
                 (
                     "spans",
                     Json::Array(
@@ -156,6 +169,17 @@ pub fn derive_snapshot(state: SharedShell<'_>) -> IpcResult<String> {
         .collect();
     Ok(render(&Json::object(vec![
         ("project_id", Json::str(snapshot.project_id)),
+        ("project_name", Json::str(snapshot.project_name)),
+        ("model_version", Json::str(snapshot.model_version)),
+        (
+            "resolution_width",
+            Json::Int(i64::from(snapshot.resolution_width)),
+        ),
+        (
+            "resolution_height",
+            Json::Int(i64::from(snapshot.resolution_height)),
+        ),
+        ("color_space", Json::str(snapshot.color_space)),
         (
             "frame_rate",
             draftlink_sync::op_json::rational_json(snapshot.frame_rate),
@@ -1027,6 +1051,9 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::close_presentation,
             // G-79（第 75 轮）：把外部锚另存一份到别处 —— 用户点得到的交付入口。
             $crate::ipc::deliver_anchor_copy,
+            // G-86 的 ③ 最后一块（第 89 轮）：段落归属的写入入口 ——
+            // 没有它，"段落徽章"就没有任何真实数据可显示（只有演示数据）。
+            $crate::ipc::build_set_track_owner_op,
         ]
     };
 }
@@ -1086,6 +1113,23 @@ pub fn build_move_op(
         draftlink_model::Anchor::head(),
     )
     .map_err(|e| e.to_string())?;
+    Ok(draftlink_sync::op_json::op_to_text(&op))
+}
+
+/// `build_set_track_owner_op`：设置/清除一条轨道的**段落归属**（段落徽章的数据来源）。
+///
+/// 与其它 `build_*` 命令同一个形状：只**构造** op（opId 与逻辑时钟由外壳分配），
+/// 应用由前端随后调 `apply_op` 完成。`owner_hint` 可省略 / `null` / 空串 ⇒ 清除归属。
+#[tauri::command]
+pub fn build_set_track_owner_op(
+    state: SharedShell<'_>,
+    track_id: String,
+    owner_hint: Option<String>,
+) -> IpcResult<String> {
+    let mut shell = lock(&state)?;
+    let op = shell
+        .build_set_track_owner_op(&track_id, owner_hint)
+        .map_err(|e| e.to_string())?;
     Ok(draftlink_sync::op_json::op_to_text(&op))
 }
 

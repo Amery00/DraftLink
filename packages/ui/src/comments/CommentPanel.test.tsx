@@ -46,6 +46,9 @@ function neverCalledBridge(): CommentBridge {
     removeComment: async () => {
       throw new Error('服务端渲染不跑 effect ⇒ 不该调用 removeComment');
     },
+    applyOp: async () => {
+      throw new Error('服务端渲染不跑 effect ⇒ 不该调用 applyOp');
+    },
   };
 }
 

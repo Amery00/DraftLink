@@ -73,6 +73,31 @@ export const SHELL_COMMANDS = {
   governanceState: { command: 'governance_state', args: [] },
   openPresentation: { command: 'open_presentation', args: [] },
   closePresentation: { command: 'close_presentation', args: [] },
+
+  // --- 时间线快照 + 段落归属（G-86 的 ③ 最后一块；第 89 轮）--------------------
+  /**
+   * 读派生快照（外壳 `derive_snapshot`：工程元数据 + 轨道/归属 + 派生区间）。
+   *
+   * 它是 **ADR-0003 说的"前端渲染的唯一位置来源"**，在 2026-10 之前**没有消费者** ——
+   * 时间线一直画 `demoProject.ts` 的演示数据。第 89 轮把它接上，"段落徽章"才有真数据。
+   */
+  timelineSnapshot: { command: 'derive_snapshot', args: [] },
+  /**
+   * 设置/清除一条轨道的**段落归属**（徽章显示的那个名字）。
+   *
+   * `ownerHint` 传 `null` = 清除归属（空串语义由外壳归一，界面不另立一套）。
+   */
+  setTrackOwner: { command: 'build_set_track_owner_op', args: ['trackId', 'ownerHint'] },
+  /**
+   * **应用**一条已构造好的 op（入参是 op 的 JSON 文本）。
+   *
+   * # 为什么它是第 89 轮才补上的（G-98）
+   *
+   * 此前界面上所有写入口都只调 `build_*` 命令拿到 op 文本就结束了 ——
+   * **op 从未被交给外壳**。症状是"点了标注/批注，清单永远不变"，
+   * 而界面当时还写着"op 已交给外壳"（一句假话）。缺的就是这一条命令。
+   */
+  applyOp: { command: 'apply_op', args: ['op'] },
 } as const;
 
 /** 标注一条意图时实际发出去的参数（微秒已在调用方换算好）。 */
@@ -151,4 +176,22 @@ export function setCommentArgs(input: SetCommentArgsInput): Record<string, unkno
 /** 删除一条批注时实际发出去的参数。 */
 export function removeCommentArgs(commentId: string): Record<string, unknown> {
   return { commentId };
+}
+
+/**
+ * 设置段落归属时实际发出去的参数（**唯一一处**：判据要能问出实际的键）。
+ *
+ * `ownerHint` 传 `null` = 清除归属。"空串算不算没给"由外壳归一（规则只住一处），
+ * 这里不 trim —— 与 [`deliverAnchorCopyArgs`] 同一条纪律。
+ */
+export function setTrackOwnerArgs(
+  trackId: string,
+  ownerHint: string | null,
+): Record<string, unknown> {
+  return { trackId, ownerHint };
+}
+
+/** 应用一条 op 时实际发出去的参数（op 的 JSON 文本由外壳的 `build_*` 命令产生）。 */
+export function applyOpArgs(opJson: string): Record<string, unknown> {
+  return { op: opJson };
 }

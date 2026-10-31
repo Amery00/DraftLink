@@ -13,13 +13,15 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { JSX, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
-import type { Project, RepairNotice, Track, TrackKind } from '../model/types';
-import { TRACK_KIND_SEQUENCE, isDeleted } from '../model/types';
+import type { RepairNotice, TrackKind } from '../model/types';
+import { TRACK_KIND_SEQUENCE } from '../model/types';
+import type { RenderProject, RenderTrack } from '../model/render';
 import { add, div, formatRational, fromMicros, lt } from '../model/rational';
 import type { GhostLayoutEntry, LayoutIssue, PendingIntent, Placement, TimelineLayout } from './layout';
 import { computeTimelineLayout, microsToRational } from './layout';
 import type { PresenceCursor, PresenceRange, SoftLock } from './PresenceLayer';
 import { PresenceLayer } from './PresenceLayer';
+import { SegmentBadgeLayer } from './SegmentBadgeLayer';
 import { RepairBanner } from './RepairBanner';
 
 /** 方向键一次移动的像素量（无鼠标时的可达性路径；也用于键盘微调）。 */
@@ -58,7 +60,11 @@ export interface MoveIntentRequest {
 }
 
 export interface TimelineProps {
-  readonly project: Project;
+  /**
+   * 渲染视图（见 `model/render.ts`）：演示态是 `demoProject` 的完整工程，
+   * 接上外壳时是 `derive_snapshot` 的只读快照。**两种来源都只用来画**。
+   */
+  readonly project: RenderProject;
   /** 未确认意图（幽灵态来源）。 */
   readonly pendingIntents: readonly PendingIntent[];
   readonly pxPerSecond: number;
@@ -69,6 +75,12 @@ export interface TimelineProps {
   readonly trackHeightPx?: number;
   readonly onMoveIntent: (request: MoveIntentRequest) => void;
   readonly onSelectClip?: (clipId: string) => void;
+  /**
+   * **只读**（第 89 轮）：接上外壳真快照时编辑通路还没接（拖动意图只存在于演示态），
+   * 因此这里必须**真的**禁止拖动/键盘微调，而不是继续产出"看起来生效、其实没提交"的意图。
+   * 段落的归属徽章仍然显示（它是只读信息）。
+   */
+  readonly readOnly?: boolean;
   /** 软占用提示（**不阻塞编辑**，见 PresenceLayer 注释）。 */
   readonly softLocks?: readonly SoftLock[];
   /** 协作者光标与区间高亮（presence 不落库、不参与收敛，WS2-03）。 */
@@ -90,7 +102,7 @@ export interface TimelineProps {
   readonly showIssueList?: boolean;
 }
 
-function findTrack(project: Project, trackId: string): Track | undefined {
+function findTrack(project: RenderProject, trackId: string): RenderTrack | undefined {
   return project.tracks.find((track) => track.trackId === trackId);
 }
 
@@ -135,6 +147,7 @@ export function Timeline(props: TimelineProps): JSX.Element {
     onDismissNotices,
     onLayoutIssues,
     showIssueList,
+    readOnly,
   } = props;
 
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -242,6 +255,13 @@ export function Timeline(props: TimelineProps): JSX.Element {
       if (event.button !== 0) {
         return;
       }
+      // 只读态：**连拖动都不开始**。继续拖会产出一条永远不会被提交的意图 ——
+      // 那正是"看起来生效、其实没发生"，比直接禁止更糟（第 89 轮）。
+      if (readOnly === true) {
+        setSelectedClipId(clipId);
+        onSelectClip?.(clipId);
+        return;
+      }
       // 指针捕获：拖动过程中即使指针离开元素或窗口，事件仍回到本元素（快速拖动事件不丢）。
       event.currentTarget.setPointerCapture(event.pointerId);
       setDrag({
@@ -258,7 +278,7 @@ export function Timeline(props: TimelineProps): JSX.Element {
       setSelectedClipId(clipId);
       onSelectClip?.(clipId);
     },
-    [contentXOf, onSelectClip],
+    [contentXOf, onSelectClip, readOnly],
   );
 
   const handlePointerMove = useCallback(
@@ -320,13 +340,23 @@ export function Timeline(props: TimelineProps): JSX.Element {
         return;
       }
       event.preventDefault();
+      if (readOnly === true) {
+        // 只读态：键盘微调也不许产出意图（与拖动同一条理由）。
+        return;
+      }
       emit(clipId, trackId, 0, step, `键盘微调 ${step}px（轨道「${trackId}」）`);
     },
-    [emit],
+    [emit, readOnly],
   );
 
   return (
-    <section className="dl-timeline">
+    <section className={readOnly === true ? 'dl-timeline dl-timeline--readonly' : 'dl-timeline'}>
+      {readOnly === true ? (
+        <p className="dl-timeline__readonly" data-testid="timeline-readonly">
+          只读快照：现在是外壳的**真实派生结果**（来自 `derive_snapshot`），但拖动/键盘编辑还没接到外壳
+          —— 因此这里不产生任何意图。批注、效果意图、段落归属都有各自的写入入口（在下面）。
+        </p>
+      ) : null}
       {notices !== undefined && notices.length > 0 ? (
         <RepairBanner
           notices={notices}
@@ -405,6 +435,13 @@ export function Timeline(props: TimelineProps): JSX.Element {
             </div>
           ))}
 
+          {/*
+            段落归属徽章（G-86 的 ③ 最后一块 / 第 89 轮）：画在片段**之上**的一层，
+            自己不吃指针事件 ⇒ 它不可能把"软约束"变成"锁"。
+            区间来自 `layout.rows` 的片段位置（与片段本身同一套像素）。
+          */}
+          <SegmentBadgeLayer rows={layout.rows} />
+
           <PresenceLayer
             cursors={cursors ?? []}
             ranges={ranges ?? []}
@@ -451,7 +488,7 @@ function GhostClip(props: { readonly ghost: GhostLayoutEntry }): JSX.Element {  
  * 缺 `derived` 的邻居被跳过（不猜位置）——最终落点仍以内核修复结果为准。
  */
 function resolveDragAnchor(
-  project: Project,
+  project: RenderProject,
   trackId: string,
   movingClipId: string,
   pointerContentX: number,
@@ -462,7 +499,11 @@ function resolveDragAnchor(
   // 否则"落点"和"锚点判定"会用两套精度，判出来的前后关系与实际落点可能不一致。
   const pointerMicros = microsToRational(Math.trunc(pointerContentX * (1_000_000 / pxPerSecond)));
   for (const clip of project.clips) {
-    if (clip.trackId !== trackId || isDeleted(clip) || clip.clipId === movingClipId) {
+    if (clip.trackId !== trackId || clip.clipId === movingClipId) {
+      continue;
+    }
+    // `deletedBy` 缺失 = 只含活片段的渲染视图（外壳快照）；非空 = 已删除（演示数据）。
+    if (clip.deletedBy !== undefined && clip.deletedBy !== '') {
       continue;
     }
     if (clip.derived === undefined) {

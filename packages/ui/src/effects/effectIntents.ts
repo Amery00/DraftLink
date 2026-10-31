@@ -13,7 +13,7 @@
  *    命令名与参数键住在 [`../shell/shellContract.ts`](../shell/shellContract.ts)（两端一致由脚本判）。
  */
 
-import { SHELL_COMMANDS, deliverAnchorCopyArgs, removeEffectIntentArgs, setEffectIntentArgs } from '../shell/shellContract';
+import { SHELL_COMMANDS, applyOpArgs, deliverAnchorCopyArgs, removeEffectIntentArgs, setEffectIntentArgs } from '../shell/shellContract';
 import { secondsToMicros } from '../model/format';
 
 // 时间量的换算与显示只有一处实现（第 87 轮抽到 `model/format.ts`，批注面板同样用它）。
@@ -52,7 +52,7 @@ export interface EffectIntentDraft {
   readonly trackHint: string | null;
 }
 
-/** 外壳桥：四个命令一一对应（标注 / 删除 / 列出 / 把锚另存到别处）。 */
+/** 外壳桥：五个命令一一对应（标注 / 删除 / 列出 / 把锚另存到别处 / **应用 op**）。 */
 export interface ShellBridge {
   /** `effect_intents` → 清单 JSON 文本。 */
   list(): Promise<string>;
@@ -66,6 +66,16 @@ export interface ShellBridge {
    * `destDir` **必须由用户给出**：外壳没有默认值（默认放在工程旁边正是零保护的位置）。
    */
   deliverAnchors(destDir: string): Promise<string>;
+  /**
+   * `apply_op` → 把上一步构造的 op **真的交给外壳**（G-98，第 89 轮）。
+   *
+   * # 为什么这条命令曾经不存在、以及为什么它必须存在
+   *
+   * 在此之前，面板拿到 `build_*` 返回的 op 文本就结束了 —— op **从未被提交**，
+   * 于是"点了标注，清单永远不变"，而界面还写着"op 已交给外壳"（一句假话）。
+   * 现在写入路径是 构造 → 应用 两步，缺任何一步都不算"写进去了"。
+   */
+  applyOp(opJson: string): Promise<void>;
 }
 
 /** 宿主注入的真实调用函数（`@tauri-apps/api` 的 `invoke`，或它的等价物）。 */
@@ -103,6 +113,12 @@ export function createShellBridge(invoke: InvokeFn): ShellBridge {
         await invoke(SHELL_COMMANDS.deliverAnchors.command, deliverAnchorCopyArgs(destDir)),
         SHELL_COMMANDS.deliverAnchors.command,
       );
+    },
+    async applyOp(opJson: string): Promise<void> {
+      const text = await invoke(SHELL_COMMANDS.applyOp.command, applyOpArgs(opJson));
+      // 返回值是 `ApplyOutcome` 文本；这里只判"它是一段文本"（界面不需要细节，
+      // 但一次静默的坏返回不能变成"写进去了"）。
+      asText(text, SHELL_COMMANDS.applyOp.command);
     },
   };
 }
@@ -222,7 +238,12 @@ export type AnnotateOutcome =
   | { readonly ok: false; readonly reason: string };
 
 /**
- * 提交一次标注（把"调用 → 取理由"这段逻辑从组件里拿出来，好让判据覆盖它）。
+ * 提交一次标注（把"调用 → 应用 → 取理由"这段逻辑从组件里拿出来，好让判据覆盖它）。
+ *
+ * # 两步：构造 → 应用（G-98，第 89 轮）
+ *
+ * `annotate` 只拿到 op 文本；**必须**再 `applyOp` 才算写进去了。此前缺的正是第二步 ——
+ * 于是"标注成功"只是拿到了一段谁也没消费的 JSON。
  *
  * 失败理由**原样**用外壳给的那一句：外壳的理由已经点名了角色与缺失的能力
  * （例如「效果师 没有「结构编辑」权限……你可以批注」），界面再包一层话术只会失真。
@@ -237,6 +258,22 @@ export async function submitAnnotation(
   }
   try {
     const opJson = await bridge.annotate({ ...draft, kind: trimmedKind });
+    await bridge.applyOp(opJson);
+    return { ok: true, opJson };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason };
+  }
+}
+
+/** 删除一条效果意图：同样两步（构造 → 应用），否则"删了"只是拿到一段文本。 */
+export async function submitEffectIntentRemoval(
+  bridge: ShellBridge,
+  intentId: string,
+): Promise<AnnotateOutcome> {
+  try {
+    const opJson = await bridge.remove(intentId);
+    await bridge.applyOp(opJson);
     return { ok: true, opJson };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

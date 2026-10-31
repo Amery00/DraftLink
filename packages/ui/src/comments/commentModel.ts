@@ -18,7 +18,7 @@
  *    东西，真实接线在 [`../shell/tauriHost.ts`](../shell/tauriHost.ts)。
  */
 
-import { SHELL_COMMANDS, removeCommentArgs, setCommentArgs } from '../shell/shellContract';
+import { SHELL_COMMANDS, applyOpArgs, removeCommentArgs, setCommentArgs } from '../shell/shellContract';
 import { formatAt } from '../model/format';
 
 /** 一条批注（外壳 `comments` 命令的每一行）。 */
@@ -58,7 +58,7 @@ export interface CommentDraft {
   readonly resolved: boolean;
 }
 
-/** 外壳桥：三条命令一一对应（写入 / 删除 / 列出）。 */
+/** 外壳桥：四条命令一一对应（写入 / 删除 / 列出 / **应用 op**）。 */
 export interface CommentBridge {
   /** `comments` → 清单 JSON 文本。 */
   listComments(): Promise<string>;
@@ -66,6 +66,13 @@ export interface CommentBridge {
   comment(draft: CommentDraft): Promise<string>;
   /** `build_remove_comment_op` → op JSON 文本。 */
   removeComment(commentId: string): Promise<string>;
+  /**
+   * `apply_op` → 把构造好的 op **真的交给外壳**（G-98，第 89 轮）。
+   *
+   * 缺这一步时，"写批注"只拿到了 op 文本 —— 批注从未进入状态，
+   * 而界面写着"已写好"。这与效果意图那一侧是**同一条缺陷**（同一轮一起修的）。
+   */
+  applyOp(opJson: string): Promise<void>;
 }
 
 /** 宿主注入的真实调用函数（`@tauri-apps/api` 的 `invoke`，或它的等价物）。 */
@@ -99,6 +106,10 @@ export function createCommentBridge(invoke: InvokeFn): CommentBridge {
         await invoke(SHELL_COMMANDS.removeComment.command, removeCommentArgs(commentId)),
         SHELL_COMMANDS.removeComment.command,
       );
+    },
+    async applyOp(opJson: string): Promise<void> {
+      const text = await invoke(SHELL_COMMANDS.applyOp.command, applyOpArgs(opJson));
+      asText(text, SHELL_COMMANDS.applyOp.command);
     },
   };
 }
@@ -241,7 +252,7 @@ export type CommentOutcome =
   | { readonly ok: false; readonly reason: string };
 
 /**
- * 提交一次批注（把"调用 → 取理由"这段逻辑从组件里拿出来，好让判据覆盖它）。
+ * 提交一次批注：**构造 → 应用**（G-98，第 89 轮）。
  *
  * 空正文在这里**本地拦一次**（内核还会终局拒绝一次 —— 两层都有，不是重复：
  * 界面这一层给出可照做的提示，内核那一层保证**任何来源**的空批注都进不来）。
@@ -260,6 +271,23 @@ export async function submitComment(
   }
   try {
     const opJson = await bridge.comment({ ...draft, text });
+    // 第二步：真的交出去。缺它的话，批注只存在于一段没人消费的 JSON 里。
+    await bridge.applyOp(opJson);
+    return { ok: true, opJson };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason };
+  }
+}
+
+/** 删除一条批注：同样两步（构造 → 应用）。 */
+export async function submitCommentRemoval(
+  bridge: CommentBridge,
+  commentId: string,
+): Promise<CommentOutcome> {
+  try {
+    const opJson = await bridge.removeComment(commentId);
+    await bridge.applyOp(opJson);
     return { ok: true, opJson };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

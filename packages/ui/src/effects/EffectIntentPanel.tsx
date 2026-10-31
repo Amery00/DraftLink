@@ -16,6 +16,7 @@ import {
   groupByKind,
   parseEffectIntents,
   submitAnnotation,
+  submitEffectIntentRemoval,
 } from './effectIntents';
 import type {
   EffectIntentDraft,
@@ -98,30 +99,34 @@ export function EffectIntentPanel(props: EffectIntentPanelProps): JSX.Element {
     };
     setBusy(true);
     const outcome = await submitAnnotation(bridge, draft);
-    setBusy(false);
     if (!outcome.ok) {
+      setBusy(false);
       setReason(outcome.reason);
       setNotice(null);
       return;
     }
     setReason(null);
-    setNotice('已标注（op 已交给外壳，等它被接受后刷新清单）');
-  }, [atSeconds, bridge, kind, label]);
+    setNotice('已标注并应用（op 已提交给外壳）；正在刷新清单…');
+    // 应用之后**立刻刷新清单**：不刷新的话用户会看到"标注成功但清单里没有"，
+    // 那正是第 89 轮修掉的那类"看起来发生了、其实没发生"（G-98）。
+    await refresh();
+  }, [atSeconds, bridge, kind, label, refresh]);
 
   const remove = useCallback(
     async (intentId: string) => {
       setBusy(true);
-      try {
-        await bridge.remove(intentId);
-        setReason(null);
-        setNotice(`已请求删除 ${intentId}`);
-      } catch (error) {
-        setReason(error instanceof Error ? error.message : String(error));
-      } finally {
+      const outcome = await submitEffectIntentRemoval(bridge, intentId);
+      if (!outcome.ok) {
         setBusy(false);
+        setReason(outcome.reason);
+        setNotice(null);
+        return;
       }
+      setReason(null);
+      setNotice(`已请求删除 ${intentId}（op 已提交给外壳）；正在刷新清单…`);
+      await refresh();
     },
-    [bridge],
+    [bridge, refresh],
   );
 
   const groups = list === null ? [] : groupByKind(list);

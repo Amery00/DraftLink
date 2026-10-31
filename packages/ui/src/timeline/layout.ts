@@ -1,7 +1,8 @@
 /**
  * DraftLink · 时间线布局（纯函数，无 React、无副作用）
  *
- * 职责：把 `Project` 的轨道/片段 + 未确认意图，算成屏幕布局（每条轨道上每个片段的 x/width，
+ * 职责：把渲染视图（`RenderProject`：工程元数据 + 轨道 + 派生区间）的轨道/片段 + 未确认意图，
+ * 算成屏幕布局（每条轨道上每个片段的 x/width，
  * 含缩放与滚动偏移）。**这是 UI 里唯一允许把微秒变像素的地方**，其余组件只消费结果。
  *
  * 追踪条目：
@@ -20,8 +21,9 @@
  * 只对确认态位置已知的片段生效（见 deriveSequenceStarts 的注释）。
  */
 
-import type { Anchor, Clip, Project, Rational, RepairNotice, Track, TrackKind } from '../model/types';
+import type { Anchor, Rational, RepairNotice, TrackKind } from '../model/types';
 import { TRACK_KIND_SEQUENCE } from '../model/types';
+import type { RenderClip, RenderProject, RenderTrack } from '../model/render';
 import { add, formatRational, fromMicros, gte, lt, toFrames, toMicrosWhole } from '../model/rational';
 
 /** 默认轨道行高（px）。真实工作台会做「紧凑/舒适」两档（阶段 1），本包只给一档。 */
@@ -199,17 +201,23 @@ function clampWidth(durationMicros: number, pxPerSecond: number): number {
 }
 
 /** 活动片段（未删除）按输入顺序。原型期**不重排**：顺序即内核给出的顺序（见 README 原型取舍）。 */
-function activeClipsOfTrack(project: Project, trackId: string): Clip[] {
-  const result: Clip[] = [];
+function activeClipsOfTrack(project: RenderProject, trackId: string): RenderClip[] {
+  const result: RenderClip[] = [];
   for (const clip of project.clips) {
-    if (clip.trackId === trackId && clip.deletedBy === '') {
-      result.push(clip);
+    if (clip.trackId !== trackId) {
+      continue;
     }
+    // `deletedBy` 缺失 = 这份渲染视图天生只含活片段（外壳快照就是这样）；
+    // 演示数据里它是必填字段。两种来源用同一条判定，避免"按来源分支"。
+    if (clip.deletedBy !== undefined && clip.deletedBy !== '') {
+      continue;
+    }
+    result.push(clip);
   }
   return result;
 }
 
-function findClip(project: Project, clipId: string): Clip | undefined {
+function findClip(project: RenderProject, clipId: string): RenderClip | undefined {
   for (const clip of project.clips) {
     if (clip.clipId === clipId) {
       return clip;
@@ -223,7 +231,10 @@ function findClip(project: Project, clipId: string): Clip | undefined {
  * 序列型优先用 derived.duration（派生引擎的结果），确认态下缺失即报错；
  * 时间型可以用 clip.duration（proto 注释：duration 是 source_out - source_in 的派生缓存）。
  */
-function durationOfConfirmed(clip: Clip, track: Track): { duration: Rational } | { issue: LayoutIssue } {
+function durationOfConfirmed(
+  clip: RenderClip,
+  track: RenderTrack,
+): { duration: Rational } | { issue: LayoutIssue } {
   if (clip.derived !== undefined) {
     if (lt(clip.derived.duration, fromMicros(1))) {
       return {
@@ -247,13 +258,13 @@ function durationOfConfirmed(clip: Clip, track: Track): { duration: Rational } |
       },
     };
   }
-  if (lt(clip.duration, fromMicros(1))) {
+  if (clip.duration === undefined || lt(clip.duration, fromMicros(1))) {
     return {
       issue: {
         code: 'duration_invalid',
         clipId: clip.clipId,
         trackId: track.trackId,
-        message: `片段「${clip.clipId}」的时长 ${formatRational(clip.duration)} 不合法（必须 > 0），已跳过渲染。`,
+        message: `片段「${clip.clipId}」的时长缺失或不合法（必须 > 0），已跳过渲染。`,
       },
     };
   }
@@ -261,7 +272,10 @@ function durationOfConfirmed(clip: Clip, track: Track): { duration: Rational } |
 }
 
 /** 确认态起点：序列型只认 derived.start；时间型认 derived.start，缺失则退回 clip 的锚点语义（0）并报 start_missing。 */
-function startOfConfirmed(clip: Clip, track: Track): { start: Rational } | { issue: LayoutIssue } {
+function startOfConfirmed(
+  clip: RenderClip,
+  track: RenderTrack,
+): { start: Rational } | { issue: LayoutIssue } {
   if (clip.derived !== undefined) {
     return { start: clip.derived.start };
   }
@@ -327,7 +341,7 @@ function deriveSequenceStarts(
  */
 function resolveAnchorIndex(
   anchor: Anchor,
-  ordered: readonly Clip[],
+  ordered: readonly RenderClip[],
   trackId: string,
 ): { readonly index: number } | { readonly issue: LayoutIssue } {
   if (anchor.clipId === '') {
@@ -348,11 +362,11 @@ function resolveAnchorIndex(
 }
 
 /** 取片段时长用于**预览**：derived 优先，其次 clip.duration；两者都非法则返回 undefined（调用点报诊断）。 */
-function previewDuration(clip: Clip): Rational | undefined {
+function previewDuration(clip: RenderClip): Rational | undefined {
   if (clip.derived !== undefined && gte(clip.derived.duration, fromMicros(1))) {
     return clip.derived.duration;
   }
-  if (gte(clip.duration, fromMicros(1))) {
+  if (clip.duration !== undefined && gte(clip.duration, fromMicros(1))) {
     return clip.duration;
   }
   return undefined;
@@ -366,7 +380,7 @@ function previewDuration(clip: Clip): Rational | undefined {
  * @param options 缩放 / 滚动 / 行高
  */
 export function computeTimelineLayout(
-  project: Project,
+  project: RenderProject,
   pendingIntents: readonly PendingIntent[] = [],
   options: LayoutOptions = { pxPerSecond: DEFAULT_PX_PER_SECOND, scrollLeftPx: 0 },
 ): TimelineLayout {
@@ -378,7 +392,7 @@ export function computeTimelineLayout(
 
   // 2) 确认态：每条轨道算出片段列表（跳过无法定位的片段，绝不猜）。
   const confirmedByTrack = new Map<string, ClipLayoutEntry[]>();
-  const confirmedClipsByTrack = new Map<string, Clip[]>();
+  const confirmedClipsByTrack = new Map<string, RenderClip[]>();
   for (const track of orderedTracks) {
     const clips = activeClipsOfTrack(project, track.trackId);
     const entries: ClipLayoutEntry[] = [];
@@ -447,7 +461,7 @@ export function computeTimelineLayout(
     }
 
     const crossTrack = targetTrack.trackId !== clip.trackId;
-    const committedOnTarget: readonly Clip[] = confirmedClipsByTrack.get(targetTrack.trackId) ?? [];
+    const committedOnTarget: readonly RenderClip[] = confirmedClipsByTrack.get(targetTrack.trackId) ?? [];
     // 跨轨移动时，目标轨道上还没有这个片段；同轨移动时先摘掉它再插回，得到「松手后的顺序」。
     const base = crossTrack ? [...committedOnTarget] : committedOnTarget.filter((item) => item.clipId !== clip.clipId);
 
@@ -529,7 +543,7 @@ export function computeTimelineLayout(
     kind: track.kind,
     index: track.index,
     locked: track.locked,
-    ownerHint: track.ownerHint,
+    ownerHint: track.ownerHint ?? '',
     y: rowIndex * opts.trackHeightPx,
     height: opts.trackHeightPx,
     clips: confirmedByTrack.get(track.trackId) ?? [],
@@ -567,8 +581,8 @@ export function computeTimelineLayout(
 
 /** 在预览顺序里把「被拖动片段」插到指定下标（返回新数组，不改入参）。 */
 function insertSpanAt(
-  base: readonly Clip[],
-  moving: Clip,
+  base: readonly RenderClip[],
+  moving: RenderClip,
   duration: Rational,
   index: number,
 ): { readonly clipId: string; readonly duration: Rational }[] {

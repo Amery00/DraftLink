@@ -14,15 +14,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   SHELL_COMMANDS,
+  applyOpArgs,
   deliverAnchorCopyArgs,
   removeCommentArgs,
   removeEffectIntentArgs,
   setCommentArgs,
   setEffectIntentArgs,
+  setTrackOwnerArgs,
 } from './shellContract';
 import { createShellBridge } from '../effects/effectIntents';
 import { createCommentBridge } from '../comments/commentModel';
 import { createGovernanceBridge } from './governance';
+import { createTimelineBridge } from './timelineView';
 
 /** 记录调用的假 `invoke`（与 `tauriHost.test.ts` 里那个同形，刻意不共用：
  * 两处的注入点不同 —— 那边注入的是宿主通道，这边注入的是桥本身）。 */
@@ -71,9 +74,15 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.removeComment.args,
     ]);
     expect(SHELL_COMMANDS.listComments.args).toHaveLength(0);
+    // 第 89 轮：时间线快照 / 段落归属 / 应用 op
+    expect(SHELL_COMMANDS.timelineSnapshot.args).toHaveLength(0);
+    expect(Object.keys(setTrackOwnerArgs('track-video-1', '小李'))).toStrictEqual([
+      ...SHELL_COMMANDS.setTrackOwner.args,
+    ]);
+    expect(Object.keys(applyOpArgs('{"op":"x"}'))).toStrictEqual([...SHELL_COMMANDS.applyOp.args]);
   });
 
-  it('十条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
+  it('十三条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
     const { calls, invoke } = recordingInvoke();
     const bridge = createShellBridge(invoke);
     await bridge.list();
@@ -104,6 +113,11 @@ describe('SHELL_COMMANDS', () => {
     await governanceBridge.state();
     await governanceBridge.openPresentation();
     await governanceBridge.closePresentation();
+    // 时间线桥（第 89 轮）：读快照 / 设置段落归属 / 应用 op。
+    const timelineBridge = createTimelineBridge(invoke);
+    await timelineBridge.snapshot();
+    const ownerOp = await timelineBridge.setTrackOwner('track-video-1', '小李');
+    await timelineBridge.applyOp(ownerOp);
     expect(calls.map((call) => call.command)).toStrictEqual([
       SHELL_COMMANDS.list.command,
       SHELL_COMMANDS.annotate.command,
@@ -115,6 +129,9 @@ describe('SHELL_COMMANDS', () => {
       SHELL_COMMANDS.governanceState.command,
       SHELL_COMMANDS.openPresentation.command,
       SHELL_COMMANDS.closePresentation.command,
+      SHELL_COMMANDS.timelineSnapshot.command,
+      SHELL_COMMANDS.setTrackOwner.command,
+      SHELL_COMMANDS.applyOp.command,
     ]);
     // 而且发出去的键就是表里写的那个（`destDir`，不是 `dest_dir`）。
     expect(calls.at(3)?.args).toStrictEqual(deliverAnchorCopyArgs('E:\\交付'));
@@ -132,6 +149,9 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.governanceState.args,
       ...SHELL_COMMANDS.openPresentation.args,
       ...SHELL_COMMANDS.closePresentation.args,
+      ...SHELL_COMMANDS.timelineSnapshot.args,
+      ...SHELL_COMMANDS.setTrackOwner.args,
+      ...SHELL_COMMANDS.applyOp.args,
     ];
     for (const key of allKeys) {
       expect(key, `参数键 \`${key}\` 含下划线 —— Tauri 只认 camelCase`).not.toContain('_');
@@ -150,6 +170,9 @@ describe('SHELL_COMMANDS', () => {
       SHELL_COMMANDS.governanceState.command,
       SHELL_COMMANDS.openPresentation.command,
       SHELL_COMMANDS.closePresentation.command,
+      SHELL_COMMANDS.timelineSnapshot.command,
+      SHELL_COMMANDS.setTrackOwner.command,
+      SHELL_COMMANDS.applyOp.command,
     ];
     for (const name of names) {
       expect(name.length).toBeGreaterThan(0);

@@ -52,6 +52,9 @@ function neverCalledBridge(): ShellBridge {
     deliverAnchors: async () => {
       throw new Error('服务端渲染不跑 effect ⇒ 不该调用 deliverAnchors');
     },
+    applyOp: async () => {
+      throw new Error('服务端渲染不跑 effect ⇒ 不该调用 applyOp');
+    },
   };
 }
 

@@ -111,7 +111,8 @@ describe('submitAnnotation', () => {
     trackHint: null,
   };
 
-  it('成功时把 op JSON 原样交回（op 由外壳构造：opId 与时钟都归它）', async () => {
+  it('成功时把 op JSON 原样交回，并且 op **真的被应用**（G-98）', async () => {
+    const applied: string[] = [];
     const bridge: ShellBridge = {
       list: async () => JSON.stringify(oneIntent),
       annotate: async (received) => {
@@ -124,9 +125,14 @@ describe('submitAnnotation', () => {
       deliverAnchors: async () => {
         throw new Error('这些用例不判交付 ⇒ 不该调用 deliverAnchors');
       },
+      applyOp: async (opJson) => {
+        // 应用这一步是 G-98 的承重接线：拿到 op 之后必须真的交给外壳。
+        applied.push(opJson);
+      },
     };
     const outcome = await submitAnnotation(bridge, draft);
     expect(outcome).toEqual({ ok: true, opJson: '{"op":"ok"}' });
+    expect(applied).toStrictEqual(['{"op":"ok"}']);
   });
 
   it('空种类在本地就被拦下（远处报错的代价更大）', async () => {
@@ -139,6 +145,9 @@ describe('submitAnnotation', () => {
       // 交付锚（G-79）的入口与这些用例无关：假装"不该被调用"最诚实。
       deliverAnchors: async () => {
         throw new Error('这些用例不判交付 ⇒ 不该调用 deliverAnchors');
+      },
+      applyOp: async () => {
+        throw new Error('这条用例走不到应用那一步 ⇒ 不该调用 applyOp');
       },
     };
     const outcome = await submitAnnotation(bridge, { ...draft, kind: '   ' });
@@ -158,6 +167,9 @@ describe('submitAnnotation', () => {
       // 交付锚（G-79）的入口与这些用例无关：假装"不该被调用"最诚实。
       deliverAnchors: async () => {
         throw new Error('这些用例不判交付 ⇒ 不该调用 deliverAnchors');
+      },
+      applyOp: async () => {
+        throw new Error('这条用例走不到应用那一步 ⇒ 不该调用 applyOp');
       },
     };
     const outcome = await submitAnnotation(bridge, draft);

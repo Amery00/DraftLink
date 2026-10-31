@@ -173,6 +173,9 @@ describe('submitComment', () => {
       removeComment: async () => {
         throw new Error('不该被调用');
       },
+      applyOp: async () => {
+        throw new Error('空正文不该应用到外壳');
+      },
     };
     const outcome = await submitComment(bridge, draft({ text: '   ' }));
     expect(outcome.ok).toBe(false);
@@ -181,10 +184,10 @@ describe('submitComment', () => {
     }
   });
 
-  it('成功 ⇒ 返回外壳的 op JSON，且正文被 trim', async () => {
+  it('成功 ⇒ 返回外壳的 op JSON，正文被 trim，而且 op **真的被应用**（G-98）', async () => {
     // 用对象持有"发出去的那一份"：`let x = null` 在闭包里赋值时，TS 会把外面的 x
     // 窄化成 `null`（这里踩过一次 typecheck 红）。
-    const seen: { draft?: CommentDraft } = {};
+    const seen: { draft?: CommentDraft; applied?: readonly string[] } = { applied: [] };
     const bridge: CommentBridge = {
       listComments: async () => '{"count":0,"comments":[]}',
       comment: async (input) => {
@@ -192,10 +195,15 @@ describe('submitComment', () => {
         return '"op-json"';
       },
       removeComment: async () => '"op"',
+      applyOp: async (opJson) => {
+        // 没有这一步，批注只存在于一段没人消费的 JSON 里（第 89 轮修掉的那条缺陷）。
+        seen.applied = [...(seen.applied ?? []), opJson];
+      },
     };
     const outcome = await submitComment(bridge, draft({ text: '  这里再留半秒  ' }));
     expect(outcome).toEqual({ ok: true, opJson: '"op-json"' });
     expect(seen.draft?.text).toBe('这里再留半秒');
+    expect(seen.applied).toStrictEqual(['"op-json"']);
   });
 
   it('外壳拒绝 ⇒ 理由**原样**传回（不包第二层话术）', async () => {
@@ -205,6 +213,7 @@ describe('submitComment', () => {
         throw new Error('观众 没有「批注」权限（测试注入的理由）');
       },
       removeComment: async () => '"op"',
+      applyOp: async () => {},
     };
     const outcome = await submitComment(bridge, draft());
     expect(outcome.ok).toBe(false);

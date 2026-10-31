@@ -870,6 +870,61 @@ impl ShellState {
         }))
     }
 
+    /// **构造一条"设置段落归属"的 op**（G-86 的 ③ 最后一块：段落徽章的**数据来源**）。
+    ///
+    /// # 为什么是一场 read-modify-write，而不是一条"只改 owner"的窄 op
+    ///
+    /// 内核的 `SetTrack` 载荷是**整条轨道**（`SetTrackOp { track }`），没有字段级变体 ——
+    /// 那是契约的形状，不是这里图省事。因此外壳拿**合成视图**里的当前轨道，只替换
+    /// `owner_hint`，其余字段（层序、锁态、轨道类型）逐字保留：否则"设个归属"会顺手
+    /// 把轨道结构改回某个旧版本，而那种缺陷的表现是"我只是写了名字，轨道却跳了位"。
+    ///
+    /// # 空串 = 清除归属
+    ///
+    /// 模型的 `owner_hint` 是 `Option<String>`，而 wire 契约（proto3）里没有 presence，
+    /// 用空串表示"没有值" ⇒ 前端传空串/全空格就是**清除**，不会被存成一条
+    /// `owner_hint = ""` 的"看起来有归属"的状态。
+    ///
+    /// # 它仍然走 [`Self::build_local`]
+    ///
+    /// 归属是**结构**（`adjudicate` 把它归到 `Capability::EditStructure`）⇒ 权限矩阵照常
+    /// 管得住：观众/效果师会被拒（可见理由），助理受轨道范围限制。
+    pub fn build_set_track_owner_op(
+        &mut self,
+        track_id: &str,
+        owner_hint: Option<String>,
+    ) -> Result<Op, ShellError> {
+        let mut track = self
+            .store()
+            .timeline
+            .tracks
+            .values()
+            .find(|track| track.track_id == track_id)
+            .cloned()
+            .ok_or_else(|| ShellError::Rejected {
+                reason: format!(
+                    "没有轨道 `{track_id}` —— 可用的轨道：{}。\
+                     段落归属必须写在一条真实存在的轨道上（拼错 id 会静默变成一个没人看得见的归属）",
+                    self.store()
+                        .timeline
+                        .tracks
+                        .values()
+                        .map(|track| track.track_id.clone())
+                        .collect::<Vec<String>>()
+                        .join(", ")
+                ),
+            })?;
+        track.owner_hint = owner_hint.and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.build_local(Operation::SetTrack(draftlink_model::SetTrackOp { track }))
+    }
+
     /// **治理状态快照**（G-86 的 ③ 的"界面知道我是谁"那一跳）。
     ///
     /// 界面用它决定：横幅显示什么、哪些入口要禁用、只读态怎么标。
@@ -1026,9 +1081,15 @@ impl ShellState {
     #[must_use]
     pub fn derive_snapshot(&self) -> DerivedSnapshot {
         let store = self.session.compose();
+        let project = &store.timeline.project;
         DerivedSnapshot {
-            project_id: store.timeline.project.project_id.clone(),
-            frame_rate: store.timeline.project.frame_rate,
+            project_id: project.project_id.clone(),
+            project_name: project.name.clone(),
+            model_version: project.model_version.clone(),
+            resolution_width: project.resolution_width,
+            resolution_height: project.resolution_height,
+            color_space: project.color_space.clone(),
+            frame_rate: project.frame_rate,
             tracks: store
                 .timeline
                 .tracks
@@ -1038,6 +1099,9 @@ impl ShellState {
                     kind: t.kind,
                     index: t.index,
                     locked: t.locked,
+                    // 原样透出模型的 `owner_hint`：徽章显示的是**模型里那个人**，
+                    // 不是外壳按角色/配置编出来的名字（那就成了第二份真相）。
+                    owner_hint: t.owner_hint.clone(),
                     spans: store.timeline.derive_track(&t.track_id),
                 })
                 .collect(),
@@ -1624,10 +1688,32 @@ impl EvidencePack {
 }
 
 /// 派生快照：外壳 → 前端的唯一位置来源。
+///
+/// # 第 89 轮：它从"位置"扩成"**能画出整条时间线**"（G-86 的 ③ 最后一块）
+///
+/// 此前它只带 `project_id` / 帧率 / 轨道与派生区间 —— 前端因此画不出"真实的"时间线
+/// （工程名、分辨率、色彩空间、**段落归属**都没有），于是 `App.tsx` 一直喂
+/// `demoProject.ts` 的演示数据（交接文档把这条写成了诚实边界）。
+/// 补上这些字段之后，界面才有资格说"这一屏来自外壳的派生引擎"。
+///
+/// **刻意不带的字段**（说明理由，免得下一个人以为漏了）：素材引用、属性表、锚点、
+/// 删除标记 —— 渲染一层根本不需要它们，而"多带一份状态"就会多一处可能与内核
+/// 不一致的真相。前端拿到的是一份**只读视图**（`packages/ui/src/model/render.ts`
+/// 的 `RenderProject`），它连字段都不存在，因此"界面偷偷改了模型"在类型上写不出来。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DerivedSnapshot {
     /// 工程 id。
     pub project_id: String,
+    /// 工程名（顶栏显示；让用户确认"我看的是哪个工程"）。
+    pub project_name: String,
+    /// 模型版本（与 `.dlproj` / 取证包同一个值）。
+    pub model_version: String,
+    /// 分辨率宽。
+    pub resolution_width: u32,
+    /// 分辨率高。
+    pub resolution_height: u32,
+    /// 色彩空间（如 `bt709`）。
+    pub color_space: String,
     /// 帧率（前端换算像素时用，**不要**用浮点常量硬编码）。
     pub frame_rate: Rational,
     /// 每条轨道 + 其派生后的片段位置。
@@ -1647,6 +1733,11 @@ pub struct TrackSnapshot {
     pub index: u32,
     /// 是否"所有权提醒"（**不是锁**，前端不得据此禁用编辑）。
     pub locked: bool,
+    /// **段落归属**（G-86 的 ③ 最后一块："段落徽章"要显示的那个名字）。
+    ///
+    /// `None` = 这条轨道没有归属（界面上不画徽章，**不猜一个"我"**）。
+    /// 它是模型的 `Track.owner_hint` 原样透出，而不是外壳另算的标签。
+    pub owner_hint: Option<String>,
     /// `(clip_id, DerivedSpan)`，已按轨道的语义真相排序。
     pub spans: Vec<(String, draftlink_model::DerivedSpan)>,
 }
@@ -2474,6 +2565,121 @@ mod tests {
         assert!(
             !state.rejected().is_empty(),
             "被拒绝的意图必须带可见说明（§1.2）"
+        );
+    }
+
+    #[test]
+    fn derive_snapshot_carries_the_project_meta_the_ui_header_needs() {
+        // 第 89 轮：顶栏（工程名 / 模型版本 / 分辨率 / 色彩空间）必须来自外壳。
+        // 否则界面只能继续显示 `demoProject.ts` 的演示工程名 —— 那正是交接文档里
+        // "UI 的时间线仍是演示数据"这条诚实边界。
+        let state = ShellState::new("alice");
+        let snapshot = state.derive_snapshot();
+        assert_eq!(snapshot.project_id, "proj-skeleton");
+        assert_eq!(snapshot.project_name, "纵切骨架");
+        assert!(
+            !snapshot.model_version.is_empty(),
+            "模型版本不能是空串（它要与 .dlproj / 取证包对得上）"
+        );
+        assert_eq!(snapshot.model_version, state.model_version());
+        assert_eq!(snapshot.resolution_width, 1920);
+        assert_eq!(snapshot.resolution_height, 1080);
+        assert_eq!(snapshot.color_space, "bt709");
+        // 骨架轨道**没有**归属：界面不许猜一个名字（猜了就会画出一个假徽章）。
+        for track in &snapshot.tracks {
+            assert_eq!(
+                track.owner_hint, None,
+                "骨架轨道不该自带到段落归属：{track:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_owner_reaches_the_snapshot_and_can_be_cleared() {
+        // 段落徽章的**数据来源**：模型里的 `Track.owner_hint` 必须原样出现在快照里。
+        // 这条判据同时钉住三件容易漂移的事：
+        //   ① 首尾空格被去掉（否则徽章上那个人与清单里那个人"看起来不是同一个"）；
+        //   ② 空串 = 清除归属（proto3 没有 presence，空串就是"没有值"）；
+        //   ③ 其余轨道字段逐字保留（"设个归属"不许顺手改层序/锁态）。
+        let mut state = ShellState::new("alice");
+        let before = state.derive_snapshot();
+        let original = before
+            .tracks
+            .iter()
+            .find(|track| track.track_id == "track-video-1")
+            .cloned()
+            .unwrap_or_else(|| unreachable!("骨架里必须有视频轨"));
+
+        let op = state
+            .build_set_track_owner_op("track-video-1", Some("  小李 ".to_string()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&op);
+        let snapshot = state.derive_snapshot();
+        let track = snapshot
+            .tracks
+            .iter()
+            .find(|track| track.track_id == "track-video-1")
+            .unwrap_or_else(|| unreachable!("视频轨还在"));
+        assert_eq!(
+            track.owner_hint.as_deref(),
+            Some("小李"),
+            "归属必须原样进快照（徽章显示的就是这个字符串）"
+        );
+        assert_eq!(track.kind, original.kind, "设归属不许改轨道类型");
+        assert_eq!(track.index, original.index, "设归属不许改层序");
+        assert_eq!(track.locked, original.locked, "设归属不许改锁态");
+
+        let clear = state
+            .build_set_track_owner_op("track-video-1", Some("   ".to_string()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&clear);
+        let cleared = state.derive_snapshot();
+        let track = cleared
+            .tracks
+            .iter()
+            .find(|track| track.track_id == "track-video-1")
+            .unwrap_or_else(|| unreachable!("视频轨还在"));
+        assert_eq!(
+            track.owner_hint, None,
+            "空串/全空格 = 清除归属（不许存成一条看起来有归属的空串）"
+        );
+    }
+
+    #[test]
+    fn an_unknown_track_for_a_segment_owner_is_refused_with_the_available_ids() {
+        // 拼错轨道 id 的后果不该是"静默存了一条没人看得见的归属"：必须拒绝，并且
+        // 理由里给出**可照做**的东西（可用轨道 id）。
+        let mut state = ShellState::new("alice");
+        let error = state
+            .build_set_track_owner_op("track-nope", Some("小李".to_string()))
+            .err()
+            .unwrap_or_else(|| unreachable!("不存在的轨道必须被拒绝"));
+        let text = error.to_string();
+        assert!(
+            text.contains("track-nope"),
+            "拒绝理由必须点名那条不存在的轨道：{text}"
+        );
+        assert!(
+            text.contains("track-video-1"),
+            "拒绝理由必须列出可用轨道（否则用户只能猜）：{text}"
+        );
+    }
+
+    #[test]
+    fn a_viewer_cannot_set_a_segment_owner() {
+        // 归属是**结构**（`SetTrack` ⇒ `Capability::EditStructure`）⇒ 矩阵照常管得住。
+        // 如果它悄悄放行，矩阵里"观众只能看/批注"那一格就成了第二份真相。
+        use draftlink_sync::governance::{Access, GovernanceRole};
+        let mut state = ShellState::new("alice");
+        state.set_governance_access(Access::for_role(GovernanceRole::Viewer));
+        let error = state
+            .build_set_track_owner_op("track-video-1", Some("小李".to_string()))
+            .err()
+            .unwrap_or_else(|| unreachable!("观众不许改结构：设置归属必须被拒"));
+        let text = error.to_string();
+        assert!(
+            text.contains("结构编辑"),
+            "拒绝理由要点名缺的那一列能力（否则用户不知道找谁）：{text}"
         );
     }
 

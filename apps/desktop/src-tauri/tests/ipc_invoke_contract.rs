@@ -447,6 +447,168 @@ fn snake_case_comment_keys_are_rejected_with_the_reason_that_proves_the_rule() {
 }
 
 // ---------------------------------------------------------------------------
+// 时间线快照 + 段落归属（G-86 的 ③ 最后一块；第 89 轮）
+// ---------------------------------------------------------------------------
+
+/// `derive_snapshot` 的输出必须带齐**前端渲染一整条时间线**所需的字段。
+///
+/// 这一条与 `scripts/check-ui-shell-contract.mjs` 互补：脚本只判**入参**（命令名 + 参数键），
+/// **出参字段名**只有这里判得了 —— 而"出参少了字段"在界面上的表现是
+/// `undefined` / 空徽章，看起来像"还没有数据"而不是"两端没对齐"。
+#[test]
+fn the_timeline_snapshot_lists_the_fields_the_view_demands() {
+    let app = shell_app();
+    let window = webview(&app);
+    let text = invoke_text(&window, "derive_snapshot", serde_json::json!({}))
+        .expect("派生快照命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("快照必须是 JSON");
+
+    // `packages/ui/src/shell/timelineView.ts` 的解析器要求这些字段全在。
+    for key in [
+        "project_id",
+        "project_name",
+        "model_version",
+        "resolution_width",
+        "resolution_height",
+        "color_space",
+        "frame_rate",
+        "pending_intent_count",
+        "tracks",
+    ] {
+        assert!(
+            parsed.get(key).is_some(),
+            "快照必须有 `{key}`（前端解析器缺它就报错）：{text}"
+        );
+    }
+    assert_eq!(
+        parsed.get("project_name").and_then(|v| v.as_str()),
+        Some("纵切骨架")
+    );
+    // 帧率是有理数对象（**不许**是浮点秒）：前端要拿它做精确换算。
+    let frame_rate = required(&parsed, "frame_rate");
+    assert!(frame_rate.get("num").is_some() && frame_rate.get("den").is_some());
+
+    let tracks = parsed
+        .get("tracks")
+        .and_then(|value| value.as_array())
+        .expect("快照必须有 tracks 数组");
+    assert!(!tracks.is_empty(), "骨架至少有两条轨道");
+    let first = tracks.first().expect("上面刚断言过非空");
+    for key in ["track_id", "kind", "index", "locked", "owner_hint", "spans"] {
+        assert!(first.get(key).is_some(), "每条轨道必须有 `{key}`：{text}");
+    }
+    // 没有归属 = 空串（proto3 的 string 没有 presence；前端把它读成 undefined，
+    // 于是"没有归属"不会被画成一个空徽章）。
+    assert_eq!(
+        first.get("owner_hint").and_then(|value| value.as_str()),
+        Some(""),
+        "骨架轨道没有段落归属，owner_hint 应当是空串：{text}"
+    );
+}
+
+/// 设置段落归属：**参数键是 camelCase**，而且 op 被应用之后快照里真的看得见。
+#[test]
+fn the_segment_owner_command_takes_the_keys_the_front_end_sends_and_lands_in_the_snapshot() {
+    let app = shell_app();
+    let window = webview(&app);
+
+    // ① 键写成 snake_case ⇒ 原样的"缺键"错误（不是一句"命令不存在"）。
+    let error = invoke_text(
+        &window,
+        "build_set_track_owner_op",
+        serde_json::json!({ "track_id": "track-video-1", "owner_hint": "小李" }),
+    )
+    .expect_err("snake_case 的键必须被拒（Tauri v2 默认 camelCase）");
+    assert_eq!(
+        error,
+        serde_json::json!(
+            "invalid args `trackId` for command `build_set_track_owner_op`: \
+             command build_set_track_owner_op missing required key trackId"
+        ),
+        "拒绝理由要原样钉住"
+    );
+
+    // ② 键对了 ⇒ 拿到一条 op（由外壳分配 opId/时钟）。
+    let op_text = invoke_text(
+        &window,
+        "build_set_track_owner_op",
+        serde_json::json!({ "trackId": "track-video-1", "ownerHint": "小李" }),
+    )
+    .expect("前端的键必须被真实处理器接受");
+    assert!(
+        op_text.contains("小李") && op_text.contains("track-video-1"),
+        "op 文本里必须带轨道与归属：{op_text}"
+    );
+
+    // ③ 把它应用（前端随后调 `apply_op`）⇒ 快照里看得见 —— 段落徽章读的就是这里。
+    invoke_text(&window, "apply_op", serde_json::json!({ "op": op_text }))
+        .expect("应用这条 op 必须成功");
+    let snapshot = invoke_text(&window, "derive_snapshot", serde_json::json!({}))
+        .expect("派生快照命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&snapshot).expect("快照必须是 JSON");
+    let video = parsed
+        .get("tracks")
+        .and_then(|value| value.as_array())
+        .and_then(|tracks| {
+            tracks.iter().find(|track| {
+                track.get("track_id").and_then(|v| v.as_str()) == Some("track-video-1")
+            })
+        })
+        .expect("视频轨必须在快照里");
+    assert_eq!(
+        video.get("owner_hint").and_then(|value| value.as_str()),
+        Some("小李"),
+        "设置之后快照里必须能读到归属（否则徽章无从显示）：{snapshot}"
+    );
+
+    // ④ 省略 ownerHint = 清除归属（`Option` 可以整条缺省）。
+    let cleared = invoke_text(
+        &window,
+        "build_set_track_owner_op",
+        serde_json::json!({ "trackId": "track-video-1" }),
+    )
+    .expect("省略 ownerHint 也必须被接受（Option 可以缺省）");
+    invoke_text(&window, "apply_op", serde_json::json!({ "op": cleared }))
+        .expect("清除归属的 op 必须能应用");
+    let after = invoke_text(&window, "derive_snapshot", serde_json::json!({}))
+        .expect("派生快照命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&after).expect("快照必须是 JSON");
+    let video = parsed
+        .get("tracks")
+        .and_then(|value| value.as_array())
+        .and_then(|tracks| {
+            tracks.iter().find(|track| {
+                track.get("track_id").and_then(|v| v.as_str()) == Some("track-video-1")
+            })
+        })
+        .expect("视频轨必须在快照里");
+    assert_eq!(
+        video.get("owner_hint").and_then(|value| value.as_str()),
+        Some(""),
+        "清除之后必须回到空串：{after}"
+    );
+}
+
+/// 拼错轨道 id 时，拒绝理由必须**可照做**（点名那条 + 列出可用的）。
+#[test]
+fn an_unknown_track_for_the_segment_owner_is_refused_with_the_available_ids() {
+    let app = shell_app();
+    let window = webview(&app);
+    let error = invoke_text(
+        &window,
+        "build_set_track_owner_op",
+        serde_json::json!({ "trackId": "track-nope", "ownerHint": "小李" }),
+    )
+    .expect_err("不存在的轨道必须被拒绝（否则会存下一条没人看得见的归属）");
+    let text = error.as_str().unwrap_or_default().to_string();
+    assert!(text.contains("track-nope"), "理由必须点名那条轨道：{text}");
+    assert!(
+        text.contains("track-video-1"),
+        "理由必须列出可用轨道（否则用户只能猜）：{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 治理状态通路 + 演示模式（G-86 的 ③ 剩余；第 88 轮）
 // ---------------------------------------------------------------------------
 
