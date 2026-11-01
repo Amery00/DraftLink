@@ -134,15 +134,41 @@ pub fn classify_placement(local_anchor_log: &Path, dest_dir: &Path) -> Placement
     }
 }
 
-/// 两个目录路径指的是不是同一个目录（按绝对路径比对；Windows 上大小写不敏感）。
+/// 两个目录路径指的是不是同一个目录（按**词法规范化后**的绝对路径比对；Windows 上大小写不敏感）。
 fn same_directory(left: &Path, right: &Path) -> bool {
     normalise(left) == normalise(right)
 }
 
-/// 绝对化 + 去掉尾部分隔符（Windows 上再统一小写）。
+/// 绝对化 + **词法规范化**（解析掉 `.` 与 `..`）+ 去掉尾部分隔符（Windows 上再统一小写）。
+///
+/// # 为什么不能只靠 `std::path::absolute`（**B-83：第一次真实 CI 当场判出来的**）
+///
+/// 两端的行为**不一致**：Windows 上 `absolute` 借 `GetFullPathNameW` 顺手把 `..` 规范化掉了，
+/// 而 Unix 上它只把相对路径拼到 CWD 上、**原样保留 `..`**。于是"同一个目录换个写法"
+/// 在 Windows 上判成同目录、在 Linux 上判成**不同目录** —— 而后者恰好是**安全方向错的那一边**：
+/// "另存到别处"的副本会被误判成"已经离开原地"，于是本机与锚日志放在同一目录的交付
+/// 会被放行（`NotElsewhere` 不触发）。
+///
+/// 这条缺陷在本机 Windows 上**永远看不见**（本地全绿、CI 红），只有真的在 Linux 上跑一次
+/// 才会暴露 —— 它是"停摆期只能本地验证"的代价的**直接证据**。修法：词法规范化写在自己手里，
+/// 两个平台走同一条规则（`. ` 丢掉、`..` 回退一层、根之上的 `..` 还是根）。
 fn normalise(path: &Path) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = absolute.to_string_lossy().to_string();
+    let mut folded = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // 回退一层；已经在根上（绝对路径）时 `..` 还是根（POSIX 语义）；
+                // 相对路径回退不了才真的保留 `..`（那时它表示"上一级"，不能被吃掉）。
+                if !folded.pop() && !folded.is_absolute() {
+                    folded.push("..");
+                }
+            }
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    let text = folded.to_string_lossy().to_string();
     let trimmed = text.trim_end_matches(['/', '\\']);
     let text = if trimmed.is_empty() {
         text
@@ -645,6 +671,34 @@ mod tests {
     }
 
     // --- "另存一份到别处"这句话的判据（B4 第 75 轮：G-79 的交付入口）------------
+
+    /// **词法规范化**的判据（**B-83**：第一次真实 CI 当场判出来的跨平台缺陷）。
+    ///
+    /// 为什么单列一条：上面两条用例通过 `Path::join("..")` 间接覆盖了它，但那是
+    /// "这些目录真的存在于盘上"的路径；这一条直接判**纯文本**层面（不碰盘），
+    /// 四个别名在**任何平台**都必须落到同一个目录。
+    ///
+    /// 缺陷形态（记在这里免得重犯）：`std::path::absolute` 在 Windows 上借
+    /// `GetFullPathNameW` 把 `..` 顺手规范化了，在 Unix 上**保留 `..`** ⇒
+    /// 同一份代码在 Windows 判"同目录"、在 Linux 判"不同目录"，而后者会让
+    /// "另存一份到别处"的防护**失效**（安全方向错的那一边）。
+    #[test]
+    fn parent_dir_components_are_normalised_on_every_platform() {
+        let log = Path::new("工程").join("film.dlproj.freeze.anchors.ndjson");
+        for alias in [
+            Path::new("工程").join("."),
+            Path::new("工程").join("备份").join(".."),
+            Path::new("工程").join("..").join("工程"),
+            Path::new("工程").join("a").join("..").join("b").join(".."),
+        ] {
+            assert_eq!(
+                classify_placement(&log, &alias),
+                Placement::AlongsideLocal,
+                "`{}` 规范化之后就是工程目录本身（B-83：不能靠 std::path::absolute 的平台差异）",
+                alias.display()
+            );
+        }
+    }
 
     /// **落在本机锚日志旁边的那一份不许产生**（G-79 的外壳入口最容易被做错的一步）。
     ///
