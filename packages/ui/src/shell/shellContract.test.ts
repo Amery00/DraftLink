@@ -18,6 +18,7 @@ import {
   deliverAnchorCopyArgs,
   removeCommentArgs,
   removeEffectIntentArgs,
+  moveClipArgs,
   setCommentArgs,
   setEffectIntentArgs,
   setTrackOwnerArgs,
@@ -80,9 +81,18 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.setTrackOwner.args,
     ]);
     expect(Object.keys(applyOpArgs('{"op":"x"}'))).toStrictEqual([...SHELL_COMMANDS.applyOp.args]);
+    // 第 90 轮：移动的落点是**二选一**，但五个键始终都在（混用由外壳拒绝）。
+    expect(
+      Object.keys(
+        moveClipArgs('c1', 'track-video-1', { anchorClipId: 'c2', anchorBefore: true }),
+      ),
+    ).toStrictEqual([...SHELL_COMMANDS.moveClip.args]);
+    expect(
+      Object.keys(moveClipArgs('a1', 'track-audio-1', { toStartUs: 1_500_000 })),
+    ).toStrictEqual([...SHELL_COMMANDS.moveClip.args]);
   });
 
-  it('十三条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
+  it('十四条命令都真的被桥用到（表里多一条没人调的命令，也是一种"承诺没人消费"）', async () => {
     const { calls, invoke } = recordingInvoke();
     const bridge = createShellBridge(invoke);
     await bridge.list();
@@ -118,6 +128,12 @@ describe('SHELL_COMMANDS', () => {
     await timelineBridge.snapshot();
     const ownerOp = await timelineBridge.setTrackOwner('track-video-1', '小李');
     await timelineBridge.applyOp(ownerOp);
+    // 移动（第 90 轮 / G-99）：拖动/键盘编辑的提交命令。
+    await timelineBridge.moveClip('c1', 'track-video-1', {
+      kind: 'sequence_anchor',
+      trackId: 'track-video-1',
+      anchor: { clipId: '', before: true, fallbackAnchor: '' },
+    });
     expect(calls.map((call) => call.command)).toStrictEqual([
       SHELL_COMMANDS.list.command,
       SHELL_COMMANDS.annotate.command,
@@ -132,6 +148,7 @@ describe('SHELL_COMMANDS', () => {
       SHELL_COMMANDS.timelineSnapshot.command,
       SHELL_COMMANDS.setTrackOwner.command,
       SHELL_COMMANDS.applyOp.command,
+      SHELL_COMMANDS.moveClip.command,
     ]);
     // 而且发出去的键就是表里写的那个（`destDir`，不是 `dest_dir`）。
     expect(calls.at(3)?.args).toStrictEqual(deliverAnchorCopyArgs('E:\\交付'));
@@ -152,6 +169,7 @@ describe('SHELL_COMMANDS', () => {
       ...SHELL_COMMANDS.timelineSnapshot.args,
       ...SHELL_COMMANDS.setTrackOwner.args,
       ...SHELL_COMMANDS.applyOp.args,
+      ...SHELL_COMMANDS.moveClip.args,
     ];
     for (const key of allKeys) {
       expect(key, `参数键 \`${key}\` 含下划线 —— Tauri 只认 camelCase`).not.toContain('_');
@@ -173,6 +191,7 @@ describe('SHELL_COMMANDS', () => {
       SHELL_COMMANDS.timelineSnapshot.command,
       SHELL_COMMANDS.setTrackOwner.command,
       SHELL_COMMANDS.applyOp.command,
+      SHELL_COMMANDS.moveClip.command,
     ];
     for (const name of names) {
       expect(name.length).toBeGreaterThan(0);

@@ -1099,20 +1099,45 @@ pub fn build_insert_op(
 }
 
 /// `build_move_op`：构造一条移动 op（同样由外壳分配 opId）。
+///
+/// # 参数是"二选一"的（G-99；第 90 轮）
+///
+/// - 目标轨道是**序列型** ⇒ 传 `anchorClipId`（空串 = 轨道头/尾）+ `anchorBefore`；
+/// - 目标轨道是**时间型** ⇒ 传 `toStartUs`（整数微秒）。
+///
+/// 混用会被外壳**拒绝**并给出可操作理由（见 `ShellState::build_place_clip_op`）——
+/// 静默忽略一半参数会让"我给的落点"与"实际落点"不一致，而那种缺陷没有任何报错。
 #[tauri::command]
 pub fn build_move_op(
     state: SharedShell<'_>,
     clip_id: String,
     to_track_id: String,
+    to_start_us: Option<i64>,
+    anchor_clip_id: Option<String>,
+    anchor_before: Option<bool>,
 ) -> IpcResult<String> {
+    let anchor = match (anchor_clip_id, anchor_before) {
+        // 空串 = 轨道端点（与 proto 同一条约定）：`before` 决定头/尾。
+        (Some(clip_id), before) => {
+            let before = before.unwrap_or(false);
+            if clip_id.is_empty() {
+                if before {
+                    Some(draftlink_model::Anchor::head())
+                } else {
+                    Some(draftlink_model::Anchor::tail())
+                }
+            } else if before {
+                Some(draftlink_model::Anchor::before_clip(clip_id))
+            } else {
+                Some(draftlink_model::Anchor::after_clip(clip_id))
+            }
+        }
+        (None, _) => None,
+    };
     let mut shell = lock(&state)?;
-    let op = crate::build_move_op(
-        &mut shell,
-        clip_id,
-        to_track_id,
-        draftlink_model::Anchor::head(),
-    )
-    .map_err(|e| e.to_string())?;
+    let op = shell
+        .build_place_clip_op(&clip_id, &to_track_id, to_start_us, anchor)
+        .map_err(|e| e.to_string())?;
     Ok(draftlink_sync::op_json::op_to_text(&op))
 }
 

@@ -98,6 +98,20 @@ export const SHELL_COMMANDS = {
    * 而界面当时还写着"op 已交给外壳"（一句假话）。缺的就是这一条命令。
    */
   applyOp: { command: 'apply_op', args: ['op'] },
+
+  // --- 拖动/键盘编辑的提交（G-99；第 90 轮）------------------------------------
+  /**
+   * 把片段移到某处。
+   *
+   * **二选一**（§1.1 双轨道语义）：目标轨道是序列型 ⇒ 给锚点（`anchorClipId` +
+   * `anchorBefore`，空串 = 轨道头/尾）；时间型 ⇒ 给起点（`toStartUs`，整数微秒）。
+   * 混用会被外壳**拒绝**并给出可操作理由（静默忽略一半参数会让"我给的落点"与
+   * "实际落点"不一致，而那种缺陷没有任何报错）。
+   */
+  moveClip: {
+    command: 'build_move_op',
+    args: ['clipId', 'toTrackId', 'toStartUs', 'anchorClipId', 'anchorBefore'],
+  },
 } as const;
 
 /** 标注一条意图时实际发出去的参数（微秒已在调用方换算好）。 */
@@ -194,4 +208,46 @@ export function setTrackOwnerArgs(
 /** 应用一条 op 时实际发出去的参数（op 的 JSON 文本由外壳的 `build_*` 命令产生）。 */
 export function applyOpArgs(opJson: string): Record<string, unknown> {
   return { op: opJson };
+}
+
+/**
+ * 移动片段的落点（**二选一**，与外壳 `build_place_clip_op` 的校验是同一条语义）。
+ *
+ * 用联合类型而不是"五个可选参数"：混用（序列型给起点 / 时间型给锚点）在**类型层**
+ * 就写不出来，而不是等到外壳拒绝。
+ */
+export type MovePlacementArgs =
+  | {
+      /** 序列型：锚向哪个片段；空串 = 轨道头/尾。 */
+      readonly anchorClipId: string;
+      /** `true` = 插在锚点之前。 */
+      readonly anchorBefore: boolean;
+    }
+  | {
+      /** 时间型：新的起点（整数微秒）。 */
+      readonly toStartUs: number;
+    };
+
+/** 构造 `build_move_op` 的参数对象（**唯一一处**：判据要能问出实际的键）。 */
+export function moveClipArgs(
+  clipId: string,
+  toTrackId: string,
+  placement: MovePlacementArgs,
+): Record<string, unknown> {
+  if ('toStartUs' in placement) {
+    return {
+      clipId,
+      toTrackId,
+      toStartUs: placement.toStartUs,
+      anchorClipId: null,
+      anchorBefore: null,
+    };
+  }
+  return {
+    clipId,
+    toTrackId,
+    toStartUs: null,
+    anchorClipId: placement.anchorClipId,
+    anchorBefore: placement.anchorBefore,
+  };
 }

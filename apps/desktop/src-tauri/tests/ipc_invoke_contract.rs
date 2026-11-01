@@ -609,6 +609,141 @@ fn an_unknown_track_for_the_segment_owner_is_refused_with_the_available_ids() {
 }
 
 // ---------------------------------------------------------------------------
+// 拖动/键盘编辑的提交通路（G-99；第 90 轮）
+// ---------------------------------------------------------------------------
+
+/// 把 op 文本应用到外壳状态里（前端随后做的事）。
+fn apply(window: &WebviewWindow<tauri::test::MockRuntime>, op_text: &str) {
+    invoke_text(window, "apply_op", serde_json::json!({ "op": op_text }))
+        .expect("应用这条 op 必须成功");
+}
+
+#[test]
+fn the_move_command_takes_the_placement_keys_the_front_end_sends() {
+    let app = shell_app();
+    let window = webview(&app);
+
+    // ① 键写成 snake_case ⇒ 原样的"缺键"错误。
+    let error = invoke_text(
+        &window,
+        "build_move_op",
+        serde_json::json!({
+            "clip_id": "c1",
+            "to_track_id": "track-video-1",
+            "to_start_us": 1_000_000,
+        }),
+    )
+    .expect_err("snake_case 的键必须被拒（Tauri v2 默认 camelCase）");
+    assert_eq!(
+        error,
+        serde_json::json!(
+            "invalid args `clipId` for command `build_move_op`: \
+             command build_move_op missing required key clipId"
+        ),
+        "拒绝理由要原样钉住"
+    );
+
+    // ② 序列型：锚点语义（这里给空锚 + before=true = 轨道头部）。
+    let insert_video = invoke_text(
+        &window,
+        "build_insert_op",
+        serde_json::json!({
+            "clipId": "c1",
+            "trackId": "track-video-1",
+            "assetId": "sha256:c1",
+            "sourceInUs": 0,
+            "sourceOutUs": 1_000_000,
+        }),
+    )
+    .expect("插入命令必须接受前端的键");
+    apply(&window, &insert_video);
+    let move_video = invoke_text(
+        &window,
+        "build_move_op",
+        serde_json::json!({
+            "clipId": "c1",
+            "toTrackId": "track-video-1",
+            "anchorClipId": "",
+            "anchorBefore": true,
+        }),
+    )
+    .expect("序列型移动（给锚点）必须被接受");
+    apply(&window, &move_video);
+
+    // ③ 时间型：起点语义。
+    let insert_audio = invoke_text(
+        &window,
+        "build_insert_op",
+        serde_json::json!({
+            "clipId": "a1",
+            "trackId": "track-audio-1",
+            "assetId": "sha256:a1",
+            "sourceInUs": 0,
+            "sourceOutUs": 1_000_000,
+        }),
+    )
+    .expect("插入到时间型轨道必须被接受");
+    apply(&window, &insert_audio);
+    let move_audio = invoke_text(
+        &window,
+        "build_move_op",
+        serde_json::json!({
+            "clipId": "a1",
+            "toTrackId": "track-audio-1",
+            "toStartUs": 1_500_000,
+        }),
+    )
+    .expect("时间型移动（给起点）必须被接受");
+    apply(&window, &move_audio);
+
+    // ④ 快照里真的看得见：时间型片段落在 1.5s（位置是真相）。
+    let snapshot = invoke_text(&window, "derive_snapshot", serde_json::json!({}))
+        .expect("派生快照命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&snapshot).expect("快照必须是 JSON");
+    let audio = parsed
+        .get("tracks")
+        .and_then(|value| value.as_array())
+        .and_then(|tracks| {
+            tracks.iter().find(|track| {
+                track.get("track_id").and_then(|v| v.as_str()) == Some("track-audio-1")
+            })
+        })
+        .expect("音频轨必须在快照里");
+    let span = audio
+        .get("spans")
+        .and_then(|value| value.as_array())
+        .and_then(|spans| {
+            spans
+                .iter()
+                .find(|span| span.get("clip_id").and_then(|v| v.as_str()) == Some("a1"))
+        })
+        .expect("音频轨上必须有 a1");
+    assert_eq!(
+        span.get("start")
+            .and_then(|start| start.get("num"))
+            .and_then(|num| num.as_i64()),
+        Some(1_500_000),
+        "时间型移动必须改的是起点：{snapshot}"
+    );
+
+    // ⑤ 混用语义被拒绝，且理由可照做（点明轨道类型）。
+    let error = invoke_text(
+        &window,
+        "build_move_op",
+        serde_json::json!({
+            "clipId": "c1",
+            "toTrackId": "track-video-1",
+            "toStartUs": 5,
+        }),
+    )
+    .expect_err("序列型轨道给绝对起点必须被拒绝");
+    assert!(
+        error.as_str().is_some_and(|text| text.contains("序列型")),
+        "理由必须点名轨道类型：{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 治理状态通路 + 演示模式（G-86 的 ③ 剩余；第 88 轮）
 // ---------------------------------------------------------------------------
 

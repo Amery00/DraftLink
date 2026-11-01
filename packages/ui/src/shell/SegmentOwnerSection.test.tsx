@@ -53,6 +53,7 @@ function opening(): TimelineBridgeOpening {
     bridge: {
       snapshot: async () => JSON.stringify(snapshot),
       setTrackOwner: async () => '"op"',
+      moveClip: async () => '"move-op"',
       applyOp: async () => {},
     },
   };

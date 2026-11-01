@@ -24,7 +24,9 @@
 import type { Rational, TrackKind } from '../model/types';
 import { TRACK_KIND_SEQUENCE, TRACK_KIND_TIMED } from '../model/types';
 import type { RenderClip, RenderProject, RenderTrack } from '../model/render';
-import { SHELL_COMMANDS, setTrackOwnerArgs, applyOpArgs } from './shellContract';
+import { toMicrosWhole } from '../model/rational';
+import type { Placement } from '../timeline/layout';
+import { SHELL_COMMANDS, applyOpArgs, moveClipArgs, setTrackOwnerArgs } from './shellContract';
 
 /**
  * 一条轨道上的派生区间（外壳 `derive_snapshot` 的 `spans`）。
@@ -45,13 +47,15 @@ export interface TimelineView {
   readonly pendingIntentCount: number;
 }
 
-/** 外壳桥：读快照 / 设置段落归属 / 应用 op 三条命令。 */
+/** 外壳桥：读快照 / 设置段落归属 / 移动片段 / 应用 op。 */
 export interface TimelineBridge {
   /** `derive_snapshot` → 快照 JSON 文本。 */
   snapshot(): Promise<string>;
   /** `build_set_track_owner_op` → op JSON 文本（**应用由 [`TimelineBridge.applyOp`] 完成**）。 */
   setTrackOwner(trackId: string, ownerHint: string | null): Promise<string>;
-  /** `apply_op` → 把上一步构造的 op 真的交给外壳（否则"设置归属"只是一句话）。 */
+  /** `build_move_op` → op JSON 文本（拖动/键盘编辑的提交，G-99）。 */
+  moveClip(clipId: string, toTrackId: string, placement: Placement): Promise<string>;
+  /** `apply_op` → 把上一步构造的 op 真的交给外壳（否则"设置归属/移动"只是一句话）。 */
   applyOp(opJson: string): Promise<void>;
 }
 
@@ -71,6 +75,23 @@ export function createTimelineBridge(invoke: TimelineInvokeFn): TimelineBridge {
       return asText(
         await invoke(SHELL_COMMANDS.setTrackOwner.command, setTrackOwnerArgs(trackId, ownerHint)),
         SHELL_COMMANDS.setTrackOwner.command,
+      );
+    },
+    async moveClip(clipId: string, toTrackId: string, placement: Placement): Promise<string> {
+      const args =
+        placement.kind === 'sequence_anchor'
+          ? moveClipArgs(clipId, toTrackId, {
+              // 空串 = 轨道头/尾（proto 约定），锚点到片段时给它的 id。
+              anchorClipId: placement.anchor.clipId,
+              anchorBefore: placement.anchor.before,
+            })
+          : moveClipArgs(clipId, toTrackId, {
+              // 时间型：位置是真相 ⇒ 起点换算成**整数微秒**（唯一出口）。
+              toStartUs: toMicrosWhole(placement.start),
+            });
+      return asText(
+        await invoke(SHELL_COMMANDS.moveClip.command, args),
+        SHELL_COMMANDS.moveClip.command,
       );
     },
     async applyOp(opJson: string): Promise<void> {
@@ -298,6 +319,39 @@ export async function submitTrackOwner(
   const owner = ownerHint.trim();
   try {
     const opJson = await bridge.setTrackOwner(trimmedTrack, owner.length === 0 ? null : owner);
+    await bridge.applyOp(opJson);
+    return { ok: true };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason };
+  }
+}
+
+/** 一次移动提交：片段 + 落点（落点由 `Timeline` 在松手处算好，与拖动预览同一套规则）。 */
+export interface MoveDraft {
+  readonly clipId: string;
+  readonly toTrackId: string;
+  readonly placement: Placement;
+}
+
+/**
+ * 提交一次移动：**构造 → 应用**（G-99，第 90 轮）。
+ *
+ * 这是"真实数据下时间线可编辑"的那一跳：在此之前拖动只产生本地幽灵态，
+ * **没有任何提交通路**（所以第 89 轮只好把真实数据下的时间线标成只读）。
+ *
+ * 失败理由**原样**用外壳给的那一句（例如"序列型轨道只能给锚点"），
+ * 界面不重新措辞 —— 那句理由本身就是用户要照做的动作。
+ */
+export async function submitMove(
+  bridge: TimelineBridge,
+  draft: MoveDraft,
+): Promise<SetOwnerOutcome> {
+  if (draft.clipId.trim().length === 0) {
+    return { ok: false, reason: '没有选中片段 —— 拖动必须先落到一个片段上' };
+  }
+  try {
+    const opJson = await bridge.moveClip(draft.clipId, draft.toTrackId, draft.placement);
     await bridge.applyOp(opJson);
     return { ok: true };
   } catch (error) {

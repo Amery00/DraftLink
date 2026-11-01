@@ -925,6 +925,122 @@ impl ShellState {
         self.build_local(Operation::SetTrack(draftlink_model::SetTrackOp { track }))
     }
 
+    // -----------------------------------------------------------------------
+    // 拖动 / 键盘编辑的提交入口（G-99；第 90 轮）
+    // -----------------------------------------------------------------------
+
+    /// **构造一条"把片段放到某处"的 op**（真实数据下的拖动/键盘编辑终于有提交通路）。
+    ///
+    /// # 为什么必须按轨道类型**二选一**，而不是"两个都收、取一个用"
+    ///
+    /// §1.1 的双轨道语义：序列型轨道的**位置是派生结果**（真相是"插在谁前面"），
+    /// 时间型轨道的**位置是真相**（真相应是"从第几微秒开始"）。把两者都接受会让
+    /// "我给了起点、系统按锚点排"这种静默半应用发生 —— 用户看到的落点与意图不一样，
+    /// 而且没有任何地方会报错。因此：
+    ///
+    /// - 目标轨道是序列型 ⇒ **必须**给锚点；给了起点就**拒绝**（可操作的理由）；
+    /// - 目标轨道是时间型 ⇒ **必须**给起点；给了锚点就**拒绝**；
+    /// - 起点的单位是**整数微秒**（时间量禁止浮点），负数拒绝。
+    ///
+    /// 构造仍走 [`Self::build_local`] ⇒ 权限矩阵与助理的轨道范围照常管得住
+    /// （`adjudicate` 把 `MoveClip` 归到 `EditStructure`）。
+    pub fn build_place_clip_op(
+        &mut self,
+        clip_id: &str,
+        to_track_id: &str,
+        to_start_us: Option<i64>,
+        to_anchor: Option<draftlink_model::Anchor>,
+    ) -> Result<Op, ShellError> {
+        let store = self.store();
+        let timeline = &store.timeline;
+        if !timeline.clips.contains_key(clip_id) {
+            let mut ids: Vec<&str> = timeline
+                .clips
+                .values()
+                .filter(|clip| clip.tombstone.is_none())
+                .map(|clip| clip.clip_id.as_str())
+                .collect();
+            ids.sort_unstable();
+            ids.truncate(8);
+            return Err(ShellError::Rejected {
+                reason: format!(
+                    "没有片段 `{clip_id}` —— 可用的片段（最多列 8 个）：{}。\
+                     拼错 id 的拖动会静默不生效，因此这里直接拒绝",
+                    if ids.is_empty() {
+                        "（当前一个活片段都没有）".to_string()
+                    } else {
+                        ids.join(", ")
+                    }
+                ),
+            });
+        }
+        let Some(track) = timeline
+            .tracks
+            .values()
+            .find(|track| track.track_id == to_track_id)
+        else {
+            return Err(ShellError::Rejected {
+                reason: format!(
+                    "没有轨道 `{to_track_id}` —— 可用的轨道：{}",
+                    timeline
+                        .tracks
+                        .values()
+                        .map(|track| track.track_id.clone())
+                        .collect::<Vec<String>>()
+                        .join(", ")
+                ),
+            });
+        };
+        let placement = match (track.kind, to_start_us, to_anchor) {
+            (draftlink_model::TrackKind::Sequence, Some(_), _) => {
+                return Err(ShellError::Rejected {
+                    reason: format!(
+                        "轨道 `{to_track_id}` 是**序列型**：它的位置是派生结果（顺序才是真相），\
+                         因此只能给「插在谁前面/后面」的锚点，不能给绝对起点。\
+                         界面应当改发锚点（`anchorClipId` + `anchorBefore`）"
+                    ),
+                });
+            }
+            (draftlink_model::TrackKind::Sequence, None, None) => {
+                return Err(ShellError::Rejected {
+                    reason: format!(
+                        "轨道 `{to_track_id}` 是序列型，必须给出锚点（`anchorClipId` 为空串表示轨道头/尾，\
+                         配合 `anchorBefore`）—— 序列型没有「绝对起点」这回事"
+                    ),
+                });
+            }
+            (draftlink_model::TrackKind::Sequence, None, Some(anchor)) => (anchor, Rational::ZERO),
+            (draftlink_model::TrackKind::Timed, Some(start_us), None) => {
+                if start_us < 0 {
+                    return Err(ShellError::Rejected {
+                        reason: format!(
+                            "起点不能是负数（实际 {start_us}us）—— 时间型轨道的位置是真相，负位置没有意义"
+                        ),
+                    });
+                }
+                (draftlink_model::Anchor::tail(), Rational::micros(start_us))
+            }
+            (draftlink_model::TrackKind::Timed, Some(_), Some(_)) => {
+                return Err(ShellError::Rejected {
+                    reason: format!(
+                        "轨道 `{to_track_id}` 是**时间型**：位置是真相，只需给起点（`toStartUs`）；\
+                         同时给锚点会让「按谁排」与「从哪开始」两个语义互相冲突"
+                    ),
+                });
+            }
+            (draftlink_model::TrackKind::Timed, None, _) => {
+                return Err(ShellError::Rejected {
+                    reason: format!(
+                        "轨道 `{to_track_id}` 是时间型，必须给出起点（`toStartUs`，整数微秒）—— \
+                         时间型轨道没有「插在谁前面」这回事"
+                    ),
+                });
+            }
+        };
+        let (anchor, start) = placement;
+        crate::build_move_op_at(self, clip_id, to_track_id, anchor, start)
+    }
+
     /// **治理状态快照**（G-86 的 ③ 的"界面知道我是谁"那一跳）。
     ///
     /// 界面用它决定：横幅显示什么、哪些入口要禁用、只读态怎么标。
@@ -1909,11 +2025,26 @@ pub fn build_move_op(
     to_track_id: impl Into<String>,
     to_anchor: draftlink_model::Anchor,
 ) -> Result<Op, ShellError> {
+    build_move_op_at(state, clip_id, to_track_id, to_anchor, Rational::ZERO)
+}
+
+/// 与 [`build_move_op`] 相同，但**显式指定时间型轨道的新起点**（G-99）。
+///
+/// 两个函数而不是一个"全都要填"的构造器：`Sequence` 轨道的 `to_start` 会被内核
+/// **忽略**（位置是派生结果），`Timed` 轨道的 `to_anchor` 也会被忽略。让调用点
+/// 各写各的那一半，比让它"把两个都填上、其中一半是假的"更清楚。
+pub fn build_move_op_at(
+    state: &mut ShellState,
+    clip_id: impl Into<String>,
+    to_track_id: impl Into<String>,
+    to_anchor: draftlink_model::Anchor,
+    to_start: Rational,
+) -> Result<Op, ShellError> {
     state.build_local(Operation::MoveClip(Box::new(draftlink_model::MoveClipOp {
         clip_id: clip_id.into(),
         to_track_id: to_track_id.into(),
         to_anchor,
-        to_start: Rational::ZERO,
+        to_start,
         keep_linkage: true,
     })))
 }
@@ -2565,6 +2696,174 @@ mod tests {
         assert!(
             !state.rejected().is_empty(),
             "被拒绝的意图必须带可见说明（§1.2）"
+        );
+    }
+
+    #[test]
+    fn a_timed_track_move_takes_an_explicit_start_position() {
+        // G-99（第 90 轮）：时间型轨道的**位置是真相** ⇒ 拖动落点必须变成 `to_start`。
+        let mut state = ShellState::new("alice");
+        let mut clip = demo_clip("c-audio");
+        clip.track_id = "track-audio-1".to_string();
+        let insert = state
+            .build_local(Operation::InsertClip(Box::new(InsertClipOp {
+                clip,
+                anchor: Anchor::tail(),
+                on_anchor_deleted: DeletePolicy::Recycle,
+            })))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&insert);
+
+        let op = state
+            .build_place_clip_op("c-audio", "track-audio-1", Some(1_500_000), None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&op);
+
+        let snapshot = state.derive_snapshot();
+        let audio = snapshot
+            .tracks
+            .iter()
+            .find(|track| track.track_id == "track-audio-1")
+            .unwrap_or_else(|| unreachable!("骨架里必须有音频轨"));
+        let span = audio
+            .spans
+            .iter()
+            .find(|(clip_id, _)| clip_id == "c-audio")
+            .unwrap_or_else(|| unreachable!("音频轨上必须有那个片段"));
+        assert_eq!(
+            span.1.start,
+            Rational::micros(1_500_000),
+            "时间型移动必须改的是**起点**（位置是真相）"
+        );
+    }
+
+    #[test]
+    fn a_sequence_track_move_takes_an_anchor_and_the_order_decides_the_position() {
+        // G-99（第 90 轮）：序列型轨道的**位置是派生结果** ⇒ 拖动只能改锚点，
+        // 改完之后位置由派生引擎重新算出来（这里把 c2 插到 c1 之前 ⇒ 它落到 0）。
+        let mut state = ShellState::new("alice");
+        for id in ["c1", "c2"] {
+            let op = state
+                .build_local(insert(demo_clip(id)))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            let _ = state.apply_op(&op);
+        }
+        let before = state.derive_snapshot();
+        let video_before = before
+            .tracks
+            .iter()
+            .find(|track| track.track_id == "track-video-1")
+            .unwrap_or_else(|| unreachable!("视频轨必须在"));
+        assert_eq!(
+            video_before
+                .spans
+                .first()
+                .map(|(clip_id, _)| clip_id.as_str()),
+            Some("c1"),
+            "夹具前提：先插 c1 再插 c2"
+        );
+
+        let op = state
+            .build_place_clip_op(
+                "c2",
+                "track-video-1",
+                None,
+                Some(draftlink_model::Anchor::before_clip("c1")),
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&op);
+
+        let after = state.derive_snapshot();
+        let video = after
+            .tracks
+            .iter()
+            .find(|track| track.track_id == "track-video-1")
+            .unwrap_or_else(|| unreachable!("视频轨必须在"));
+        assert_eq!(
+            video.spans.first().map(|(clip_id, _)| clip_id.as_str()),
+            Some("c2"),
+            "锚点让它排到 c1 之前"
+        );
+        assert_eq!(
+            video.spans.first().map(|(_, span)| span.start),
+            Some(Rational::ZERO),
+            "序列型的位置必须由派生引擎重算（插到最前 ⇒ 0）"
+        );
+    }
+
+    #[test]
+    fn a_mixed_placement_is_refused_with_an_actionable_reason() {
+        // §1.1 双语义："给起点"与"给锚点"各自只对一种轨道成立。
+        // 混用若被静默接受，用户看到的落点会与意图不同，而且没有任何报错 —— 因此这里必须拒绝。
+        let mut state = ShellState::new("alice");
+        let op = state
+            .build_local(insert(demo_clip("c1")))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&op);
+
+        let sequence_with_start = state
+            .build_place_clip_op("c1", "track-video-1", Some(1_000_000), None)
+            .err()
+            .unwrap_or_else(|| unreachable!("序列型给起点必须被拒绝"));
+        assert!(
+            sequence_with_start.to_string().contains("序列型"),
+            "理由必须点名轨道类型：{sequence_with_start}"
+        );
+
+        let timed_with_anchor = state
+            .build_place_clip_op("c1", "track-audio-1", None, Some(Anchor::head()))
+            .err()
+            .unwrap_or_else(|| unreachable!("时间型给锚点必须被拒绝"));
+        assert!(
+            timed_with_anchor.to_string().contains("时间型"),
+            "理由必须点名轨道类型：{timed_with_anchor}"
+        );
+
+        let negative_start = state
+            .build_place_clip_op("c1", "track-audio-1", Some(-1), None)
+            .err()
+            .unwrap_or_else(|| unreachable!("负起点必须被拒绝"));
+        assert!(
+            negative_start.to_string().contains("负数"),
+            "理由必须说明为什么：{negative_start}"
+        );
+
+        let unknown_clip = state
+            .build_place_clip_op("ghost", "track-video-1", None, Some(Anchor::head()))
+            .err()
+            .unwrap_or_else(|| unreachable!("不存在的片段必须被拒绝"));
+        assert!(
+            unknown_clip.to_string().contains("c1"),
+            "理由必须列出可用片段（否则用户只能猜）：{unknown_clip}"
+        );
+
+        let unknown_track = state
+            .build_place_clip_op("c1", "track-nope", None, Some(Anchor::head()))
+            .err()
+            .unwrap_or_else(|| unreachable!("不存在的轨道必须被拒绝"));
+        assert!(
+            unknown_track.to_string().contains("track-video-1"),
+            "理由必须列出可用轨道：{unknown_track}"
+        );
+    }
+
+    #[test]
+    fn a_viewer_cannot_move_a_clip() {
+        // 移动是结构编辑（`EditStructure`）⇒ 矩阵照常管得住。
+        use draftlink_sync::governance::{Access, GovernanceRole};
+        let mut state = ShellState::new("alice");
+        let op = state
+            .build_local(insert(demo_clip("c1")))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = state.apply_op(&op);
+        state.set_governance_access(Access::for_role(GovernanceRole::Viewer));
+        let error = state
+            .build_place_clip_op("c1", "track-video-1", None, Some(Anchor::head()))
+            .err()
+            .unwrap_or_else(|| unreachable!("观众不许改结构"));
+        assert!(
+            error.to_string().contains("结构编辑"),
+            "拒绝理由要点名缺的能力：{error}"
         );
     }
 

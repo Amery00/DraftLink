@@ -16,7 +16,7 @@ import type { JSX, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPoi
 import type { RepairNotice, TrackKind } from '../model/types';
 import { TRACK_KIND_SEQUENCE } from '../model/types';
 import type { RenderProject, RenderTrack } from '../model/render';
-import { add, div, formatRational, fromMicros, lt } from '../model/rational';
+import { add, div, formatRational, fromMicros, lt, toMicrosWhole } from '../model/rational';
 import type { GhostLayoutEntry, LayoutIssue, PendingIntent, Placement, TimelineLayout } from './layout';
 import { computeTimelineLayout, microsToRational } from './layout';
 import type { PresenceCursor, PresenceRange, SoftLock } from './PresenceLayer';
@@ -51,6 +51,13 @@ export interface MoveIntentRequest {
   readonly toTrackId: string;
   /** 目标轨道类型：调用方据此选择锚点语义或起点语义（§1.1）。 */
   readonly toTrackKind: TrackKind;
+  /**
+   * **落点**（第 90 轮）：由 Timeline 在松手的同一个地方算好，App 直接用它提交 op。
+   *
+   * 为什么不让 App 再算一遍：像素→锚点/起点的换算必须与拖动预览用**同一条规则**，
+   * 否则"预览落在这里、提交落到那里"会是最难查的一类不一致（幽灵态骗人）。
+   */
+  readonly placement: Placement;
   /** 序列型：指针在内容坐标系里的 x（px）。 */
   readonly pointerContentX: number;
   /** 时间型：相对按下位置的累计位移（px）。 */
@@ -76,9 +83,9 @@ export interface TimelineProps {
   readonly onMoveIntent: (request: MoveIntentRequest) => void;
   readonly onSelectClip?: (clipId: string) => void;
   /**
-   * **只读**（第 89 轮）：接上外壳真快照时编辑通路还没接（拖动意图只存在于演示态），
-   * 因此这里必须**真的**禁止拖动/键盘微调，而不是继续产出"看起来生效、其实没提交"的意图。
-   * 段落的归属徽章仍然显示（它是只读信息）。
+   * **只读**（第 89 轮起；第 90 轮改成只看治理态）：拖动/键盘编辑现在**会真的提交 op**
+   * （第 90 轮补的 G-99），因此这里只应因为**授权**（治理只读）而禁用，
+   * 不再因为"数据来自外壳"而禁用 —— 那是上一轮临时的诚实做法。
    */
   readonly readOnly?: boolean;
   /** 软占用提示（**不阻塞编辑**，见 PresenceLayer 注释）。 */
@@ -231,22 +238,52 @@ export function Timeline(props: TimelineProps): JSX.Element {
   const effectiveTrackHeight = trackHeightPx ?? 56;
   const canvasHeight = Math.max(layout.rows.length * effectiveTrackHeight, effectiveTrackHeight);
 
+  /**
+   * 发出一条移动请求。
+   *
+   * `placement` 在这里算（不是 App 算）：像素→锚点/起点的换算必须与**拖动预览**用同一条
+   * 规则，否则"预览落在这里、提交落到那里"会是最难查的一类不一致。
+   * `baseStartMicros` 是时间型的基线（按下时的起点 / 键盘微调时的当前起点）。
+   */
   const emit = useCallback(
-    (clipId: string, toTrackId: string, pointerContentX: number, deltaPx: number, summary: string) => {
+    (
+      clipId: string,
+      toTrackId: string,
+      pointerContentX: number,
+      deltaPx: number,
+      baseStartMicros: number,
+      summary: string,
+    ) => {
       const track = findTrack(project, toTrackId);
       if (track === undefined) {
         return;
       }
+      const placement: Placement =
+        track.kind === TRACK_KIND_SEQUENCE
+          ? {
+              kind: 'sequence_anchor',
+              trackId: track.trackId,
+              anchor: resolveDragAnchor(project, track.trackId, clipId, pointerContentX, pxPerSecond),
+            }
+          : {
+              kind: 'timed_start',
+              trackId: track.trackId,
+              // 唯一的时间换算出口（与拖动预览同一条规则：`Math.trunc`，微秒整数）。
+              start: microsToRational(
+                baseStartMicros + Math.trunc(deltaPx * (1_000_000 / pxPerSecond)),
+              ),
+            };
       onMoveIntent({
         clipId,
         toTrackId,
         toTrackKind: track.kind,
+        placement,
         pointerContentX,
         deltaPx,
         summary,
       });
     },
-    [onMoveIntent, project],
+    [onMoveIntent, project, pxPerSecond],
   );
 
   const handlePointerDown = useCallback(
@@ -322,7 +359,14 @@ export function Timeline(props: TimelineProps): JSX.Element {
           targetTrack.kind === TRACK_KIND_SEQUENCE
             ? `拖动到「${targetTrackId}」的内容坐标 ${Math.trunc(current.pointerContentX)}px（序列型：按顺序落位）`
             : `拖动 ${Math.trunc(current.deltaPx)}px（时间型：改位置）`;
-        emit(current.clipId, targetTrackId, current.pointerContentX, current.deltaPx, summary);
+        emit(
+          current.clipId,
+          targetTrackId,
+          current.pointerContentX,
+          current.deltaPx,
+          current.baseStartMicros,
+          summary,
+        );
       }
       setDrag(null);
     },
@@ -344,17 +388,25 @@ export function Timeline(props: TimelineProps): JSX.Element {
         // 只读态：键盘微调也不许产出意图（与拖动同一条理由）。
         return;
       }
-      emit(clipId, trackId, 0, step, `键盘微调 ${step}px（轨道「${trackId}」）`);
+      emit(
+        clipId,
+        trackId,
+        0,
+        step,
+        // 键盘微调：基线 = 该片段当前的派生起点（拿不到就 0，仍以 intent 的诊断为准）。
+        startMicrosOf(project, clipId),
+        `键盘微调 ${step}px（轨道「${trackId}」）`,
+      );
     },
-    [emit, readOnly],
+    [emit, readOnly, project],
   );
 
   return (
     <section className={readOnly === true ? 'dl-timeline dl-timeline--readonly' : 'dl-timeline'}>
       {readOnly === true ? (
         <p className="dl-timeline__readonly" data-testid="timeline-readonly">
-          只读快照：现在是外壳的**真实派生结果**（来自 `derive_snapshot`），但拖动/键盘编辑还没接到外壳
-          —— 因此这里不产生任何意图。批注、效果意图、段落归属都有各自的写入入口（在下面）。
+          只读：现在不能拖动/微调（演示模式或你的角色没有结构编辑权限）—— 看治理条上的出口说明。
+          批注、效果意图、段落归属仍按各自的权限各自判断。
         </p>
       ) : null}
       {notices !== undefined && notices.length > 0 ? (
@@ -481,6 +533,19 @@ function GhostClip(props: { readonly ghost: GhostLayoutEntry }): JSX.Element {  
       <span className="dl-clip__ghost-tag">未确认{ghost.crossTrack ? ' · 换轨' : ''}</span>
     </div>
   );
+}
+
+/**
+ * 取某片段当前的**派生起点**（微秒整数）——键盘微调的基线。
+ * 拿不到（缺 derived 的片段）就返回 0：这类片段本来就会被 layout 报诊断并跳过渲染。
+ */
+function startMicrosOf(project: RenderProject, clipId: string): number {
+  for (const clip of project.clips) {
+    if (clip.clipId === clipId && clip.derived !== undefined) {
+      return toMicrosWhole(clip.derived.start);
+    }
+  }
+  return 0;
 }
 
 /**

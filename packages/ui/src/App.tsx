@@ -42,6 +42,7 @@ import { GovernanceBar } from './shell/GovernanceBar';
 import { useGovernance } from './shell/useGovernance';
 import { SegmentOwnerSection } from './shell/SegmentOwnerSection';
 import { useTimelineView } from './shell/useTimelineView';
+import { submitMove } from './shell/timelineView';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
 const RULER_HEIGHT_PX = 28;
@@ -98,11 +99,50 @@ export function App(): JSX.Element {
 
   const rulerMarks = useMemo(() => buildRulerMarks(30, pxPerSecond, scrollLeftPx), [pxPerSecond, scrollLeftPx]);
 
-  /** 拖动 → 意图：这是本文件唯一会「记住」用户编辑的地方，且记住的只是意图，不是模型。 */
+  /**
+   * 拖动/键盘微调 → **两条路**（第 90 轮起）：
+   *
+   * - 接上外壳真快照 ⇒ **构造 → 应用**一条真的 `move_clip` op，然后重读快照
+   *   （G-99：编辑通路终于接上了；失败理由原样显示）；
+   * - 没有外壳（浏览器预览）⇒ 演示态：只记本地意图（幽灵态），从来不假装提交。
+   *
+   * 两条路的落点都由 `Timeline` 在松手处算好（与拖动预览同一套像素规则）。
+   */
   const handleMoveIntent = useCallback(
     (request: MoveIntentRequest) => {
-      // 意图要用**完整的模型**（锚点/属性都在里面），因此这里固定用演示工程：
-      // 接上外壳时时间线是**只读**的（拖动被 Timeline 挡掉），这条路径不可达。
+      if (usingShellSnapshot) {
+        const opening = timelineView.opening;
+        if (!opening.ok) {
+          return;
+        }
+        void (async () => {
+          const outcome = await submitMove(opening.bridge, {
+            clipId: request.clipId,
+            toTrackId: request.toTrackId,
+            placement: request.placement,
+          });
+          setLocalNotices((previous) => [
+            ...previous,
+            outcome.ok
+              ? {
+                  opId: { clock: { lamport: 0, actor: 'ui:move', seq: previous.length } },
+                  rule: 'ui_move_submitted',
+                  message: `已提交移动（${request.clipId}）：op 已交给外壳，等它被确认后才会写进工程`,
+                }
+              : {
+                  opId: { clock: { lamport: 0, actor: 'ui:move', seq: previous.length } },
+                  rule: 'ui_move_rejected',
+                  message: outcome.reason,
+                },
+          ]);
+          if (outcome.ok) {
+            // 重读快照：位置由外壳的派生引擎给（前端不算时间），pending 数也随之更新。
+            await timelineView.refresh();
+          }
+        })();
+        return;
+      }
+      // 演示态：意图要用**完整的模型**（锚点/属性都在里面），因此固定用演示工程。
       const result = buildMoveIntent({
         project: demoProject,
         clipId: request.clipId,
@@ -136,7 +176,7 @@ export function App(): JSX.Element {
         setLocalNotices((previousNotices) => [...previousNotices, ...result.repairs]);
       }
     },
-    [demoProject, intentSet, pxPerSecond],
+    [demoProject, intentSet, pxPerSecond, timelineView, usingShellSnapshot],
   );
 
   /** 模拟「内核 ack 到达」：清空未确认意图与本地提示（真实实现由同步层回调驱动）。 */
@@ -325,10 +365,10 @@ export function App(): JSX.Element {
           onLayoutIssues={setLayoutIssues}
           showIssueList={false}
           /*
-            真实快照 = **只读**：拖动意图那条通路还没接到外壳的 op 提交（B1/B2），
-            继续允许拖动只会产出"看起来生效、其实没提交"的幽灵态。
+            只读**只看治理态**（演示模式 / 角色没有结构编辑权限）：第 90 轮把拖动接到了
+            真的 `move_clip` op 提交，因此"数据来自外壳"不再是禁用编辑的理由。
           */
-          readOnly={usingShellSnapshot}
+          readOnly={readOnly}
         />
       </div>
 
@@ -381,7 +421,7 @@ export function App(): JSX.Element {
         </span>
         <span className="dl-app__hint">
           {usingShellSnapshot
-            ? '时间线是外壳的真实派生快照（只读）：拖动编辑要等 B1/B2 的 op 提交通路；段落归属、批注、效果意图各有自己的写入入口。'
+            ? '时间线是外壳的真实派生快照：拖动/键盘微调会提交一条 move op（未确认前在提示条里可见），位置始终由外壳的派生引擎给。'
             : '拖动片段：松手前是幽灵态（虚线 + 半透明）；序列型按顺序落位，时间型改位置；软占用只是提示，不阻止你编辑。'}
         </span>
       </footer>

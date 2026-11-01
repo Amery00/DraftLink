@@ -12,10 +12,12 @@ import { describe, expect, it } from 'vitest';
 import {
   createTimelineBridge,
   parseTimelineSnapshot,
+  submitMove,
   submitTrackOwner,
 } from './timelineView';
 import type { TimelineBridge } from './timelineView';
 import { SHELL_COMMANDS } from './shellContract';
+import { fromMicros } from '../model/rational';
 
 /** 一份最小但**完整**的快照（外壳 `derive_snapshot` 的真实形状）。 */
 const snapshot = {
@@ -171,7 +173,7 @@ describe('parseTimelineSnapshot', () => {
 });
 
 describe('createTimelineBridge', () => {
-  it('三条命令真的发得出去，且参数键与契约表逐字一致', async () => {
+  it('四条命令真的发得出去，且参数键与契约表逐字一致', async () => {
     const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
     const bridge = createTimelineBridge(async (command, args) => {
       calls.push({ command, args });
@@ -180,20 +182,140 @@ describe('createTimelineBridge', () => {
     await bridge.snapshot();
     const op = await bridge.setTrackOwner('track-video-1', '小李');
     expect(op).toBe('"ok"');
+    // 序列型移动：给锚点。
+    await bridge.moveClip('c1', 'track-video-1', {
+      kind: 'sequence_anchor',
+      trackId: 'track-video-1',
+      anchor: { clipId: 'c2', before: true, fallbackAnchor: '' },
+    });
+    // 时间型移动：给起点（整数微秒）。
+    await bridge.moveClip('a1', 'track-audio-1', {
+      kind: 'timed_start',
+      trackId: 'track-audio-1',
+      start: fromMicros(1_500_000),
+    });
     await bridge.applyOp('{"op":"x"}');
 
     expect(calls.map((call) => call.command)).toStrictEqual([
       SHELL_COMMANDS.timelineSnapshot.command,
       SHELL_COMMANDS.setTrackOwner.command,
+      SHELL_COMMANDS.moveClip.command,
+      SHELL_COMMANDS.moveClip.command,
       SHELL_COMMANDS.applyOp.command,
     ]);
     expect(calls[1]?.args).toStrictEqual({ trackId: 'track-video-1', ownerHint: '小李' });
-    expect(calls[2]?.args).toStrictEqual({ op: '{"op":"x"}' });
+    // 锚点那一半：起点必须是 null（混用会被外壳拒）。
+    expect(calls[2]?.args).toStrictEqual({
+      clipId: 'c1',
+      toTrackId: 'track-video-1',
+      toStartUs: null,
+      anchorClipId: 'c2',
+      anchorBefore: true,
+    });
+    // 起点那一半：锚点必须是 null。
+    expect(calls[3]?.args).toStrictEqual({
+      clipId: 'a1',
+      toTrackId: 'track-audio-1',
+      toStartUs: 1_500_000,
+      anchorClipId: null,
+      anchorBefore: null,
+    });
+    expect(calls[4]?.args).toStrictEqual({ op: '{"op":"x"}' });
   });
 
   it('返回值不是 JSON 文本 ⇒ 报错（否则下游会拿一个 undefined 去解析）', async () => {
     const bridge = createTimelineBridge(async () => 42);
     await expect(bridge.snapshot()).rejects.toThrow(/必须是 JSON 文本/);
+  });
+});
+
+describe('submitMove', () => {
+  function moveBridge(options: {
+    readonly build?: () => Promise<string>;
+    readonly apply?: () => Promise<void>;
+  }): { readonly bridge: TimelineBridge; readonly calls: string[] } {
+    const calls: string[] = [];
+    const bridge: TimelineBridge = {
+      snapshot: async () => JSON.stringify(snapshot),
+      setTrackOwner: async () => '"op"',
+      moveClip: async (clipId, toTrackId, placement) => {
+        calls.push(`build:${clipId}->${toTrackId}:${placement.kind}`);
+        return options.build === undefined ? '"move-op"' : options.build();
+      },
+      applyOp: async (opJson) => {
+        calls.push(`apply:${opJson}`);
+        if (options.apply !== undefined) {
+          await options.apply();
+        }
+      },
+    };
+    return { bridge, calls };
+  }
+
+  it('**构造 → 应用**两步都必须发生（G-99：否则拖动只是幽灵态）', async () => {
+    const { bridge, calls } = moveBridge({});
+    const outcome = await submitMove(bridge, {
+      clipId: 'c1',
+      toTrackId: 'track-video-1',
+      placement: {
+        kind: 'sequence_anchor',
+        trackId: 'track-video-1',
+        anchor: { clipId: '', before: false, fallbackAnchor: '' },
+      },
+    });
+    expect(outcome).toEqual({ ok: true });
+    expect(calls).toStrictEqual(['build:c1->track-video-1:sequence_anchor', 'apply:"move-op"']);
+  });
+
+  it('外壳拒绝（例如混用语义）⇒ 理由原样传回；应用失败也算失败', async () => {
+    const rejected = moveBridge({
+      build: async () => {
+        throw new Error('轨道 `track-video-1` 是**序列型**：只能给锚点，不能给绝对起点');
+      },
+    });
+    const first = await submitMove(rejected.bridge, {
+      clipId: 'c1',
+      toTrackId: 'track-video-1',
+      placement: { kind: 'timed_start', trackId: 'track-video-1', start: fromMicros(1_000_000) },
+    });
+    expect(first.ok).toBe(false);
+    if (!first.ok) {
+      expect(first.reason).toContain('序列型');
+    }
+
+    const applyFails = moveBridge({
+      apply: async () => {
+        throw new Error('apply_op 被拒：内核拒绝了该操作');
+      },
+    });
+    const second = await submitMove(applyFails.bridge, {
+      clipId: 'c1',
+      toTrackId: 'track-video-1',
+      placement: {
+        kind: 'sequence_anchor',
+        trackId: 'track-video-1',
+        anchor: { clipId: '', before: true, fallbackAnchor: '' },
+      },
+    });
+    expect(second.ok).toBe(false);
+    if (!second.ok) {
+      expect(second.reason).toContain('apply_op 被拒');
+    }
+  });
+
+  it('没有片段 id ⇒ 本地拦下（不许发出一个空目标的 move op）', async () => {
+    const { bridge, calls } = moveBridge({});
+    const outcome = await submitMove(bridge, {
+      clipId: '  ',
+      toTrackId: 'track-video-1',
+      placement: {
+        kind: 'sequence_anchor',
+        trackId: 'track-video-1',
+        anchor: { clipId: '', before: true, fallbackAnchor: '' },
+      },
+    });
+    expect(outcome.ok).toBe(false);
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -209,6 +331,7 @@ describe('submitTrackOwner', () => {
         calls.push(`build:${trackId}:${String(ownerHint)}`);
         return options.build === undefined ? '"op"' : options.build();
       },
+      moveClip: async () => '"move-op"',
       applyOp: async (opJson) => {
         calls.push(`apply:${opJson}`);
         if (options.apply !== undefined) {
