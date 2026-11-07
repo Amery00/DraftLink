@@ -158,6 +158,12 @@
 | `8f1b53a` | https://github.com/Amery00/DraftLink/actions/runs/42372391854 | 已跑（红） | 同上（B-83 那两条判据正是在这一笔引入的） |
 | `b54b2a2` | https://github.com/Amery00/DraftLink/actions/runs/42371344974 | 已跑（缺 macOS） | 8 个 hosted job 全绿；macOS job 未分配 runner（这一笔早于 B-83 那两条判据） |
 
+**口径（2026-11-07 独立审计补记）**：这里的「20 个 run」= **20 笔补跑各一个 tag-ref run**；
+当天另有 1 次**同一 sha 的 branch-ref 复跑实验**（`42372242272`，见上），合计 **21 个 dispatch run**。
+**run 级 conclusion 的分布是 18 `failure` + 2 `cancelled` + 0 `success`** —— 那 2 笔 `cancelled` 正是
+「已跑（缺 macOS）」（macOS job 被取消会把整条 run 也标成 cancelled），所以**判「跑过」要看 job 级证据，
+不能用 `run.conclusion == success`**（下游脚本若按后者筛，会把这两笔漏掉）。
+
 **两件必须写清的事**：
 
 1. **18 笔的红是历史事实，不是"补跑没做好"**：那 18 笔全部红在**同一对**判据上 ——
@@ -167,8 +173,12 @@
    这 18 笔是 `8f1b53a`（引入这两条判据）到 `c70eb0f` 之间的一段；到 **`8055b53`（B-83 修复）转绿**，
    之后的 `93baaa1` 也不再红。**换句话说：停摆期"本地全绿"掩盖的正是这一段 —— 逐笔补跑把它量化了。**
 2. **macOS 一环一次都没跑起来（不是代码红）**：20 个 run 的 `build-three-targets（macos-14）`
-   **全部在启动前被 GitHub 取消**（`runner_name` 为空、`steps=0`；同一个 sha 换临时 branch ref 再跑一次
-   同样被取消；对被取消的 job 做 `rerun-failed-jobs` 仍然取消；其中一次在队列里等了 6 分钟才被取消）。
+   **全部在启动前被 GitHub 取消**（`runner_name` 为空、`steps=0`）。排除过的解释（每条都实跑）：
+   ① **不是 tag-ref 怪癖** —— 同一个 sha（`b54b2a2`）换临时 branch ref 再 dispatch 一次的 run 是
+   [`42372242272`](https://github.com/Amery00/DraftLink/actions/runs/42372242272)，macOS 同样被取消
+   （8 个 hosted 全绿 + macOS cancelled）；② **不是一次性偶发** —— 对被取消的 job 做 `rerun-failed-jobs`，
+   复跑依然被取消；③ macOS job 从创建到被取消的停留**最长 10.4 分钟**（≥6 分钟的有 6 笔）——
+   也就是说它在队列里待过，只是**始终没有 runner 被分配**。
    当时 **GitHub 状态页显示 "All Systems Operational"**，同一批 run 的 ubuntu / windows hosted job
    全部正常启动 ⇒ 这是**账户/仓库侧的 macOS runner 不可用**，不是本仓工作流或代码问题。
    环境缺口单独登记为 **G-100**（"CI 上 macOS hosted runner 拿不到 ⇒ 三端构建的 macOS 那一端仍无 CI 判据"）。
