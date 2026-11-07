@@ -34,6 +34,28 @@ const BLOCK_START = "<!-- ci-outage-commits";
 const PENDING = "待补跑";
 const VERIFIED = "已绿";
 /**
+ * **补跑过、但结果是红**（第 90 轮加）：它同样是"这一笔已经被真实 CI 跑过"的证据。
+ *
+ * 为什么必须有第三种状态：补跑途中必然遇到"当时的代码在别的平台上是红的"这种情况
+ * （典型：B-83 在 Linux 上红、到修复那一笔才转绿）。把它记成 `待补跑` 是**假话**
+ * （明明跑过），记成 `已绿` 更是假话。义务的原文是"每一笔都要真的跑一次"，
+ * 不是"每一笔都必须绿" —— 因此状态词必须能把"跑过但红"如实说出来，
+ * 详细原因与 run 链接记在文档 §5。
+ */
+const RAN_RED = "已跑（红）";
+/**
+ * **补跑过、但有一环根本没被分配 runner（第 91 轮加）**：第三种状态说的是"跑了、结果红"，
+ * 而 2026-11-07 的补跑撞上的是另一种事实 —— **macOS hosted job 在启动前就被 GitHub 取消**
+ * （`runner_name` 为空、`steps=0`，tag ref 与 branch ref 一样；GitHub 状态页当时无事故），
+ * 于是那一次 run 的结论是 `cancelled`，但它的其余 8 个 hosted job **全绿**。
+ *
+ * 把它记成 `已绿` 是假话（macOS 那一环确实没有结果）；记成 `已跑（红）` 也是假话
+ * （没有任何 job 红）。**义务的原文是"每一笔都要真的跑一次"，状态词就必须能把
+ * "跑了、但有一环因环境原因没跑"如实说出来** —— 详细原因与 run 链接见文档 §5，
+ * 环境缺口本身登记为 G-100。
+ */
+const RAN_NO_MACOS = "已跑（缺 macOS）";
+/**
  * **台账维护提交自身不进台账**：这类提交（subject 以本前缀开头）被排除在区间之外。
  * 理由是自指：一张"必须覆盖区间内每一笔"的表**不可能包含它自己**（生成它时它还不存在）。
  * 因此维护提交用一个固定的 subject 前缀自报身份，门禁据此排除 —— 排除是**显式**的，
@@ -114,15 +136,25 @@ export function compareLedger(commits, rows) {
         text: `台账里的 \`${row.sha.slice(0, 7)}\` 不在区间 \`${LAST_VERIFIED_SHA}..HEAD\` 内 —— 可能区间起点被改错了`,
       });
     }
-    if (row.status !== VERIFIED && row.status !== PENDING) {
+    if (
+      row.status !== VERIFIED &&
+      row.status !== PENDING &&
+      row.status !== RAN_RED &&
+      row.status !== RAN_NO_MACOS
+    ) {
       problems.push({
         kind: "status-unknown",
-        text: `台账里 \`${row.sha.slice(0, 7)}\` 的状态是 \`${row.status}\` —— 只有「${PENDING}」与「${VERIFIED}」两种`,
+        text:
+          `台账里 \`${row.sha.slice(0, 7)}\` 的状态是 \`${row.status}\` —— ` +
+          `只有「${PENDING}」「${VERIFIED}」「${RAN_RED}」「${RAN_NO_MACOS}」四种` +
+          `（绿/红/缺都必须附 run 链接，见文档 §4/§5）`,
       });
     }
   }
   const pending = rows.filter((row) => row.status === PENDING).length;
-  return { problems, pending, verified: rows.length - pending };
+  const ranRed = rows.filter((row) => row.status === RAN_RED).length;
+  const ranNoMacos = rows.filter((row) => row.status === RAN_NO_MACOS).length;
+  return { problems, pending, ranRed, ranNoMacos, verified: rows.length - pending - ranRed - ranNoMacos };
 }
 
 /** 用提交列表重算台账（**保留已有状态**；新提交默认待补跑）。 */
@@ -161,6 +193,24 @@ function runSelfChecks() {
       name: "状态词不认识 ⇒ status-unknown",
       rows: [{ sha: commits[0].sha, date: "x", subject: "y", status: "不知道" }],
       expect: ["commit-missing", "status-unknown"],
+    },
+    {
+      // 第三种状态是"跑过但红"：它必须是**合法**的（否则只能谎报成待补跑/已绿）。
+      name: "『已跑（红）』是合法状态（只报缺的那一笔）",
+      rows: [
+        { sha: commits[0].sha, date: "x", subject: "a", status: RAN_RED },
+        { sha: commits[1].sha, date: "x", subject: "b", status: VERIFIED },
+      ],
+      expect: [],
+    },
+    {
+      // 第四种状态是"跑了、但 macOS 那一环没被分配 runner"：同样必须是**合法**的。
+      name: "『已跑（缺 macOS）』是合法状态（只报缺的那一笔）",
+      rows: [
+        { sha: commits[0].sha, date: "x", subject: "a", status: RAN_NO_MACOS },
+        { sha: commits[1].sha, date: "x", subject: "b", status: RAN_RED },
+      ],
+      expect: [],
     },
   ];
   for (const fixture of fixtures) {
@@ -215,14 +265,17 @@ if (update) {
   process.exit(0);
 }
 
-const { problems, pending, verified } = compareLedger(commits, ledger.rows);
+const { problems, pending, ranRed, ranNoMacos, verified } = compareLedger(commits, ledger.rows);
 const all = self.failures
   .map((text) => `FAIL [self-check] ${text}`)
   .concat(problems.map((problem) => `FAIL [${problem.kind}] ${problem.text}`));
-console.log(`  台账：${ledger.rows.length} 行（已绿 ${verified} / 待补跑 ${pending}）`);
+console.log(
+  `  台账：${ledger.rows.length} 行（已绿 ${verified} / 已跑（红） ${ranRed} / ` +
+    `已跑（缺 macOS） ${ranNoMacos} / 待补跑 ${pending}）`,
+);
 if (pending > 0) {
   console.log(
-    `  ⚠️ 还有 ${pending} 笔提交**没有 CI 跑过**（额度用尽，2026-11-01 重置）—— ` +
+    `  ⚠️ 还有 ${pending} 笔提交**没有 CI 跑过**（额度已恢复，2026-11-07 实测可跑）—— ` +
       `恢复后必须逐笔补跑（不是只看 HEAD），跑完把状态改成「${VERIFIED}」并附 run 链接`,
   );
 }
