@@ -83,11 +83,13 @@ fn main() {
             ) {
                 Ok(access) => access,
                 Err(reason) => {
-                    let (text, _log) = draftlink_desktop::startup::report_failure(
+                    let (text, log) = draftlink_desktop::startup::report_failure(
                         draftlink_desktop::startup::FailurePhase::Startup,
                         &reason,
                     );
-                    eprint!("{text}");
+                    // 有控制台时打印 + 停住；**交付形态（release）没有控制台**时会另开
+                    // 一个报告窗口（G-97）—— 否则这条"配置写错就起不来"对用户等于静默闪退。
+                    draftlink_desktop::startup::print_and_open_report(&text, &log);
                     draftlink_desktop::startup::hold_console_open();
                     std::process::exit(draftlink_desktop::startup::EXIT_STARTUP_FAILED);
                 }
@@ -127,13 +129,14 @@ fn main() {
     // ⑤ `run` 以 `Err` 收场（而不是 panic）时也不能只留给用户一个 `expect` 的默认文案：
     //    同一条路 —— 归类、写日志、给可操作提示、固定退出码。
     if let Err(error) = result {
-        let (text, _log) = draftlink_desktop::startup::report_failure(
+        let (text, log) = draftlink_desktop::startup::report_failure(
             draftlink_desktop::startup::FailurePhase::Startup,
             &error.to_string(),
         );
-        eprint!("{text}");
-        // 双击启动时，控制台窗口是**唯一**能看到这句话的地方；进程一走它就没了。
-        // 因此"停住等人按键"是这条兜底的一部分（脚本/CI 用 DRAFTLINK_NO_HOLD 关掉）。
+        // 有控制台：打印 + 停住等回车（双击时"一闪即关"就看不到这句话）。
+        // 交付形态（release）：**没有控制台** ⇒ 另开一个报告窗口（G-97），
+        // 否则用户在屏幕上什么都看不到，只知道"双击了一下，没了"。
+        draftlink_desktop::startup::print_and_open_report(&text, &log);
         draftlink_desktop::startup::hold_console_open();
         std::process::exit(draftlink_desktop::startup::EXIT_STARTUP_FAILED);
     }

@@ -736,6 +736,8 @@ pub fn report_failure(phase: FailurePhase, error_text: &str) -> (String, LogOutc
 ///   同一个报错，在启动期说"起不来"，在运行期要说"先把工程另存一份"；
 /// - 顺序是「可操作提示 → 原始 panic → **停住** → 退出」：双击时"一闪即关"会让用户
 ///   连看一眼都做不到，[`hold_console_open`] 就是为此而停（`DRAFTLINK_NO_HOLD=1` 可关）。
+///   **交付形态没有控制台**（G-97）时，第一步由 [`print_and_open_report`] 换成"报告窗口"，
+///   原始 panic 仍然照旧打印（有控制台时可见；没有时它只进日志 —— 用户需要的是前面那几句）。
 pub fn install_panic_reporter() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -745,10 +747,9 @@ pub fn install_panic_reporter() {
         } else {
             FailurePhase::Startup
         };
-        let (text, _recorded) = report_failure(phase, &error_text);
-        // ① 先给用户能照做的那一段。
-        eprint!("{text}");
-        let _ = std::io::stderr().flush();
+        let (text, recorded) = report_failure(phase, &error_text);
+        // ① 先给用户能照做的那一段（没有控制台时它会另开一个报告窗口，G-97）。
+        print_and_open_report(&text, &recorded);
         // ② 再保留原始 panic（支持侧需要它，而它排在后面就不会挡路）。
         previous(info);
         let _ = std::io::stderr().flush();
@@ -771,18 +772,125 @@ pub fn should_hold_console(stdin_is_a_terminal: bool, no_hold: Option<&str>) -> 
     stdin_is_a_terminal
 }
 
+/// `DRAFTLINK_NO_HOLD` 有没有被设置（空值**不算**设置：空字符串是"配错了"，不是"关掉"）。
+fn no_hold_requested() -> Option<&'static str> {
+    std::env::var_os(NO_HOLD_ENV)
+        .filter(|value| !value.is_empty())
+        .map(|_| "1")
+}
+
 /// 把失败的窗口**留住**：打印一句人话，等一次回车（忽略任何读取错误）。
 ///
 /// 刻意不用系统弹窗：那需要 FFI/unsafe，而本仓 `unsafe_code = "forbid"`。
+/// **交付形态（release）没有控制台**，这条在那边停不住任何东西 —— 那一半由
+/// [`print_and_open_report`] 补上（G-97）。
 pub fn hold_console_open() {
-    let no_hold = std::env::var_os(NO_HOLD_ENV)
-        .filter(|value| !value.is_empty())
-        .map(|_| "1");
-    if should_hold_console(std::io::stdin().is_terminal(), no_hold) {
+    if should_hold_console(std::io::stdin().is_terminal(), no_hold_requested()) {
         eprintln!("按回车键关闭这个窗口。");
         let _ = std::io::stderr().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
     }
+}
+
+// ===========================================================================
+// G-97：交付形态（release，没有控制台）也要**在屏幕上说得出话**
+// ===========================================================================
+
+/// 报告窗口开头那句说明（**先说这是什么**，再说内容）。
+///
+/// 它只出现在"给人看的那一份"里，不进日志：日志是给支持侧读的原始现场，
+/// 多一段界面用语会让它变成第二份真相。
+pub const REPORT_VIEW_BANNER: &str = "\
+DraftLink 没能启动。下面是失败报告（其中最后一段会说明日志写到了哪里 —— 也可能说明没能落盘）。\n\
+看完这一页可以关掉；如果要把问题报给我们，请把整个文件一起发回来。\n\
+\n";
+
+/// 交付形态失败时该不该**另开一个窗口**给用户看（纯函数，判据穷举四象限）。
+///
+/// 判据不是"是不是 release 构建"，而是**此刻有没有控制台可看** —— 这才是用户能不能看见的原因：
+/// - `no_hold` 非空 ⇒ `false`：脚本 / 门禁 / 自动化**不许弹窗**（那会变成新的挂起源）；
+/// - 否则 = `!stderr_is_a_terminal`：debug 在终端里跑时 `stderr` 是终端（有控制台，不用另开），
+///   release 双击时 `stderr` 不是终端（**没有任何控制台**，必须另开）。
+#[must_use]
+pub fn should_open_report_view(stderr_is_a_terminal: bool, no_hold: Option<&str>) -> bool {
+    if no_hold.is_some_and(|value| !value.is_empty()) {
+        return false;
+    }
+    !stderr_is_a_terminal
+}
+
+/// "给人看的那一份"写到哪里（纯函数）。
+///
+/// 优先**日志的同级目录**（现场集中在一处，用户不用去两个地方找）；
+/// 日志一个位置都没写成时退回系统临时目录（那时日志文件本身就不存在，能写哪儿算哪儿）。
+#[must_use]
+pub fn report_view_path(log: &LogOutcome, temp_dir: &Path) -> PathBuf {
+    match log {
+        LogOutcome::Written(log_path) => log_path.with_file_name("startup-failure-view.txt"),
+        LogOutcome::NotWritten { .. } => temp_dir.join("draftlink-startup-failure-view.txt"),
+    }
+}
+
+/// 写"给人看的那一份"：**BOM + 说明 + 原文**。
+///
+/// 刻意带 UTF-8 BOM：老版记事本对"无 BOM 的 UTF-8"会按系统 ANSI 解码，
+/// 于是中文整页变乱码 —— 那等于又回到"屏幕上有字但读不懂"。Windows 记事本、
+/// VS Code、浏览器都能正确识别带 BOM 的 UTF-8。
+fn write_report_view(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(text.len() + 3 + REPORT_VIEW_BANNER.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(REPORT_VIEW_BANNER.as_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    std::fs::write(path, bytes)
+}
+
+/// 打开这份报告用哪个程序（纯函数：判据只判"打开的是哪份文件"，不真的起进程）。
+///
+/// Windows 用 `notepad.exe`（Win10 起对 UTF-8 友好、永远存在、不联网）；
+/// 其它平台用 `xdg-open`（交付目标只有 Windows，这一支是为了不在别的平台上编译不过）。
+#[must_use]
+pub fn report_viewer_command(path: &Path) -> (String, Vec<String>) {
+    let file = path.display().to_string();
+    #[cfg(windows)]
+    {
+        ("notepad.exe".to_string(), vec![file])
+    }
+    #[cfg(not(windows))]
+    {
+        ("xdg-open".to_string(), vec![file])
+    }
+}
+
+/// **交付形态的可见性兜底**：打印 + （没有控制台且允许时）把报告写文件并用系统查看器打开。
+///
+/// 这是 G-97 的正解：release 构建 `windows_subsystem = "windows"` ⇒ `eprint!` 与
+/// `hold_console_open` 都到不了用户眼前；而本仓 `unsafe_code = "forbid"` ⇒ 不能用
+/// Win32 `MessageBoxW`。于是改成"**报告 → UTF-8 文件 → 记事本窗口**"：
+/// 屏幕上一定出现一份读得懂的中文报告，且它和日志是同一段 [`render`] 文本。
+///
+/// 起不来查看器**不算失败**：日志已经落盘，用户仍能照最后一段"日志去向"去做；
+/// 这里绝不因为"弹不出窗口"而改变退出码或撒谎说"已经显示了"。
+pub fn print_and_open_report(text: &str, log: &LogOutcome) {
+    // ① 有控制台（debug / 终端里跑）时，这句话就是用户看到的东西。
+    eprint!("{text}");
+    let _ = std::io::stderr().flush();
+    // ② 没有控制台（release 双击）时，另开一个窗口把同一份报告摆到屏幕上。
+    if !should_open_report_view(std::io::stderr().is_terminal(), no_hold_requested()) {
+        return;
+    }
+    let path = report_view_path(log, &std::env::temp_dir());
+    if write_report_view(&path, text).is_err() {
+        // 写不出"给人看的那一份"时，退回旧行为：至少别把进程挂在这里。
+        return;
+    }
+    let (program, args) = report_viewer_command(&path);
+    // 起不来也不报错：`eprint!` 已经打过、日志已经写过，这条路只是"尽力让屏幕有东西"。
+    let _ = std::process::Command::new(program).args(args).spawn();
 }
 
 /// 把 panic 的载荷与位置拼成一段文本（**不吞掉任何一部分**）。
@@ -1454,5 +1562,101 @@ mod tests {
         mark_shell_started();
         assert!(shell_started());
         reset_shell_started_for_tests();
+    }
+
+    // -----------------------------------------------------------------
+    // G-97：交付形态（release，没有控制台）也要在屏幕上说得出话
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_report_window_is_opened_only_when_there_is_no_console_to_see() {
+        // 四象限穷举：判据是"此刻有没有控制台可看"，不是"是不是 release 构建"。
+        // ① 终端里有控制台 ⇒ 不另开窗口（debug 下 `cargo run` 就是这一格）；
+        assert!(!should_open_report_view(true, None));
+        // ② 没有控制台 ⇒ 必须另开（release 双击就是这一格，G-97 的病根）；
+        assert!(should_open_report_view(false, None));
+        // ③④ `DRAFTLINK_NO_HOLD` 一设，两格都不许弹（脚本/门禁不许被窗口挂住）。
+        assert!(!should_open_report_view(true, Some("1")));
+        assert!(!should_open_report_view(false, Some("1")));
+        // 空值不等于"关掉"（配错了不是关闭）。
+        assert!(should_open_report_view(false, Some("")));
+    }
+
+    #[test]
+    fn the_view_file_is_utf8_bom_banner_plus_the_very_same_report() {
+        // "给人看的那一份"必须：① 带 BOM（老记事本才不会把中文显示成乱码）；
+        // ② 有说明（先说这是什么）；③ 正文与 [`render`] 逐字节一致（不是第二份真相）。
+        let dir = std::env::temp_dir().join(format!(
+            "draftlink-startup-view-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|delta| delta.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("startup-failure-view.txt");
+        let report = "\n===== 测试用报告 =====\n结论：起不来\n-- 日志去向 --\n  日志已写到：X\n";
+        write_report_view(&path, report).expect("写报告文件应当成功");
+        let bytes = std::fs::read(&path).expect("读回报告文件应当成功");
+        assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "必须带 UTF-8 BOM");
+        let text = String::from_utf8(bytes.get(3..).expect("BOM 之后必须还有内容").to_vec())
+            .expect("BOM 之后必须是合法 UTF-8");
+        assert!(text.starts_with(REPORT_VIEW_BANNER), "必须先有说明");
+        assert!(text.ends_with(report), "正文必须与 render 的输出逐字节相同");
+        // 说明里**不许**谎称"日志已写"（写没写成由报告最后一段说，它可能说"没落盘"）。
+        assert!(REPORT_VIEW_BANNER.contains("最后一段"));
+        assert!(!REPORT_VIEW_BANNER.contains("已经写进日志文件"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_view_file_lands_beside_the_log_but_falls_back_to_temp_without_one() {
+        let written = report_view_path(
+            &LogOutcome::Written(PathBuf::from("C:\\logs\\startup-failure.log")),
+            Path::new("C:\\temp"),
+        );
+        assert_eq!(written, PathBuf::from("C:\\logs\\startup-failure-view.txt"));
+        // 日志一个位置都没写成 ⇒ 退回系统临时目录（那时日志文件本身不存在）。
+        let missing = report_view_path(
+            &LogOutcome::NotWritten {
+                tried: vec![PathBuf::from("C:\\logs")],
+                reason: "拒绝访问".to_string(),
+            },
+            Path::new("C:\\temp"),
+        );
+        assert_eq!(
+            missing,
+            Path::new("C:\\temp").join("draftlink-startup-failure-view.txt")
+        );
+    }
+
+    #[test]
+    fn the_viewer_is_asked_to_open_exactly_the_view_file() {
+        let path = PathBuf::from("C:\\logs\\startup-failure-view.txt");
+        let (program, args) = report_viewer_command(&path);
+        assert!(!program.is_empty(), "必须有一个查看器程序");
+        assert_eq!(args, vec![path.display().to_string()], "参数只能是这份文件");
+        // Windows 交付形态：记事本，不联网、永远存在。
+        #[cfg(windows)]
+        assert_eq!(program, "notepad.exe");
+    }
+
+    #[test]
+    fn writing_the_view_file_into_an_impossible_place_reports_an_error_instead_of_panicking() {
+        // 父目录是一个**已存在的文件** ⇒ create_dir_all 必然失败；这条路径只许返回 Err。
+        let dir = std::env::temp_dir().join(format!(
+            "draftlink-startup-view-blocked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|delta| delta.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建测试目录");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").expect("写占位文件");
+        let path = blocker.join("startup-failure-view.txt");
+        assert!(write_report_view(&path, "报告").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
