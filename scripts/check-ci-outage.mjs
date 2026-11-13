@@ -31,6 +31,19 @@ const DOC_PATH = "docs/process/ci-outage.md";
 /** 最后一笔**有真实 CI 结果**的提交（第 73 轮，run 37121927843）。 */
 export const LAST_VERIFIED_SHA = "32af50e";
 const BLOCK_START = "<!-- ci-outage-commits";
+/**
+ * **第二次停摆的台账块**（第 94 轮加）。
+ *
+ * 为什么要有第二块：`ci-outage.md` §1 的封口设计是"区间有限"（终点用日期封死），
+ * 于是 2026-11-07 之后（预算耗尽 → 12-01 预期恢复）的提交**不在第一块里** ——
+ * 而它们同样没有 CI 跑过。不把这一段也变成台账，"每一笔都要真的跑过"就出现一个
+ * **没有任何门禁盯着的空档**。
+ */
+const BLOCK_START_2 = "<!-- ci-outage-commits-2";
+/** 第二次停摆的起点（最后一笔"推送即可被 CI 验证"的提交）。 */
+export const SECOND_OUTAGE_START = "744beb7";
+/** 第二次停摆的**预期**恢复日（12-01；恢复后改成实际日期并逐笔补跑）。 */
+export const SECOND_OUTAGE_UNTIL = "2026-12-01";
 const PENDING = "待补跑";
 const VERIFIED = "已绿";
 /**
@@ -64,7 +77,7 @@ const RAN_NO_MACOS = "已跑（缺 macOS）";
 export const LEDGER_COMMIT_PREFIX = "docs(ci-outage):";
 
 /** 区间内的提交：`sha | 日期 | 说明`（由 git 提供，**不是人写的**）。 */
-export function commitsInWindow(lastVerified = LAST_VERIFIED_SHA) {
+export function commitsInWindow(lastVerified = LAST_VERIFIED_SHA, until = "2026-11-02") {
   const output = execFileSync(
     "git",
     [
@@ -72,7 +85,7 @@ export function commitsInWindow(lastVerified = LAST_VERIFIED_SHA) {
       // 起点用 **sha**（边界那一笔不能靠日期猜），终点用**日期封口**（停摆期是有限的：
       // 2026-11-01 额度重置，之后的新提交不属于停摆期 —— 否则这张表会被要求**永远**更新下去）。
       `${lastVerified}..HEAD`,
-      "--until=2026-11-02",
+      `--until=${until}`,
       "--format=%H%x7c%ad%x7c%s",
       "--date=short",
     ],
@@ -90,8 +103,8 @@ export function commitsInWindow(lastVerified = LAST_VERIFIED_SHA) {
 }
 
 /** 解析文档里的台账块：`| sha | 日期 | 说明 | 状态 |`。 */
-export function parseLedger(source) {
-  const start = source.indexOf(BLOCK_START);
+export function parseLedger(source, blockStart = BLOCK_START) {
+  const start = source.indexOf(blockStart);
   if (start < 0) return null;
   const end = source.indexOf("-->", start);
   if (end < 0) return null;
@@ -248,40 +261,69 @@ try {
   console.log(`\n汇总：PASS 0 · FAIL 1`);
   process.exit(1);
 }
-const ledger = parseLedger(source);
-if (ledger === null) {
-  console.log(`FAIL [ledger-missing] ${DOC_PATH} 里没有台账块 —— 台账读不到就不能假装"已覆盖"`);
-  process.exit(1);
-}
-const commits = commitsInWindow();
-console.log(`  区间：${LAST_VERIFIED_SHA}..HEAD（${commits.length} 笔提交）`);
+// 窗口定义：**每一段停摆各一块台账**（起点用 sha、终点用日期封口，理由见 §1）。
+const WINDOWS = [
+  {
+    label: "第一次停摆（2026-10-03 额度用尽 → 2026-11-01 恢复）",
+    marker: BLOCK_START,
+    start: LAST_VERIFIED_SHA,
+    until: "2026-11-02",
+  },
+  {
+    label: "第二次停摆（2026-11-07 预算耗尽 → 2026-12-01 预期恢复）",
+    marker: BLOCK_START_2,
+    start: SECOND_OUTAGE_START,
+    until: SECOND_OUTAGE_UNTIL,
+  },
+];
 
 if (update) {
-  const table = renderLedger(commits, ledger.rows);
-  const updated =
-    source.slice(0, ledger.start) + `${BLOCK_START}\n${table}\n` + source.slice(ledger.end);
-  writeFileSync(resolve(repoRoot, DOC_PATH), updated, "utf8");
-  console.log(`  已重算台账：${commits.length} 行（已有状态保留）`);
+  // **逐窗口重算**：每处理一个窗口就重新读一遍文件（前一次改写会移动偏移量）。
+  for (const win of WINDOWS) {
+    const current = readFileSync(resolve(repoRoot, DOC_PATH), "utf8");
+    const ledger = parseLedger(current, win.marker);
+    if (ledger === null) {
+      console.log(`FAIL [ledger-missing] ${DOC_PATH} 里没有台账块 ${win.marker}（${win.label}）`);
+      process.exit(1);
+    }
+    const commits = commitsInWindow(win.start, win.until);
+    const table = renderLedger(commits, ledger.rows);
+    const updated =
+      current.slice(0, ledger.start) + `${win.marker}\n${table}\n` + current.slice(ledger.end);
+    writeFileSync(resolve(repoRoot, DOC_PATH), updated, "utf8");
+    console.log(`  已重算「${win.label}」：${commits.length} 行（已有状态保留）`);
+  }
   process.exit(0);
 }
 
-const { problems, pending, ranRed, ranNoMacos, verified } = compareLedger(commits, ledger.rows);
-const all = self.failures
-  .map((text) => `FAIL [self-check] ${text}`)
-  .concat(problems.map((problem) => `FAIL [${problem.kind}] ${problem.text}`));
-console.log(
-  `  台账：${ledger.rows.length} 行（已绿 ${verified} / 已跑（红） ${ranRed} / ` +
-    `已跑（缺 macOS） ${ranNoMacos} / 待补跑 ${pending}）`,
-);
-if (pending > 0) {
+const all = [...self.failures.map((text) => `FAIL [self-check] ${text}`)];
+for (const win of WINDOWS) {
+  console.log("-".repeat(78));
+  console.log(`  「${win.label}」区间：${win.start}..HEAD（--until=${win.until}）`);
+  const ledger = parseLedger(source, win.marker);
+  if (ledger === null) {
+    all.push(
+      `FAIL [ledger-missing] ${DOC_PATH} 里没有台账块 ${win.marker} —— 这一段停摆没有任何门禁盯着：${win.label}`,
+    );
+    continue;
+  }
+  const commits = commitsInWindow(win.start, win.until);
+  console.log(`  台账 ${ledger.rows.length} 行 / 区间内 ${commits.length} 笔提交`);
+  const result = compareLedger(commits, ledger.rows);
+  all.push(...result.problems.map((problem) => `FAIL [${problem.kind}] ${problem.text}`));
   console.log(
-    `  ⚠️ 还有 ${pending} 笔提交**没有 CI 跑过**（额度已恢复，2026-11-07 实测可跑）—— ` +
-      `恢复后必须逐笔补跑（不是只看 HEAD），跑完把状态改成「${VERIFIED}」并附 run 链接`,
+    `  状态：已绿 ${result.verified} / 已跑（红） ${result.ranRed} / 已跑（缺 macOS） ${result.ranNoMacos} / 待补跑 ${result.pending}`,
   );
+  if (result.pending > 0) {
+    console.log(
+      `  ⚠️ 有 ${result.pending} 笔提交**没有 CI 跑过**（${win.label}）—— 恢复后必须逐笔补跑（不是只看 HEAD），` +
+        `跑完把状态改成「${VERIFIED}」并附 run 链接`,
+    );
+  }
 }
 console.log("-".repeat(78));
 if (all.length === 0) {
-  console.log("PASS 台账覆盖区间内的每一笔提交（待补跑是**已登记**的义务，不算失败）");
+  console.log("PASS 每一段停摆台账都覆盖了它区间内的每一笔提交（待补跑是**已登记**的义务，不算失败）");
   process.exit(0);
 }
 for (const text of all) console.log(text);
