@@ -1081,7 +1081,33 @@ impl ClientSession {
         // 去重由内核负责（`record_repairs_unique`）：回声重放会再算出**一模一样**的一批，
         // 两条路径只算一条 —— 否则同一个修复会在提示条里出现两次、`repairs_total`
         // 也会多记一次（那就是把"可见化"做成了"噪音"）。
-        let _ = self.confirmed.record_repairs_unique(&response.repairs);
+        // **同一事实只报一次**（第 93 轮定下的语义，见下）：服务端返回的修复项里，
+        // 凡"本端已经为同一条 op、同一条规则报过"的，**不再新增一条**。
+        //
+        // 为什么需要这一层：修复项有两条到达路径 —— ① 本地乐观应用（`confirmed.apply`）
+        // 已经算出一份；② 服务端在推送响应里把它裁决出的那一份带回来。两条路径**描述的
+        // 是同一个事实**（G-68 的原文就是"两条路径只算一条 —— 否则同一个修复会在提示条里
+        // 出现两次"），但两端的 diff 文本不保证逐字相同 ⇒ 仅靠"整条通知相等"去重挡不住。
+        // 因此这里按 **(opId, rule)** 判"是不是同一个事实"：同 op 同规则 ⇒ 跳过服务端那一份；
+        // 新增的规则/新增的 op 照常注入。
+        //
+        // 边界（刻意）：内核仍然允许"一条 op 产生多条同规则通知"（不同来源/不同上下文），
+        // 那是内核的口径；这里过滤的是**同一条 op 的同一类事实在两跳之间的重复上报**。
+        let already_told: BTreeSet<(OpKey, String)> = self
+            .confirmed
+            .repairs
+            .iter()
+            .map(|notice| (OpKey::from(&notice.op_id), notice.rule.clone()))
+            .collect();
+        let fresh: Vec<RepairNotice> = response
+            .repairs
+            .iter()
+            .filter(|notice| {
+                !already_told.contains(&(OpKey::from(&notice.op_id), notice.rule.clone()))
+            })
+            .cloned()
+            .collect();
+        let _ = self.confirmed.record_repairs_unique(&fresh);
 
         // **终局拒绝当场结清**（CHG-2026-003 / B-51）。
         //

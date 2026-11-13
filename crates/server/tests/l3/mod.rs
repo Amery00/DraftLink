@@ -42,7 +42,7 @@ use draftlink_model::{
     LogicalClock, MoveClipOp, Op, OpId, OpKey, OpStatus, Operation, Project, PropertyValue,
     Rational, SetPropertyOp, SetTrackOp, TimelineStore, Track, TrackKind, TrimClipOp, UndoOp,
 };
-use draftlink_sync::message::PushOpsRequest;
+use draftlink_sync::message::{PushOpsRequest, PushOpsResponse};
 use draftlink_sync::{ClientRoom, ClientSession};
 use json::Json;
 
@@ -1063,7 +1063,9 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
     // 只看第一次投递的结果，会把"先暂缓、依赖补上后重放成功"误判成"被拒绝"
     //（S1-05 正是这个形态）。因此：反复推，直到某一轮**没有任何新的接受**为止 ——
     // 那时仍未接受的 op，就是"客户端会一直重试、而服务端一直不接受"的那一类。
-    let mut accepted_keys: BTreeSet<OpKey> = BTreeSet::new();
+    // **按 actor 聚合的推送响应**（G-72）：结算交给生产代码
+    // `ClientSession::settle_push_response`，驱动不再自己重写一遍。
+    let mut push_responses: BTreeMap<String, PushOpsResponse> = BTreeMap::new();
     // 服务端**真的把效果落进状态**的那些 op（`OpStatus::Applied`）。
     //
     // 这才是客户端 `pull` / `join` 能拿到的集合 —— `ClientRoom::pull` 只补发
@@ -1075,7 +1077,7 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
     //（「拒绝必须可见」，§1.2）。这不是判据本身，而是内核不变量在驱动侧的检查点 ——
     // 少了它，"被拒绝却没有原因"这件事会伪装成"夹具没找到原因"。
     let mut must_have_notice: BTreeSet<OpKey> = BTreeSet::new();
-    let mut server_repairs: Vec<draftlink_model::RepairNotice> = Vec::new();
+
     {
         let stat = stats
             .get_mut(SERVER_REPLICA)
@@ -1101,8 +1103,18 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                     .accepted
                     .iter()
                     .any(|id| id == &instance.op.id);
-                if accepted_now {
-                    accepted_keys.insert(key.clone());
+                // 聚合到该 actor 的响应里：**这就是真实客户端「一次推送拿到的那个响应」**。
+                {
+                    let entry = push_responses.entry(instance.actor.clone()).or_default();
+                    entry
+                        .accepted
+                        .extend(outcome.response.accepted.iter().cloned());
+                    entry
+                        .refused
+                        .extend(outcome.response.refused.iter().cloned());
+                    entry
+                        .repairs
+                        .extend(outcome.response.repairs.iter().cloned());
                 }
                 let status = outcome
                     .statuses
@@ -1136,7 +1148,7 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
                     // 服务端确实应用了它，只是晚了一步。
                     stat.outcomes.insert(instance.id.clone(), OpStatus::Applied);
                 }
-                server_repairs.extend(outcome.response.repairs);
+
                 if !accepted_now {
                     next.push(index);
                 }
@@ -1229,53 +1241,32 @@ pub fn replay(case: &Case) -> Result<Replay, CaseError> {
         // 交付列表跑完后，回到在线状态
         //（真实客户端在"重连"后才推送；用例的 `delivery` 是到达顺序，不是推送时机）。
         session.set_connected(true);
-        // **服务端确认（G-57 修正）：只确认服务端真的接受了的那些意图。**
+        // **服务端确认（G-57 修正 + G-72）：结算交给生产代码。**
         //
-        // 旧版本在这里把队列里的**全部**意图一次性 `acknowledge`（注释写的是
-        // "服务端在 `stores` 里同步应用"）—— 于是 `pending_intents` /
-        // `acked_intents` / `rejected_intents` 测的是夹具的照单全收，
-        // 而不是服务端的裁决。B-44 正好住在被漏掉的那一层里。
+        // 旧版本在这里把队列里的**全部**意图一次性 `acknowledge`（夹具照单全收；
+        // B-44 正好住在被漏掉的那一层）。G-57 之后改成手工 partition accepted/refused ——
+        // 但仍然是**驱动自己重写了一遍**"推送之后要做的事"：驱动可以整层漏掉某一步而场景全绿。
         //
-        // 现在：被接受的 → 从 pending 摘掉；服务端**没有**接受的 → **留在 pending**
-        // 并记一条**服务端给出的**拒绝原因（"暂缓"不是"送达"，但它确实还没被接受）。
-        let (accepted_ops, refused_ops): (Vec<Op>, Vec<Op>) = session
-            .pending_ops()
-            .into_iter()
-            .partition(|op| accepted_keys.contains(&op.key()));
-        if !accepted_ops.is_empty() {
-            let accepted_ids: Vec<OpId> = accepted_ops.iter().map(|op| op.id.clone()).collect();
-            session.acknowledge(&accepted_ids);
-        }
-        for op in refused_ops {
-            let notice = server_repairs
-                .iter()
-                .find(|notice| notice.op_id == op.id)
-                .cloned();
-            match notice {
-                Some(notice) => {
-                    // 真被拒绝了（内核给了原因）⇒ 移出待确认队列并记下可见原因。
-                    // 走会话的**唯一**拒绝记账路径。
-                    let _ = session.refuse_intent(&op, notice);
-                }
-                None => {
-                    // **没有原因**：服务端既没接受、也没说为什么。
-                    //
-                    // 这正是 B-44 的症状，而它在客户端侧的表现就是**留在待确认队列里**
-                    //（客户端只能重试；"没被接受"与"还没送到"它分不出来）。
-                    // 因此这里**故意什么都不做** —— 让 `pending_intents` 如实报出来。
-                    //
-                    // 唯一的例外是"内核明明判了 Rejected 却没给原因"：那是
-                    // 「拒绝必须可见」被破坏，属于缺陷而不是待确认状态。
-                    if must_have_notice.contains(&op.key()) {
-                        return Err(schema_err(format!(
-                            "服务端把 {actor} 的 op（{} seq {}）判为 Rejected，\
-                             却没有给出任何修复项 —— 「拒绝必须可见」（§1.2）被破坏",
-                            op.id.clock.actor, op.id.clock.seq
-                        )));
-                    }
-                }
+        // G-72 把结算抽成 `ClientSession::settle_push_response`（与 `flush_to` 同一份实现），
+        // 这里直接调它 ⇒「客户端在推送那一刻做了什么」由**生产代码**决定：
+        // 接受 → 摘队列；修复项 → 当场可见（同 op 同规则不重复上报）；终局拒绝 → 带理由结清；暂缓 → 留在 pending。
+        let response = push_responses.get(actor).cloned().unwrap_or_default();
+        // 「拒绝必须可见」的内核不变量（§1.2）：服务端判了拒绝/暂缓却**没给原因**，
+        // 是缺陷而不是待确认状态。**必须在结算之前查** —— 结算会把终局拒绝移出 pending。
+        for op in session.pending_ops() {
+            if !must_have_notice.contains(&op.key()) {
+                continue;
             }
+            if response.repairs.iter().any(|notice| notice.op_id == op.id) {
+                continue;
+            }
+            return Err(schema_err(format!(
+                "服务端把 {actor} 的 op（{} seq {}）判为 Rejected，\
+                 却没有给出任何修复项 —— 「拒绝必须可见」（§1.2）被破坏",
+                op.id.clock.actor, op.id.clock.seq
+            )));
         }
+        session.settle_push_response(&response);
         // 补回服务端上那些本副本尚未见到的 op（"只补发缺失"）。
         //
         // ⚠️ **只能补"服务端真的生效过"的那些**（`served_keys`）。早先这里是
