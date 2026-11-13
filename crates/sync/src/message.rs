@@ -184,7 +184,10 @@ pub struct PushOpsRequest {
 }
 
 /// 推送 op 响应。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// 派生 `Default` 是为了让 L3 场景驱动能"按 actor 聚合一个空响应再逐条 push 进去"
+/// （G-72：结算走生产代码 `ClientSession::settle_push_response`，驱动不再自己拼口径）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PushOpsResponse {
     /// 被接受（含因幂等而跳过的）op 的 id。
     #[serde(default)]

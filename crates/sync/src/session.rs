@@ -33,6 +33,7 @@ use crate::error::{SyncError, SyncResult};
 use crate::governance::{Access, Verdict};
 use crate::message::{
     Cursor, JoinRoomRequest, PresenceFrame, PresenceUpdateRequest, PullOpsRequest, PushOpsRequest,
+    PushOpsResponse,
 };
 use crate::presence::{PresenceBudget, PresenceChannel, PresenceRelay, PublishOutcome};
 use crate::transport::Transport;
@@ -1048,27 +1049,25 @@ impl ClientSession {
         })
     }
 
-    /// 推送待确认队列。
+    /// **推送响应的结算**（G-72：`flush_to` 与 L3 场景驱动**共用这一份**实现）。
     ///
-    /// - 断线：`Transport` 会把它们暂存在链路里并返回空 `accepted` —— 因此
-    ///   它们**仍然留在 pending**（"没送到" ≠ "被拒绝"）；
-    /// - 在线：服务端逐条回复接受，已接受的从 pending 摘掉。
+    /// # 为什么它是一个独立的公开方法
     ///
-    /// 返回**被服务端接受**的 op 数。
+    /// L3 的 JSON 场景驱动此前**自己重写了一遍**"推送之后要做的事"：逐条
+    /// `confirmed.apply` 回放状态、手工 partition accepted/refused、再手工调用
+    /// `acknowledge` / `refuse_intent`。于是"客户端在推送那一刻做了什么"在 L3 里
+    /// **结构性不可见** —— 它可以整层漏掉而场景全绿（G-57 / G-72 的同一形态）。
+    /// 现在驱动调的就是这里的生产代码：**驱动能看到的处置，就是真实客户端会做的处置**。
     ///
-    /// 顺便说明它**不**返回什么：服务端裁决出的修复项不回传，而是**直接落进
-    /// `confirmed.repairs`**（UI 读的正是那里）。返回值是"推送这件事的计数口径"，
-    /// 可见化走的是状态通道 —— 两者混在一个返回值里，调用方迟早会只看其一。
-    pub fn flush_to<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
-        let ops = self.pending_ops();
-        if ops.is_empty() {
-            return Ok(0);
-        }
-        let response = transport.push_ops(PushOpsRequest {
-            room_id: self.room_id.clone(),
-            actor: self.actor.clone(),
-            ops,
-        })?;
+    /// 三件事的顺序是契约（见 [`Self::flush_to`] 的注释）：
+    /// ① 接受 → 从待确认队列摘掉；② 服务端裁决出的修复项**当场**落地（去重由内核负责）；
+    /// ③ 终局拒绝 → 带服务端理由结清（走 [`Self::refuse_intent`] 这条唯一路径）。
+    ///
+    /// **刻意不做的事**：不认识 `rejected`（暂缓）—— 线格式里它根本不在响应中，
+    /// 那正是"没被接受"与"还没送到"客户端分不出来的地方；它必须**留在 pending**。
+    ///
+    /// 返回被接受（`accepted`）的条数（`flush_to` 的计数口径）。
+    pub fn settle_push_response(&mut self, response: &PushOpsResponse) -> usize {
         let accepted = response.accepted.len();
         self.acknowledge(&response.accepted);
 
@@ -1132,7 +1131,34 @@ impl ClientSession {
             );
             let _ = self.refuse_intent(&op, notice);
         }
-        Ok(accepted)
+        accepted
+    }
+
+    /// 推送待确认队列。
+    ///
+    /// - 断线：`Transport` 会把它们暂存在链路里并返回空 `accepted` —— 因此
+    ///   它们**仍然留在 pending**（"没送到" ≠ "被拒绝"）；
+    /// - 在线：服务端逐条回复接受，已接受的从 pending 摘掉。
+    ///
+    /// 返回**被服务端接受**的 op 数。
+    ///
+    /// 顺便说明它**不**返回什么：服务端裁决出的修复项不回传，而是**直接落进
+    /// `confirmed.repairs`**（UI 读的正是那里）。返回值是"推送这件事的计数口径"，
+    /// 可见化走的是状态通道 —— 两者混在一个返回值里，调用方迟早会只看其一。
+    ///
+    /// 结算的三件事（接受 / 修复项 / 终局拒绝）**不在这里写第二遍**：由
+    /// [`Self::settle_push_response`] 统一实现（G-72：L3 驱动调的就是它）。
+    pub fn flush_to<T: Transport>(&mut self, transport: &mut T) -> SyncResult<usize> {
+        let ops = self.pending_ops();
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let response = transport.push_ops(PushOpsRequest {
+            room_id: self.room_id.clone(),
+            actor: self.actor.clone(),
+            ops,
+        })?;
+        Ok(self.settle_push_response(&response))
     }
 
     /// 拉取缺失的 op（断线重连的第二种补法：客户端主动拉）。
