@@ -228,6 +228,17 @@ pub struct ShellState {
     /// 必须在**事件发生的那一刻**记录：`Op` 只有逻辑时钟，事后再也算不出
     /// "它是从哪来的、什么时候到的"。详见 [`evidence_bundle::provenance`]。
     provenance: evidence_bundle::ProvenanceLog,
+    /// **有没有成功加入过房间**（`join_room` / `reconnect` 成功后置位）。
+    ///
+    /// 为什么外壳要自己记这一位：`ClientSession` 里没有"入室过"的标志，而
+    /// [`Self::collaborators`] 必须能区分两种完全不同的"没有光标"：
+    /// - **没连过**（`not_joined`）：去连上就行；
+    /// - **连上了但服务端不支持 presence**（`unsupported`）：要换服务端或接受降级。
+    ///
+    /// 另外 `ClientSession::is_connected()` 的缺省值是 `true`（乐观离线语义：
+    /// 客户端默认认为自己在网），因此**不能**拿它当"入室过"的证据 ——
+    /// 会得到"没连过却说服务端不支持"这种错话。
+    joined_room: bool,
 }
 
 /// 本机用户的**默认身份**：他就是这个工程的**主持人**（单机形态）。
@@ -269,6 +280,125 @@ pub struct GovernanceState {
     pub scope_tracks: Vec<String>,
     /// 助理的属性范围。
     pub scope_properties: Vec<String>,
+}
+
+/// 协作者栏里**在线那一路**（presence）的通路状态（G-86 的 ③：协作者栏数据通路，第 95 轮）。
+///
+/// 四种状态**必须分开**，因为它们对用户意味着四件不同的事，而混成一句"没有协作者"
+/// 会把"还没连上"和"服务端不支持"读成同一件事：
+/// - [`Self::NotJoined`]：外壳还没加入任何房间（今天界面还没有"连接房间"的入口 ⇒ 这是常态）；
+/// - [`Self::Offline`]：加入过房间，但**会话当前离线**（断线期间光标不会更新，恢复连接后自动继续）；
+/// - [`Self::Unsupported`]：连上了，但服务端没自报支持 presence —— **功能降级必须说出来**，
+///   否则表现为"光标永远不动"（与 `PresencePublish::Unsupported` 的注释同一条纪律）；
+/// - [`Self::Live`]：连上了且服务端自报支持 presence。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenceChannel {
+    /// 还没加入房间。
+    NotJoined,
+    /// 加入过房间，但当前离线。
+    Offline,
+    /// 已加入，但服务端没自报支持 presence。
+    Unsupported,
+    /// 已加入且服务端支持 presence。
+    Live,
+}
+
+impl PresenceChannel {
+    /// 稳定的字符串键（IPC 与前端解析器共用；中文只用于显示）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotJoined => "not_joined",
+            Self::Offline => "offline",
+            Self::Unsupported => "unsupported",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// 一条**别人的**光标（presence 是易失观测数据：不落库、不参与收敛、丢了不影响正确性）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollaboratorCursor {
+    /// 那个人的 actor。
+    pub actor: String,
+    /// 他播放头的位置（整数微秒）。
+    pub playhead_micros: i64,
+    /// 他聚焦的轨道类型（`sequence` / `timed`；没说就是 `None`）。
+    pub focus_track_kind: Option<&'static str>,
+    /// 他聚焦的轨道 id。
+    pub focus_track_id: Option<String>,
+    /// 发送时刻（墙钟，展示用；**绝不参与顺序判定**）。
+    pub sent_at_unix_ms: u64,
+    /// 那帧光标的逻辑时钟（lamport）；没说就是 `None`。
+    pub lamport: Option<u64>,
+}
+
+/// 一位**参与者**：从**已确认 op** 推导出来的作者，**不是在线状态**。
+///
+/// 这条边界是这一栏的全部诚实性所在：时间线里出现过的 actor 只证明"他改过东西"，
+/// 不证明"他此刻在"。在线与否只看 [`CollaboratorCursor`]（presence 通路）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollaboratorAuthor {
+    /// 那个人的 actor。
+    pub actor: String,
+    /// 他的 op 条数（已确认的历史里）。
+    pub op_count: usize,
+    /// 他最后一次操作的 lamport。
+    pub last_lamport: u64,
+    /// 他最后一次操作的 `seq`（同一 lamport 下的决胜位）。
+    pub last_seq: u64,
+    /// 是不是我。
+    pub is_me: bool,
+}
+
+/// presence 那一路的完整读数（即使为空，也把"为什么空"说清楚）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollaboratorPresence {
+    /// 通路状态（见 [`PresenceChannel`]）。
+    pub channel: PresenceChannel,
+    /// 服务端是否自报支持 presence。
+    pub supported: bool,
+    /// 我方累计广播帧数。
+    pub published: u64,
+    /// 我方被 20fps 预算丢弃的帧数（**不是错误**：presence 允许丢帧）。
+    pub dropped: u64,
+    /// 我**看见的**别人的最新光标（不含我自己）。
+    pub cursors: Vec<CollaboratorCursor>,
+}
+
+/// **协作者栏的完整数据**（`collaborators` 命令的形状）。
+///
+/// 两块数据刻意分开：`presence` 是**在线**（易失、需要网络通路），
+/// `authors` 是**历史**（从已确认 op 推导，离线也真实）。把它们合成一个"成员列表"
+/// 会让"他改过东西"看起来像"他在线" —— 那是这一栏最容易说的假话。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collaborators {
+    /// 我是谁。
+    pub me_actor: String,
+    /// 我的产品角色（稳定键）。
+    pub me_role: &'static str,
+    /// 我角色的中文名。
+    pub me_role_label: &'static str,
+    /// 房间 id。
+    pub room_id: String,
+    /// 会话连接标志（`ClientSession::is_connected`；**缺省 true = 乐观离线语义**）。
+    ///
+    /// 注意它不是"入过室"的证据：没连过任何房间的会话这里也是 `true`。
+    /// 判断"能不能看到别人的光标"要读 `presence.channel`（它把"入过室"也算进去了）。
+    pub connected: bool,
+    /// 在线那一路。
+    pub presence: CollaboratorPresence,
+    /// 从已确认 op 推导出的参与者（最近活跃在前）。
+    pub authors: Vec<CollaboratorAuthor>,
+}
+
+/// 轨道类型 → 稳定字符串键（IPC 与前端共用的命名）。
+#[must_use]
+pub fn track_kind_key(kind: draftlink_model::TrackKind) -> &'static str {
+    match kind {
+        draftlink_model::TrackKind::Sequence => "sequence",
+        draftlink_model::TrackKind::Timed => "timed",
+    }
 }
 
 /// 能力 → **稳定的字符串键**（IPC 与前端解析器共用的唯一命名）。
@@ -331,6 +461,7 @@ impl ShellState {
             journal_path: None,
             project_file: None,
             provenance: evidence_bundle::ProvenanceLog::new(),
+            joined_room: false,
         };
         state.seed_provenance_for_skeleton();
         state
@@ -350,6 +481,7 @@ impl ShellState {
             journal_path,
             project_file: Some(path),
             provenance: evidence_bundle::ProvenanceLog::new(),
+            joined_room: false,
         };
         state.seed_provenance_for_skeleton();
         state
@@ -402,6 +534,7 @@ impl ShellState {
             journal_path: None,
             project_file: None,
             provenance: evidence_bundle::ProvenanceLog::new(),
+            joined_room: false,
         }
     }
 
@@ -1068,6 +1201,104 @@ impl ShellState {
         }
     }
 
+    /// **协作者栏的数据**（G-86 的 ③：协作者栏数据通路，第 95 轮）。
+    ///
+    /// # 这一跳补的是什么
+    ///
+    /// 在此之前界面上"协作者"全部是演示数据（`App.tsx` 里写死的 `peerCursor` /
+    /// `peerRange` / `softLocks`），而外壳里**已经有**真数据，只是没有人把它读出来：
+    ///
+    /// - **在线那一路**：`ClientSession::visible_cursors()`（presence 中继，
+    ///   CHG-2026-002；20fps 预算、不落库、不参与收敛）；
+    /// - **历史那一路**：`ClientSession::confirmed_ops()` 里的 `(lamport, actor, seq)` ——
+    ///   谁改过东西、改了多少、最后一次是什么时候（逻辑时钟）。
+    ///
+    /// # 为什么两块分开、而且在线那一块还要带状态
+    ///
+    /// presence 只会在**外壳真的加入过房间**之后才有内容，而今天界面还没有"连接房间"的
+    /// 入口（`join_room` 在 `IPC_CONTRACT_TABLE` 里是 `SemanticsReady`，但**没有**
+    /// Tauri 注册）⇒ 生产环境里在线那一路**通常为空**。于是这一栏必须能如实说出
+    /// "为什么空"，而不是显示一个看起来像"没有协作者"的空列表（那是在撒谎）。
+    ///
+    /// 反过来，`authors` 在单机形态下也**一直是真的** —— 它就是这份工程的历史。
+    #[must_use]
+    pub fn collaborators(&self) -> Collaborators {
+        use std::collections::BTreeMap;
+
+        let access = self.session.access();
+        let connected = self.session.is_connected();
+        let supported = self.session.presence_supported();
+        let channel = if !self.joined_room {
+            // 没入过室：**不能**拿 `is_connected()` 判断（它的缺省值是 true = 乐观离线语义）。
+            PresenceChannel::NotJoined
+        } else if !connected {
+            PresenceChannel::Offline
+        } else if !supported {
+            PresenceChannel::Unsupported
+        } else {
+            PresenceChannel::Live
+        };
+        let cursors: Vec<CollaboratorCursor> = self
+            .session
+            .visible_cursors()
+            .into_iter()
+            .map(|frame| CollaboratorCursor {
+                actor: frame.cursor.actor.clone(),
+                playhead_micros: frame.cursor.playhead.to_micros_floor(),
+                focus_track_kind: frame.cursor.focus_track_kind.map(track_kind_key),
+                focus_track_id: frame.cursor.focus_track_id.clone(),
+                sent_at_unix_ms: frame.sent_at_unix_ms,
+                lamport: frame.cursor.at.as_ref().map(|clock| clock.lamport),
+            })
+            .collect();
+
+        // actor -> (op 条数, 最后一次的 (lamport, seq))。用 BTreeMap 让起点有序，
+        // 最后再按「最近活跃在前」排序 —— 排序规则只在这里出现一次。
+        let mut table: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+        for op in self.session.confirmed_ops(&self.session.room_id) {
+            let clock = &op.id.clock;
+            let entry = table.entry(clock.actor.clone()).or_insert((0, 0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            if (clock.lamport, clock.seq) > (entry.1, entry.2) {
+                entry.1 = clock.lamport;
+                entry.2 = clock.seq;
+            }
+        }
+        let mut authors: Vec<CollaboratorAuthor> = table
+            .into_iter()
+            .map(
+                |(actor, (op_count, last_lamport, last_seq))| CollaboratorAuthor {
+                    is_me: actor == self.session.actor,
+                    actor,
+                    op_count,
+                    last_lamport,
+                    last_seq,
+                },
+            )
+            .collect();
+        authors.sort_by(|a, b| {
+            b.last_lamport
+                .cmp(&a.last_lamport)
+                .then_with(|| a.actor.cmp(&b.actor))
+        });
+
+        Collaborators {
+            me_actor: self.session.actor.clone(),
+            me_role: access.role.as_str(),
+            me_role_label: access.role.label_zh(),
+            room_id: self.session.room_id.clone(),
+            connected,
+            presence: CollaboratorPresence {
+                channel,
+                supported,
+                published: self.session.presence_published_count(),
+                dropped: self.session.presence_dropped_count(),
+                cursors,
+            },
+            authors,
+        }
+    }
+
     /// 设置本会话的**治理访问身份**（启动配置用；**刻意没有 IPC 命令能改** —— 见
     /// [`governance_access_from_env`] 的说明）。
     ///
@@ -1141,7 +1372,11 @@ impl ShellState {
 
     /// 接入一个房间：拉回本端缺失的 op。
     pub fn join_room<T: Transport>(&mut self, transport: &mut T) -> Result<usize, ShellError> {
-        Ok(self.session.join_via(transport)?)
+        let backfilled = self.session.join_via(transport)?;
+        // 入室**成功**才置位（上面的 `?` 已经让失败路径提前返回）：
+        // 协作者栏据此区分"没连过"与"连上了但服务端不支持 presence"。
+        self.joined_room = true;
+        Ok(backfilled)
     }
 
     /// 推送待确认队列（在线时会被服务端确认；断线时链路暂存）。
@@ -1159,7 +1394,10 @@ impl ShellState {
         &mut self,
         transport: &mut T,
     ) -> Result<(usize, usize, usize), ShellError> {
-        Ok(self.session.reconnect(transport)?)
+        let outcome = self.session.reconnect(transport)?;
+        // 重连成功 ⇒ 又回到房间里了（同样只有成功路径才置位）。
+        self.joined_room = true;
+        Ok(outcome)
     }
 
     /// 设置连接状态（`sync_status_changed` 事件的触发点）。
@@ -1300,6 +1538,9 @@ impl ShellState {
         let applied = session.seed(&ops);
         let repairs = session.confirmed.repairs.len();
         self.session = session;
+        // 换了一整份会话（另一个工程）：入室事实也随之作废 —— 留着它会让协作者栏
+        // 对一个**没连过**的房间说"连上了但服务端不支持 presence"。
+        self.joined_room = false;
         // 溯源清零后重播：旧工程的溯源对新工程毫无意义，留着会让
         // 新工程的 op 显示成"从远端到达"（假信息）。重建的 op 全部来自本文件，
         // 语义上是"本端从磁盘读回来的"，记 `Local` 并在同一时刻到达。
@@ -2545,6 +2786,113 @@ mod tests {
     // -----------------------------------------------------------------------
     // 治理状态通路（G-86 的 ③ 剩余：横幅 / 只读态）
     // -----------------------------------------------------------------------
+
+    /// 协作者栏：**历史那一路**从已确认 op 推导，在线那一路如实报"还没加入房间"（第 95 轮）。
+    ///
+    /// 这条判据盯两件事：
+    /// ① `authors` 是**从已确认 op 推导**的（远端到达的那条 op 会出现，条数与时钟都对得上）；
+    /// ② 没有网络通路的会话**不会**假装在线 —— `channel = not_joined`、光标为空、
+    ///    `supported = false`（界面据此显示"原因已知的空"，而不是"没有协作者"）。
+    #[test]
+    fn collaborators_derives_authors_from_confirmed_ops_and_admits_presence_is_not_joined() {
+        let mut alice = ShellState::new("alice");
+        // bob 的一条 op 走"远端到达"这条路（与真协同同一个入口）。
+        let mut bob = ShellState::new("bob");
+        let op = bob
+            .build_comment_op("c1", "这里再留半秒", 0, 0, None, false)
+            .unwrap_or_else(|e| unreachable!("构造批注失败：{e}"));
+        let outcome = alice.apply_remote(&op);
+        assert!(outcome.confirmed, "远端到达的 op 应当被确认");
+
+        // 我自己的 op 经**远端回声**到达（服务端的回声路径）：它进了已确认历史，
+        // 因此作者列表里必须标着 `is_me`。
+        let mut alice_echo = ShellState::new("alice");
+        let mine = alice_echo
+            .build_comment_op("c2", "我自己的批注", 0, 0, None, false)
+            .unwrap_or_else(|e| unreachable!("构造批注失败：{e}"));
+        assert!(alice.apply_remote(&mine).confirmed);
+
+        let view = alice.collaborators();
+        assert_eq!(view.me_actor, "alice");
+        assert_eq!(view.me_role, "host", "默认身份是主持人（与治理状态同源）");
+        assert_eq!(view.room_id, draftlink_model::SKELETON_ROOM);
+
+        // ① 在线那一路：没加入过房间就**必须**说 not_joined。
+        assert_eq!(view.presence.channel, PresenceChannel::NotJoined);
+        assert!(!view.presence.supported, "没连上就不该自称支持 presence");
+        assert!(
+            view.presence.cursors.is_empty(),
+            "没连上就不可能有别人的光标"
+        );
+        assert_eq!(view.presence.channel.as_str(), "not_joined");
+
+        // ② 历史那一路：已确认 op 的作者逐个出现（**只认已确认**：未确认的意图还没被历史承认）。
+        let bob_entry = view
+            .authors
+            .iter()
+            .find(|author| author.actor == "bob")
+            .unwrap_or_else(|| {
+                unreachable!("bob 改过一条 op，作者列表里必须有他：{:?}", view.authors)
+            });
+        assert_eq!(bob_entry.op_count, 1);
+        assert!(!bob_entry.is_me);
+        let me_entry = view
+            .authors
+            .iter()
+            .find(|author| author.is_me)
+            .unwrap_or_else(|| unreachable!("我自己的回声 op 必须标 is_me：{:?}", view.authors));
+        assert_eq!(me_entry.actor, "alice");
+        assert_eq!(me_entry.op_count, 1);
+        // 骨架 op 的作者是固定的引导 actor（**不是**本机用户）：这一条让"作者 ≠ 用户"
+        // 在界面上是可见的（面板照实列出，不冒充成"我"）。
+        let bootstrap_entry = view
+            .authors
+            .iter()
+            .find(|author| author.actor == "__bootstrap__")
+            .unwrap_or_else(|| unreachable!("骨架 op 必须留在历史里：{:?}", view.authors));
+        assert_eq!(bootstrap_entry.op_count, 2, "双轨骨架 = 两条 op");
+        assert!(!bootstrap_entry.is_me);
+        // 排序：最近活跃在前（lamport 单调不增）。
+        assert!(
+            view.authors
+                .iter()
+                .zip(view.authors.iter().skip(1))
+                .all(|(earlier, later)| earlier.last_lamport >= later.last_lamport),
+            "作者列表必须按最近活跃排序（lamport 单调不增）：{:?}",
+            view.authors
+        );
+    }
+
+    /// 协作者栏的通路状态：**"乐观已连接"不能伪造"入过室"**（第 95 轮）。
+    ///
+    /// 这条判据盯着一个具体的坑：`ClientSession::is_connected()` 的缺省值是 `true`
+    /// （乐观离线语义），如果拿它来判断"在不在房间里"，新建的外壳就会对用户说
+    /// "连上了但服务端不支持 presence"—— 而它其实**从没连过**。
+    #[test]
+    fn collaborators_presence_channel_does_not_trust_the_optimistic_connected_flag() {
+        let mut state = ShellState::new("alice");
+        assert_eq!(
+            state.collaborators().presence.channel,
+            PresenceChannel::NotJoined
+        );
+
+        // 只置"已连接"标志，从不 join ⇒ 仍然是"没入过室"（不是 unsupported）。
+        state.set_connected(true);
+        let view = state.collaborators();
+        assert_eq!(
+            view.presence.channel,
+            PresenceChannel::NotJoined,
+            "乐观 connected=true 不能当入室证据：没 join 过就是 not_joined"
+        );
+        assert!(view.connected, "连接标志本身仍然照实读出");
+        assert!(!view.presence.supported);
+
+        // 四个稳定键就是 IPC 与前端解析器认的那四个（改名即破坏下游）。
+        assert_eq!(PresenceChannel::NotJoined.as_str(), "not_joined");
+        assert_eq!(PresenceChannel::Offline.as_str(), "offline");
+        assert_eq!(PresenceChannel::Unsupported.as_str(), "unsupported");
+        assert_eq!(PresenceChannel::Live.as_str(), "live");
+    }
 
     /// 角色配置：默认主持人、合法值按矩阵、非法值**报错且列出可用值**（绝不取默认）。
     #[test]

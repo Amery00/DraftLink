@@ -855,3 +855,142 @@ fn opening_the_presentation_turns_the_state_read_only_and_closing_restores_it() 
         Some(false)
     );
 }
+
+/// 协作者栏：`collaborators` 的出参字段逐条对得上前端解析器（G-86 的 ③ / 第 95 轮）。
+///
+/// 判的是**出参字段名**（`check-ui-shell-contract.mjs` 只判入参）：前端 `parseCollaborators`
+/// 缺一个字段就报错，因此这里逐条断言那些字段真的在、类型对。
+///
+/// 顺带钉住默认外壳的**诚实状态**：没加入过房间 ⇒ `channel = "not_joined"`，
+/// 而不是一个看起来像"没有协作者"的空列表。
+#[test]
+fn the_collaborators_command_lists_the_fields_the_panel_demands() {
+    let app = shell_app();
+    let window = webview(&app);
+    let text =
+        invoke_text(&window, "collaborators", serde_json::json!({})).expect("协作者命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("必须是 JSON");
+
+    let me = required(&parsed, "me");
+    assert_eq!(
+        me.get("actor").and_then(|value| value.as_str()),
+        Some("local-actor")
+    );
+    assert_eq!(
+        me.get("role").and_then(|value| value.as_str()),
+        Some("host")
+    );
+    assert!(me
+        .get("role_label")
+        .and_then(|value| value.as_str())
+        .is_some_and(|label| label.contains("主持人")));
+    assert_eq!(
+        parsed.get("room_id").and_then(|value| value.as_str()),
+        Some(draftlink_model::SKELETON_ROOM)
+    );
+    assert_eq!(
+        parsed.get("connected").and_then(|value| value.as_bool()),
+        Some(true),
+        "连接标志是乐观语义（`ClientSession` 缺省 true）—— 正因为如此，\
+         「有没有在房间里」不能读它，只能读 presence.channel"
+    );
+
+    let presence = required(&parsed, "presence");
+    assert_eq!(
+        presence.get("channel").and_then(|value| value.as_str()),
+        Some("not_joined"),
+        "没加入房间就必须说 not_joined（界面据此显示「原因已知的空」，不是「没有协作者」）"
+    );
+    assert_eq!(
+        presence.get("supported").and_then(|value| value.as_bool()),
+        Some(false)
+    );
+    for key in ["published", "dropped"] {
+        assert!(
+            presence
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .is_some(),
+            "presence 里必须有非负整数 `{key}`：{text}"
+        );
+    }
+    assert!(
+        presence
+            .get("cursors")
+            .and_then(|value| value.as_array())
+            .is_some_and(Vec::is_empty),
+        "没连上时别人的光标列表必须为空：{text}"
+    );
+
+    let authors = parsed
+        .get("authors")
+        .and_then(|value| value.as_array())
+        .unwrap_or_else(|| panic!("必须有 authors 数组：{text}"));
+    assert!(
+        !authors.is_empty(),
+        "骨架 op 的作者必须在里面 —— 历史那一路离线也真实：{text}"
+    );
+    // 每个作者条目都必须带 `is_me`（布尔）与三个计数；骨架的作者是固定的引导 actor，
+    // 不能冒充成"我"（让"作者 ≠ 用户"在出参里也是事实）。
+    for author in authors {
+        assert!(
+            author
+                .get("is_me")
+                .and_then(serde_json::Value::as_bool)
+                .is_some(),
+            "作者条目里必须有布尔 `is_me`：{text}"
+        );
+        for key in ["op_count", "last_lamport", "last_seq"] {
+            assert!(
+                author
+                    .get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some(),
+                "作者条目里必须有非负整数 `{key}`：{text}"
+            );
+        }
+    }
+    assert!(
+        authors.iter().any(|author| {
+            author.get("actor").and_then(|value| value.as_str()) == Some("__bootstrap__")
+        }),
+        "骨架 op 的作者是固定的引导 actor，必须照实列出：{text}"
+    );
+
+    // 我自己的 op 走**远端回声**（`apply_remote`）进了已确认历史 ⇒ 作者列表里必须标 is_me。
+    let my_op = invoke_text(
+        &window,
+        "build_set_comment_op",
+        serde_json::json!({
+            "commentId": "c-ipc-collab",
+            "text": "我自己的批注",
+            "atUs": 0,
+            "durationUs": 0,
+            "clipId": null,
+            "resolved": false,
+        }),
+    )
+    .expect("构造批注必须成功");
+    invoke_text(&window, "apply_remote", serde_json::json!({ "op": my_op }))
+        .expect("回声到达必须被接受");
+    let after =
+        invoke_text(&window, "collaborators", serde_json::json!({})).expect("协作者命令必须可达");
+    let parsed: serde_json::Value = serde_json::from_str(&after).expect("必须是 JSON");
+    let me_entry = parsed
+        .get("authors")
+        .and_then(|value| value.as_array())
+        .and_then(|authors| {
+            authors.iter().find(|author| {
+                author.get("is_me").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        })
+        .unwrap_or_else(|| panic!("我自己的回声 op 必须让作者列表出现 is_me=true：{after}"));
+    assert_eq!(
+        me_entry.get("actor").and_then(|value| value.as_str()),
+        Some("local-actor")
+    );
+    assert_eq!(
+        me_entry.get("op_count").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+}

@@ -27,6 +27,8 @@ import { createGovernanceBridge } from './governance';
 import type { GovernanceBridge } from './governance';
 import { createTimelineBridge } from './timelineView';
 import type { TimelineBridge } from './timelineView';
+import { createCollaboratorsBridge } from './collaborators';
+import type { CollaboratorsBridge } from './collaborators';
 
 /**
  * 探测宿主所需的最小接口面。
@@ -132,6 +134,26 @@ export function openTimelineBridge(scope: unknown = currentScope()): TimelineBri
     return { ok: false, reason: probe.why };
   }
   return { ok: true, why: probe.why, bridge: createTimelineBridge(guardedInvoke) };
+}
+
+/**
+ * 协作者桥的打开结果（G-86 的 ③：协作者栏数据通路；第 95 轮）。
+ *
+ * 与前面几个桥同一个形态：**探不到外壳就返回一句人话**。协作者栏尤其需要这一句 ——
+ * 它在浏览器预览里显示的必须是"拿不到外壳会话"，而不是一个空成员列表
+ * （空列表会被读成"没有协作者"）。
+ */
+export type CollaboratorsBridgeOpening =
+  | { readonly ok: true; readonly why: string; readonly bridge: CollaboratorsBridge }
+  | { readonly ok: false; readonly reason: string };
+
+/** 打开协作者桥（探测逻辑仍是同一份 [`probeHost`]）。 */
+export function openCollaboratorsBridge(scope: unknown = currentScope()): CollaboratorsBridgeOpening {
+  const probe = probeHost(scope);
+  if (probe.kind !== 'shell') {
+    return { ok: false, reason: probe.why };
+  }
+  return { ok: true, why: probe.why, bridge: createCollaboratorsBridge(guardedInvoke) };
 }
 
 /**

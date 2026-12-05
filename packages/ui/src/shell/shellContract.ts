@@ -74,6 +74,16 @@ export const SHELL_COMMANDS = {
   openPresentation: { command: 'open_presentation', args: [] },
   closePresentation: { command: 'close_presentation', args: [] },
 
+  // --- 协作者栏（G-86 的 ③：协作者栏数据通路；第 95 轮）--------------------------
+  /**
+   * 读协作者栏数据（外壳 `collaborators`）。
+   *
+   * 两块分开给：`presence`（在线：别人的光标 / 我方的发布计数 / **通路状态**）
+   * 与 `authors`（从已确认 op 推导的参与者 —— 不是在线状态）。
+   * **没有参数**：读的是本会话的事实，不是某个房间的查询。
+   */
+  collaborators: { command: 'collaborators', args: [] },
+
   // --- 时间线快照 + 段落归属（G-86 的 ③ 最后一块；第 89 轮）--------------------
   /**
    * 读派生快照（外壳 `derive_snapshot`：工程元数据 + 轨道/归属 + 派生区间）。

@@ -16,7 +16,7 @@ import type { JSX } from 'react';
 import './App.css';
 import { createDemoProject, DEMO_SOFT_LOCK_CLIP_ID } from './model/demoProject';
 import type { RepairNotice } from './model/types';
-import { TRACK_KIND_SEQUENCE } from './model/types';
+import { TRACK_KIND_SEQUENCE, TRACK_KIND_TIMED } from './model/types';
 import type { RenderProject } from './model/render';
 import { fromMicros } from './model/rational';
 import { Timeline } from './timeline/Timeline';
@@ -43,6 +43,8 @@ import { useGovernance } from './shell/useGovernance';
 import { SegmentOwnerSection } from './shell/SegmentOwnerSection';
 import { useTimelineView } from './shell/useTimelineView';
 import { submitMove } from './shell/timelineView';
+import { CollaboratorsSection } from './shell/CollaboratorsSection';
+import { useCollaborators } from './shell/useCollaborators';
 
 /** 刻度尺高度（px），与 App.css 中的 .dl-ruler 高度一致。 */
 const RULER_HEIGHT_PX = 28;
@@ -82,6 +84,12 @@ export function App(): JSX.Element {
    */
   const governance = useGovernance();
   const readOnly = governance.state?.readOnly ?? false;
+  /**
+   * 协作者栏（G-86 的 ③ / 第 95 轮）：接上外壳会话 —— `presence`（在线，易失）
+   * 与 `authors`（从已确认 op 推导的历史）。**它不是演示数据**：在此之前这一栏
+   * 画的是写死的假协作者（`peerCursor` / `softLocks`），那正是本轮要换掉的东西。
+   */
+  const collaborators = useCollaborators();
 
   // 演示用的本地播放头推进（30fps 的整数微秒近似：每 33ms 推 33ms）。
   // 注意：**不是**时间基准实现 —— 真实播放走内核/解码器时钟（B2 阶段），这里只为让画面有动静。
@@ -234,6 +242,29 @@ export function App(): JSX.Element {
   const softLocks: readonly SoftLock[] = [
     { clipId: DEMO_SOFT_LOCK_CLIP_ID, actor: '演员A', start: fromMicros(2_000_000), duration: fromMicros(2_000_000) },
   ];
+  /**
+   * 时间线上的**真 presence 光标**（G-86 的 ③ / 第 95 轮）。
+   *
+   * 只保留"聚焦轨道"已知的那些：没有轨道就无从在轨道上定位，宁可不画，也不画一条
+   * 漂在角落里的假光标。presence 是**易失观测数据** —— 这里不做任何推算
+   * （不插值、不外推、不往未来推），画的就是收到的位置。
+   */
+  const shellPresenceCursors: readonly PresenceCursor[] = useMemo(
+    () =>
+      (collaborators.view?.presence.cursors ?? []).flatMap((cursor) =>
+        cursor.focusTrackId === null || cursor.focusTrackKind === null
+          ? []
+          : [
+              {
+                actor: cursor.actor,
+                trackId: cursor.focusTrackId,
+                trackKind: cursor.focusTrackKind === 'timed' ? TRACK_KIND_TIMED : TRACK_KIND_SEQUENCE,
+                playhead: fromMicros(cursor.playheadUs),
+              },
+            ],
+      ),
+    [collaborators.view],
+  );
 
   const notices: readonly RepairNotice[] = [
     ...ackNotices,
@@ -332,6 +363,21 @@ export function App(): JSX.Element {
         }}
       />
 
+      {/*
+        协作者栏（G-86 的 ③ / 第 95 轮）：**在线**（presence，易失）与**历史**
+        （从已确认 op 推导的作者）分开显示。它读的是外壳 `collaborators`，
+        因此在浏览器预览里会如实说"拿不到外壳会话"，而不是显示一个空成员列表。
+      */}
+      <CollaboratorsSection
+        view={collaborators.view}
+        bridgeReason={collaborators.opening.ok ? null : collaborators.opening.reason}
+        reason={collaborators.reason}
+        busy={collaborators.busy}
+        onRefresh={() => {
+          void collaborators.refresh();
+        }}
+      />
+
       <div className="dl-app__stage">
         <div className="dl-ruler" style={{ height: `${RULER_HEIGHT_PX}px` }}>
           {rulerMarks.map((mark) => (
@@ -354,11 +400,13 @@ export function App(): JSX.Element {
           onMoveIntent={handleMoveIntent}
           onSelectClip={setSelectedClipId}
           /*
-            软占用 / 光标 / 区间（presence）仍然只有演示数据：presence 的网络通路
-            在 B1 之后才有消费者，这里不拿演示用的假协作者去污染真实快照。
+            软占用 / 光标 / 区间（presence）：光标那一路已经接上**真数据**
+            （G-86 的 ③ / 第 95 轮 —— `collaborators` 命令 → 外壳会话的 presence 中继）。
+            `ranges` / `softLocks` 仍是演示数据：协议里的 presence 只承载**光标**，
+            没有区间/占用这两种载荷，凭空画出来就是在演示一个不存在的功能。
           */
           softLocks={usingShellSnapshot ? [] : softLocks}
-          cursors={usingShellSnapshot ? [] : [localCursor, peerCursor]}
+          cursors={usingShellSnapshot ? shellPresenceCursors : [localCursor, peerCursor]}
           ranges={usingShellSnapshot ? [] : [peerRange]}
           notices={[]}
           onDismissNotices={dismissAllNotices}

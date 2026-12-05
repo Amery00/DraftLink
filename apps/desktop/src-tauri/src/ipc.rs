@@ -882,6 +882,116 @@ pub fn close_presentation(state: SharedShell<'_>) -> IpcResult<String> {
     Ok(render(&governance_state_json(&shell)))
 }
 
+/// 协作者栏的 JSON 形态（G-86 的 ③：协作者栏数据通路，第 95 轮）。
+///
+/// 形状只有一处：前端解析器只需要认这一个形状。
+/// 两块数据分开给（`presence` 在线 / `authors` 历史）—— 合成一个成员列表会让
+/// 「他改过东西」看起来像「他在线」，那是这一栏最容易说的假话。
+fn collaborators_json(shell: &ShellState) -> Json {
+    let view = shell.collaborators();
+    let cursors: Vec<Json> = view
+        .presence
+        .cursors
+        .iter()
+        .map(|cursor| {
+            Json::object(vec![
+                ("actor", Json::str(cursor.actor.clone())),
+                ("playhead_us", Json::Int(cursor.playhead_micros)),
+                (
+                    "focus_track_kind",
+                    match cursor.focus_track_kind {
+                        Some(kind) => Json::str(kind),
+                        None => Json::Null,
+                    },
+                ),
+                (
+                    "focus_track_id",
+                    match &cursor.focus_track_id {
+                        Some(track) => Json::str(track.clone()),
+                        None => Json::Null,
+                    },
+                ),
+                (
+                    "sent_at_unix_ms",
+                    Json::Int(i64::try_from(cursor.sent_at_unix_ms).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "lamport",
+                    match cursor.lamport {
+                        Some(lamport) => Json::Int(i64::try_from(lamport).unwrap_or(i64::MAX)),
+                        None => Json::Null,
+                    },
+                ),
+            ])
+        })
+        .collect();
+    let authors: Vec<Json> = view
+        .authors
+        .iter()
+        .map(|author| {
+            Json::object(vec![
+                ("actor", Json::str(author.actor.clone())),
+                (
+                    "op_count",
+                    Json::Int(i64::try_from(author.op_count).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "last_lamport",
+                    Json::Int(i64::try_from(author.last_lamport).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "last_seq",
+                    Json::Int(i64::try_from(author.last_seq).unwrap_or(i64::MAX)),
+                ),
+                ("is_me", Json::Bool(author.is_me)),
+            ])
+        })
+        .collect();
+    Json::object(vec![
+        (
+            "me",
+            Json::object(vec![
+                ("actor", Json::str(view.me_actor.clone())),
+                ("role", Json::str(view.me_role)),
+                ("role_label", Json::str(view.me_role_label)),
+            ]),
+        ),
+        ("room_id", Json::str(view.room_id.clone())),
+        ("connected", Json::Bool(view.connected)),
+        (
+            "presence",
+            Json::object(vec![
+                ("channel", Json::str(view.presence.channel.as_str())),
+                ("supported", Json::Bool(view.presence.supported)),
+                (
+                    "published",
+                    Json::Int(i64::try_from(view.presence.published).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "dropped",
+                    Json::Int(i64::try_from(view.presence.dropped).unwrap_or(i64::MAX)),
+                ),
+                ("cursors", Json::Array(cursors)),
+            ]),
+        ),
+        ("authors", Json::Array(authors)),
+    ])
+}
+
+/// `collaborators`：**协作者栏的数据源**（G-86 的 ③ 的协作者栏那一路；第 95 轮）。
+///
+/// 只读。两块数据分开给：
+/// - `presence`：在线（别人的光标 / 我方的发布计数 / 通路状态）。**今天生产环境里
+///   通常是 `channel = "not_joined"`** —— 界面还没有"连接房间"的入口，这一栏必须
+///   如实说出来，而不是显示一个空列表假装"没有协作者"。
+/// - `authors`：从**已确认 op** 推导的参与者（谁改过、改了多少、最后一次的逻辑时钟）。
+///   单机形态下也一直是真的 —— 它就是这份工程的历史。
+#[tauri::command]
+pub fn collaborators(state: SharedShell<'_>) -> IpcResult<String> {
+    let shell = lock(&state)?;
+    Ok(render(&collaborators_json(&shell)))
+}
+
 /// `export_evidence_pack_text`：取证包 JSON 文本（§5.3）。
 ///
 /// ⚠️ 这是**会话视图**（单文件 JSON），不是规范交付物。
@@ -1049,6 +1159,9 @@ macro_rules! draftlink_ipc_handler {
             $crate::ipc::governance_state,
             $crate::ipc::open_presentation,
             $crate::ipc::close_presentation,
+            // G-86 的 ③（第 95 轮）：协作者栏数据通路 ——
+            // 在此之前界面上的"协作者"全是写死的演示数据，外壳里的真数据没人读出来。
+            $crate::ipc::collaborators,
             // G-79（第 75 轮）：把外部锚另存一份到别处 —— 用户点得到的交付入口。
             $crate::ipc::deliver_anchor_copy,
             // G-86 的 ③ 最后一块（第 89 轮）：段落归属的写入入口 ——

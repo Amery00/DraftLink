@@ -334,3 +334,91 @@ fn an_offline_edit_survives_a_real_disconnect_and_merges_on_reconnect() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5) presence 过真实 socket 之后，协作者栏看得到别人的光标（G-86 的 ③ / 第 95 轮）
+// ---------------------------------------------------------------------------
+
+/// 造一帧光标（与 `crates/sync` 的网络判据同形：聚焦序列型主轨、播放头取整数微秒）。
+fn presence_cursor(actor: &str, playhead_micros: i64) -> draftlink_sync::message::Cursor {
+    draftlink_sync::message::Cursor {
+        actor: actor.to_string(),
+        focus_track_kind: Some(draftlink_model::TrackKind::Sequence),
+        focus_track_id: Some("track-video-1".to_string()),
+        playhead: Rational::micros(playhead_micros),
+        at: None,
+    }
+}
+
+/// **别人的光标真的过了 socket，然后真的出现在协作者栏里。**
+///
+/// 为什么必须过真 socket：presence 的失败模式是"界面显示一切正常、光标永远不动" ——
+/// 那种缺陷在进程内调用里根本不会出现。这条判据把三段连起来：真服务端扇出 →
+/// `ClientSession::visible_cursors` → `ShellState::collaborators`（界面读的那一份）。
+///
+/// 顺带钉住边界：presence 是**观测数据**，发一百帧也不许动权威状态指纹。
+#[test]
+fn a_peer_cursor_reaches_the_collaborator_view_over_a_real_socket() {
+    use draftlink_sync::session::PresencePublish;
+
+    let server = NetServer::start("presence");
+    let (mut alice_link, mut alice) = host(&server, "alice");
+    let (mut bob_link, mut bob) = joiner(&server, "bob");
+    let fingerprint_before = alice.state_fingerprint();
+
+    // bob 报一次自己的光标；此刻房间里还没有别人的位置。
+    let published = bob
+        .session_mut()
+        .publish_presence(presence_cursor("bob", 900_000), 1_000, &mut bob_link)
+        .unwrap_or_else(|e| unreachable!("发布光标失败：{e}"));
+    assert_eq!(published, PresencePublish::Sent { others: 0 });
+
+    // alice 的下一次请求把 bob 的帧带回来（presence 是**搭车送达**的：一问一答）。
+    let polled = alice
+        .session_mut()
+        .publish_presence(presence_cursor("alice", 0), 2_000, &mut alice_link)
+        .unwrap_or_else(|e| unreachable!("拉取光标失败：{e}"));
+    assert_eq!(polled, PresencePublish::Sent { others: 1 });
+
+    let view = alice.collaborators();
+    assert_eq!(
+        view.presence.channel,
+        crate::PresenceChannel::Live,
+        "真服务端自报支持 presence ⇒ 协作者栏必须说 live，而不是 not_joined"
+    );
+    assert!(view.presence.supported);
+    assert_eq!(view.presence.cursors.len(), 1);
+    let cursor = view
+        .presence
+        .cursors
+        .first()
+        .unwrap_or_else(|| unreachable!("恰好一条光标"));
+    assert_eq!(cursor.actor, "bob");
+    assert_eq!(cursor.playhead_micros, 900_000);
+    assert_eq!(cursor.focus_track_kind, Some("sequence"));
+    assert_eq!(cursor.focus_track_id.as_deref(), Some("track-video-1"));
+    assert!(
+        view.presence.published >= 1,
+        "我方也发布过一帧（发布计数要能读到）"
+    );
+
+    // 断线：**入过室**但此刻不在线 ⇒ offline（不是 not_joined —— 两者对用户的含义不同：
+    // 一个"去连上"，一个"等网络恢复"）。恢复后回到 live。
+    alice.set_connected(false);
+    assert_eq!(
+        alice.collaborators().presence.channel,
+        crate::PresenceChannel::Offline
+    );
+    alice.set_connected(true);
+    assert_eq!(
+        alice.collaborators().presence.channel,
+        crate::PresenceChannel::Live
+    );
+
+    // 边界：presence 不参与收敛 —— 一百帧光标也不许让状态指纹动一个字节。
+    assert_eq!(
+        alice.state_fingerprint(),
+        fingerprint_before,
+        "光标绝不能改变状态指纹（presence 不参与收敛）"
+    );
+}
