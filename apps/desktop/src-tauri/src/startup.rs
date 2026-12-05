@@ -1611,23 +1611,27 @@ mod tests {
 
     #[test]
     fn the_view_file_lands_beside_the_log_but_falls_back_to_temp_without_one() {
-        let written = report_view_path(
-            &LogOutcome::Written(PathBuf::from("C:\\logs\\startup-failure.log")),
-            Path::new("C:\\temp"),
-        );
-        assert_eq!(written, PathBuf::from("C:\\logs\\startup-failure-view.txt"));
+        // ⚠️ B-84（CI 恢复后第一条红，2026-12-05）：这条判据最初把路径硬编码成
+        // `C:\logs\...` —— 在 Windows 上绿，在 Linux 上 `Path::parent()` 把整串当成
+        // **一个文件名**（反斜杠不是分隔符）⇒ `with_file_name` 只留下文件名，
+        // 判据红在 `left: "startup-failure-view.txt" / right: "C:\\logs\\..."`。
+        // 修法是让判据用**平台原生的**路径构造：被断言的语义（"落在日志同级"）与
+        // 分隔符无关，硬编码一个平台的分隔符只是在测 `std::path` 的实现。
+        let log_dir = std::env::temp_dir().join("draftlink-view-beside-log");
+        let log = log_dir.join("startup-failure.log");
+        let written =
+            report_view_path(&LogOutcome::Written(log.clone()), Path::new("ignored-temp"));
+        assert_eq!(written, log_dir.join("startup-failure-view.txt"));
         // 日志一个位置都没写成 ⇒ 退回系统临时目录（那时日志文件本身不存在）。
+        let temp = std::env::temp_dir();
         let missing = report_view_path(
             &LogOutcome::NotWritten {
-                tried: vec![PathBuf::from("C:\\logs")],
+                tried: vec![log_dir],
                 reason: "拒绝访问".to_string(),
             },
-            Path::new("C:\\temp"),
+            &temp,
         );
-        assert_eq!(
-            missing,
-            Path::new("C:\\temp").join("draftlink-startup-failure-view.txt")
-        );
+        assert_eq!(missing, temp.join("draftlink-startup-failure-view.txt"));
     }
 
     #[test]
