@@ -42,8 +42,15 @@ const BLOCK_START = "<!-- ci-outage-commits";
 const BLOCK_START_2 = "<!-- ci-outage-commits-2";
 /** 第二次停摆的起点（最后一笔"推送即可被 CI 验证"的提交）。 */
 export const SECOND_OUTAGE_START = "744beb7";
-/** 第二次停摆的**预期**恢复日（12-01；恢复后改成实际日期并逐笔补跑）。 */
-export const SECOND_OUTAGE_UNTIL = "2026-12-01";
+/**
+ * 第二次停摆的**实际**恢复日（2026-12-05：当天 10:26 的定时 nightly 真的启动了 job ——
+ * `runner_name` 非空、`steps>0`，见 `ci-outage.md` §6.2）。
+ *
+ * 终点取"恢复日"而不是某笔提交：`git log` 用 `--until=<日期>` 封口，同一自然日内的提交
+ * 都会落进这段区间 —— 本轮的两笔（`81fd76f` / `bc29313`）也因此被算进来，它们各自有
+ * 推送触发的 run 作证据，不算"漏跑"。
+ */
+export const SECOND_OUTAGE_UNTIL = "2026-12-05";
 const PENDING = "待补跑";
 const VERIFIED = "已绿";
 /**
@@ -270,7 +277,7 @@ const WINDOWS = [
     until: "2026-11-02",
   },
   {
-    label: "第二次停摆（2026-11-07 预算耗尽 → 2026-12-01 预期恢复）",
+    label: "第二次停摆（2026-11-07 预算耗尽 → 2026-12-05 恢复）",
     marker: BLOCK_START_2,
     start: SECOND_OUTAGE_START,
     until: SECOND_OUTAGE_UNTIL,
