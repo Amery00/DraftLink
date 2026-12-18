@@ -46,11 +46,18 @@ export const SECOND_OUTAGE_START = "744beb7";
  * 第二次停摆的**实际**恢复日（2026-12-05：当天 10:26 的定时 nightly 真的启动了 job ——
  * `runner_name` 非空、`steps>0`，见 `ci-outage.md` §6.2）。
  *
- * 终点取"恢复日"而不是某笔提交：`git log` 用 `--until=<日期>` 封口，同一自然日内的提交
- * 都会落进这段区间 —— 本轮的两笔（`81fd76f` / `bc29313`）也因此被算进来，它们各自有
- * 推送触发的 run 作证据，不算"漏跑"。
+ * 终点取"恢复日"而不是某笔提交：`git log` 用 `--until=` 封口，同一自然日内的提交
+ * 都会落进这段区间 —— 当日两笔代码提交（`81fd76f` / `bc29313`）也因此被算进来，
+ * 它们各自有推送触发的 run 作证据，不算"漏跑"。
+ *
+ * ⚠️ **必须写完整时刻，不能只写日期**（B-85，2026-12-18 判出）：git 的 `--until=<裸日期>`
+ * 走 approxidate，会把"当前时钟"补进那个日期（`2026-12-05` 在 23:xx 运行时等于
+ * 12-05 23:xx，在次日 20:38 运行时等于 12-05 20:38）⇒ 同一条命令在一天里的不同时刻
+ * 给出**不同的提交集合**。实测：12-05 23:xx 时窗口二是 5 笔；12-18 20:38 再跑变成 3 笔，
+ * 台账里两笔 12-05 的提交当场被判成 `row-unknown`。封口写成 `2026-12-05 23:59:59`
+ * 之后结果不再随运行时刻变化。
  */
-export const SECOND_OUTAGE_UNTIL = "2026-12-05";
+export const SECOND_OUTAGE_UNTIL = "2026-12-05 23:59:59";
 const PENDING = "待补跑";
 const VERIFIED = "已绿";
 /**
@@ -84,7 +91,7 @@ const RAN_NO_MACOS = "已跑（缺 macOS）";
 export const LEDGER_COMMIT_PREFIX = "docs(ci-outage):";
 
 /** 区间内的提交：`sha | 日期 | 说明`（由 git 提供，**不是人写的**）。 */
-export function commitsInWindow(lastVerified = LAST_VERIFIED_SHA, until = "2026-11-02") {
+export function commitsInWindow(lastVerified = LAST_VERIFIED_SHA, until = "2026-11-02 00:00:00") {
   const output = execFileSync(
     "git",
     [
@@ -274,7 +281,8 @@ const WINDOWS = [
     label: "第一次停摆（2026-10-03 额度用尽 → 2026-11-01 恢复）",
     marker: BLOCK_START,
     start: LAST_VERIFIED_SHA,
-    until: "2026-11-02",
+    // 完整时刻（B-85）：裸日期会被 git 用"当前时钟"补全，窗口边界随之漂移。`11-02 00:00:00` = 11-01 全天截止。
+    until: "2026-11-02 00:00:00",
   },
   {
     label: "第二次停摆（2026-11-07 预算耗尽 → 2026-12-05 恢复）",
