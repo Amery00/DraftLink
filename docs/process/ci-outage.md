@@ -181,7 +181,7 @@
    也就是说它在队列里待过，只是**始终没有 runner 被分配**。
    **根因（2026-11-07 22:32 用户从 GitHub 设置页取实证）**：失败 job 上 GitHub 的原话是
    **`The configuration 'macos-14-arm64-us-default' is not supported`**；同页显示账户是
-   **GitHub Free（$0/月）且未绑付款方式** ⇒ **Free + 无付款方式 = 私有仓的 macOS hosted runner 不被支持**
+   **GitHub Free（$0/月）且未绑付款方式** ⇒ **Free + 无付款方式 = 私有仓的 macOS hosted runner 不被支持**（2026-12-27 仓库转公开后仍被取消，见 G-100）
    （"取消得那么快、又没有 runner"由此解释；11-01 还能跑、11-07 不能，是这之间失去的）。
    当时 **GitHub 状态页显示 "All Systems Operational"**，同一批 run 的 ubuntu / windows hosted job
    全部正常启动 ⇒ 这是**账户/仓库侧的 macOS runner 不可用**，不是本仓工作流或代码问题。

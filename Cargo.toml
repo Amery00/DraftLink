@@ -29,9 +29,9 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.83"
-license = "LicenseRef-DraftLink-Proprietary"
-authors = ["DraftLink Team"]
-repository = "internal://draftlink/draftlink"
+license = "MIT"
+authors = ["DraftLink contributors"]
+repository = "https://github.com/Amery00/DraftLink"
 
 [workspace.dependencies]
 # 内部 crate：统一在此声明，禁止各包写死路径版本

@@ -185,6 +185,12 @@ node scripts/check-ci-outage.mjs
 | **G-23 / G-80** | 支持矩阵中剪映 5.9 的真机依据 | 需要真机验证；剪映 9.5.0 草稿不透明 |
 | **G-92** | 链路加密（TLS） | 有触发条件：客户要求保密性，或部署越过受控内网；当前按 ADR-0009 走明确的内网假设 |
 
+## 贡献与许可证
+
+- 参与开发：见 [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 外部贡献者的最短路径、DoR 三项、契约变更流程、本地验证命令、Review 的风险顺序与红线。
+- 许可证：[`MIT`](LICENSE)（Copyright (c) 2026 DraftLink contributors）。提交 PR 即表示同意以 MIT 许可发布你的贡献，无需 CLA / DCO。
+- 安全漏洞请走私下报告（见 CONTRIBUTING §0.4），不要开公开 issue。
+
 ## 文档索引
 
 | 文档 | 内容 |
@@ -201,4 +207,4 @@ node scripts/check-ci-outage.mjs
 | [`docs/contracts/README.md`](docs/contracts/README.md) | §3 契约变更流六步、禁止事项、归档规则、`CHG-YYYY-NNN` 编号 |
 | [`docs/adr/README.md`](docs/adr/README.md) | 何时写 ADR、编号规则、状态机 |
 | [`DraftLink-开发流程手册.md`](DraftLink-开发流程手册.md) | 完整《开发流程手册》v1.0（已入仓） |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | DoR、分支与 PR 规范、Review 重点（按风险排序） |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | 贡献指南：外部贡献路径、DoR、分支与 PR 规范、本地验证、Review 风险顺序、红线 |

@@ -4,6 +4,10 @@
 blank_issues_enabled: false
 
 contact_links:
+  - name: 🤝 参与贡献（CONTRIBUTING：外部贡献者最短路径、DoR、本地验证、Review 顺序）
+    url: https://github.com/Amery00/DraftLink/blob/main/CONTRIBUTING.md
+    about: 第一次参与先看这个：怎么报缺陷、怎么提 PR、哪些红线不能碰；提交即同意以 MIT 许可发布贡献。
+
   - name: 📘 日常开发循环（§2 九步：DoR → 契约评估 → 分支 → 本地验证 → PR → CI → Review → 合并 → 演示）
     url: https://github.com/Amery00/DraftLink/blob/main/docs/process/daily-loop.md
     about: 开工前先读这个。每一步的出口条件与批准人都在里面，DoR 三项不齐不许开工。
