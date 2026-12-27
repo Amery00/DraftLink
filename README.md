@@ -188,7 +188,7 @@ node scripts/check-ci-outage.mjs
 ## 贡献与许可证
 
 - 参与开发：见 [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 外部贡献者的最短路径、DoR 三项、契约变更流程、本地验证命令、Review 的风险顺序与红线。
-- 许可证：[`MIT`](LICENSE)（Copyright (c) 2026 DraftLink contributors）。提交 PR 即表示同意以 MIT 许可发布你的贡献，无需 CLA / DCO。
+- 许可证：[`MIT`](LICENSE)（Copyright (c) 2026 SinoStar）。提交 PR 即表示同意以 MIT 许可发布你的贡献，无需 CLA / DCO。
 - 安全漏洞请走私下报告（见 CONTRIBUTING §0.4），不要开公开 issue。
 
 ## 文档索引
